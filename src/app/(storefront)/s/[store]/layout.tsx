@@ -1,8 +1,9 @@
 import type { Metadata } from "next";
+import { Suspense } from "react";
 import { notFound } from "next/navigation";
 import { getStoreByHandle } from "@/server/modules/stores";
 
-export async function generateMetadata({ params }: { params: Promise<{ store: string }> }): Promise<Metadata> {
+export async function generateMetadata({ params }: LayoutProps<"/s/[store]">): Promise<Metadata> {
   const { store: handle } = await params;
   const store = await getStoreByHandle(handle);
   return {
@@ -11,7 +12,15 @@ export async function generateMetadata({ params }: { params: Promise<{ store: st
   };
 }
 
-export default async function StoreLayout({ children, params }: { children: React.ReactNode; params: Promise<{ store: string }> }) {
+export default function StoreLayout({ children, params }: LayoutProps<"/s/[store]">) {
+  return (
+    <Suspense fallback={null}>
+      <StoreGate params={params}>{children}</StoreGate>
+    </Suspense>
+  );
+}
+
+async function StoreGate({ params, children }: Pick<LayoutProps<"/s/[store]">, "params" | "children">) {
   const { store: handle } = await params;
   const store = await getStoreByHandle(handle);
   if (!store) notFound();

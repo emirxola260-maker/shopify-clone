@@ -4,10 +4,11 @@ import { requireStoreOrRedirect } from "@/server/session";
 import { storefrontUrl } from "@/lib/hosts";
 import { AdminPage, Card } from "@/components/admin/page";
 import { Button } from "@/components/ui/button";
+import { suspended } from "@/components/suspended";
 
 export const metadata = { title: "Home" };
 
-export default async function StoreHomePage({ params }: { params: Promise<{ handle: string }> }) {
+export default suspended(async function StoreHomePage({ params }: PageProps<"/store/[handle]">) {
   const { handle } = await params;
   const { store, session } = await requireStoreOrRedirect(handle);
   const firstName = session.user.name.split(" ")[0];
@@ -67,4 +68,4 @@ export default async function StoreHomePage({ params }: { params: Promise<{ hand
       </div>
     </AdminPage>
   );
-}
+});

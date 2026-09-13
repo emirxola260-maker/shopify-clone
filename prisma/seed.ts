@@ -2,7 +2,8 @@
  * Development seed: one owner account and one demo store.
  * Run with `pnpm db:seed` (prisma.config.ts → tsx prisma/seed.ts).
  */
-import "dotenv/config";
+import { config as loadEnv } from "dotenv";
+loadEnv({ path: [".env.local", ".env"], quiet: true });
 import { PrismaClient } from "../src/generated/prisma/client";
 import { PrismaPg } from "@prisma/adapter-pg";
 

@@ -20,7 +20,10 @@
     "db:studio": "prisma studio",
     "supabase:start": "supabase start",
     "supabase:stop": "supabase stop",
-    "email:dev": "email dev --dir src/emails"
+    "email:dev": "email dev --dir src/emails",
+    "db:local:start": "LC_ALL=en_US.UTF-8 pg_ctl -D .data/pg -o \"-p 5433 -k /tmp\" -l .data/pg.log start",
+    "db:local:stop": "pg_ctl -D .data/pg stop",
+    "db:local:init": "mkdir -p .data && initdb -D .data/pg -U postgres --auth=trust -E UTF8 --locale=C"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1131.0",

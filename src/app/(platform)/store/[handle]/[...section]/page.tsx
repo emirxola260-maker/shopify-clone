@@ -2,6 +2,7 @@ import { Construction } from "lucide-react";
 import { requireStoreOrRedirect } from "@/server/session";
 import { AdminPage, Card, EmptyState } from "@/components/admin/page";
 import { adminNav, salesChannels, settingsNav } from "@/components/admin/nav";
+import { suspended } from "@/components/suspended";
 
 /**
  * Placeholder for every admin section not built yet. Each phase replaces the
@@ -19,7 +20,7 @@ const phaseFor: Record<string, number> = {
   settings: 3,
 };
 
-export default async function SectionPlaceholder({ params }: { params: Promise<{ handle: string; section: string[] }> }) {
+export default suspended(async function SectionPlaceholder({ params }: PageProps<"/store/[handle]/[...section]">) {
   const { handle, section } = await params;
   await requireStoreOrRedirect(handle);
   const [root] = section;
@@ -43,4 +44,4 @@ export default async function SectionPlaceholder({ params }: { params: Promise<{
       </Card>
     </AdminPage>
   );
-}
+});

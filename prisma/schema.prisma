@@ -78,6 +78,25 @@ model Store {
   mediaFiles    MediaFile[]
   events        Event[]
   jobs          Job[]
+
+  products                   Product[]
+  productOptions             ProductOption[]
+  productOptionValues        ProductOptionValue[]
+  productVariants            ProductVariant[]
+  productVariantOptionValues ProductVariantOptionValue[]
+  productMedia               ProductMedia[]
+  collections                Collection[]
+  collectionRules            CollectionRule[]
+  collectionProducts         CollectionProduct[]
+  inventoryItems             InventoryItem[]
+  inventoryLevels            InventoryLevel[]
+  inventoryAdjustments       InventoryAdjustment[]
+  menus                      Menu[]
+  menuItems                  MenuItem[]
+  shopPolicies               ShopPolicy[]
+  themes                     Theme[]
+  themeTemplates             ThemeTemplate[]
+  themeSectionGroups         ThemeSectionGroup[]
 }
 
 model StaffMemberProfile {
@@ -159,6 +178,9 @@ model Location {
   createdAt               DateTime                @default(now())
   updatedAt               DateTime                @updatedAt
 
+  inventoryLevels      InventoryLevel[]
+  inventoryAdjustments InventoryAdjustment[]
+
   @@unique([storeId, name])
   @@index([storeId, isActive, fulfillmentPriority])
 }
@@ -198,6 +220,10 @@ model MediaFile {
   fileErrors       Json             @default("[]")
   createdAt        DateTime         @default(now())
   updatedAt        DateTime         @updatedAt
+
+  productMedia        ProductMedia[]
+  optionValueSwatches ProductOptionValue[]
+  collections         Collection[]
 
   @@index([storeId, createdAt(sort: Desc)])
   @@index([storeId, mediaContentType])
@@ -295,6 +321,533 @@ model Job {
   @@index([storeId, type, status])
 }
 
+// ───────────────────────── Catalog ─────────────────────────
+
+enum ProductStatus {
+  ACTIVE
+  ARCHIVED
+  DRAFT
+}
+
+enum ProductVariantInventoryPolicy {
+  DENY
+  CONTINUE
+}
+
+enum CollectionType {
+  CUSTOM
+  SMART
+}
+
+enum CollectionSortOrder {
+  ALPHA_ASC
+  ALPHA_DESC
+  BEST_SELLING
+  CREATED
+  CREATED_DESC
+  MANUAL
+  PRICE_ASC
+  PRICE_DESC
+}
+
+enum CollectionRuleColumn {
+  IS_PRICE_REDUCED
+  PRODUCT_CATEGORY_ID
+  PRODUCT_METAFIELD_DEFINITION
+  TAG
+  TITLE
+  TYPE
+  VARIANT_COMPARE_AT_PRICE
+  VARIANT_INVENTORY
+  VARIANT_METAFIELD_DEFINITION
+  VARIANT_PRICE
+  VARIANT_TITLE
+  VARIANT_WEIGHT
+  VENDOR
+}
+
+enum CollectionRuleRelation {
+  CONTAINS
+  ENDS_WITH
+  EQUALS
+  GREATER_THAN
+  IS_NOT_SET
+  IS_SET
+  LESS_THAN
+  NOT_CONTAINS
+  NOT_EQUALS
+  STARTS_WITH
+}
+
+model Product {
+  id              String        @id @default(uuid(7))
+  storeId         String
+  store           Store         @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  title           String
+  handle          String
+  descriptionHtml String        @default("")
+  vendor          String        @default("")
+  productType     String        @default("")
+  category        String?
+  tags            String[]      @default([])
+  status          ProductStatus @default(ACTIVE)
+  publishedAt     DateTime?
+  templateSuffix  String?
+  seoTitle        String?
+  seoDescription  String?
+  isGiftCard      Boolean       @default(false)
+  featuredMediaId String?       @unique
+  featuredMedia   ProductMedia? @relation("ProductFeaturedMedia", fields: [featuredMediaId], references: [id], onDelete: SetNull)
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+
+  options     ProductOption[]
+  variants    ProductVariant[]
+  media       ProductMedia[]      @relation("ProductMediaItems")
+  collections CollectionProduct[]
+
+  @@unique([storeId, handle])
+  @@index([storeId, status, updatedAt(sort: Desc)])
+  @@index([storeId, vendor])
+  @@index([storeId, productType])
+  @@index([storeId, publishedAt])
+  @@index([tags], type: Gin)
+}
+
+model ProductOption {
+  id                       String   @id @default(uuid(7))
+  storeId                  String
+  store                    Store    @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  productId                String
+  product                  Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
+  name                     String
+  position                 Int
+  linkedMetafieldNamespace String?
+  linkedMetafieldKey       String?
+  createdAt                DateTime @default(now())
+  updatedAt                DateTime @updatedAt
+
+  optionValues        ProductOptionValue[]
+  variantOptionValues ProductVariantOptionValue[]
+
+  @@unique([productId, name])
+  @@unique([productId, position])
+  @@index([storeId])
+}
+
+model ProductOptionValue {
+  id                   String        @id @default(uuid(7))
+  storeId              String
+  store                Store         @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  optionId             String
+  option               ProductOption @relation(fields: [optionId], references: [id], onDelete: Cascade)
+  name                 String
+  position             Int
+  swatchColor          String?
+  swatchMediaFileId    String?
+  swatchMediaFile      MediaFile?    @relation(fields: [swatchMediaFileId], references: [id], onDelete: SetNull)
+  linkedMetafieldValue String?
+  createdAt            DateTime      @default(now())
+  updatedAt            DateTime      @updatedAt
+
+  variantOptionValues ProductVariantOptionValue[]
+
+  @@unique([optionId, name])
+  @@index([optionId, position])
+  @@index([storeId])
+}
+
+model ProductVariant {
+  id              String                        @id @default(uuid(7))
+  storeId         String
+  store           Store                         @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  productId       String
+  product         Product                       @relation(fields: [productId], references: [id], onDelete: Cascade)
+  title           String                        @default("Default Title")
+  position        Int
+  price           Int
+  compareAtPrice  Int?
+  sku             String?
+  barcode         String?
+  taxable         Boolean                       @default(true)
+  inventoryPolicy ProductVariantInventoryPolicy @default(DENY)
+  inventoryItemId String                        @unique
+  inventoryItem   InventoryItem                 @relation(fields: [inventoryItemId], references: [id])
+  mediaId         String?
+  media           ProductMedia?                 @relation(fields: [mediaId], references: [id], onDelete: SetNull)
+  optionValuesKey String                        @default("")
+  createdAt       DateTime                      @default(now())
+  updatedAt       DateTime                      @updatedAt
+
+  optionValues ProductVariantOptionValue[]
+
+  @@unique([productId, optionValuesKey])
+  @@unique([productId, position])
+  @@index([storeId, sku])
+  @@index([storeId, barcode])
+}
+
+model ProductVariantOptionValue {
+  storeId       String
+  store         Store              @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  variantId     String
+  variant       ProductVariant     @relation(fields: [variantId], references: [id], onDelete: Cascade)
+  optionId      String
+  option        ProductOption      @relation(fields: [optionId], references: [id], onDelete: Cascade)
+  optionValueId String
+  optionValue   ProductOptionValue @relation(fields: [optionValueId], references: [id], onDelete: Cascade)
+
+  @@id([variantId, optionId])
+  @@unique([variantId, optionValueId])
+  @@index([optionValueId])
+  @@index([storeId])
+}
+
+model ProductMedia {
+  id          String    @id @default(uuid(7))
+  storeId     String
+  store       Store     @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  productId   String
+  product     Product   @relation("ProductMediaItems", fields: [productId], references: [id], onDelete: Cascade)
+  mediaFileId String
+  mediaFile   MediaFile @relation(fields: [mediaFileId], references: [id], onDelete: Cascade)
+  position    Int
+  alt         String?
+  createdAt   DateTime  @default(now())
+
+  featuredOf Product?         @relation("ProductFeaturedMedia")
+  variants   ProductVariant[]
+
+  @@unique([productId, mediaFileId])
+  @@index([productId, position])
+  @@index([storeId])
+}
+
+model Collection {
+  id                          String              @id @default(uuid(7))
+  storeId                     String
+  store                       Store               @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  type                        CollectionType      @default(CUSTOM)
+  title                       String
+  handle                      String
+  descriptionHtml             String              @default("")
+  imageFileId                 String?
+  image                       MediaFile?          @relation(fields: [imageFileId], references: [id], onDelete: SetNull)
+  sortOrder                   CollectionSortOrder @default(BEST_SELLING)
+  templateSuffix              String?
+  publishedAt                 DateTime?
+  seoTitle                    String?
+  seoDescription              String?
+  ruleSetAppliedDisjunctively Boolean             @default(false)
+  productsCount               Int                 @default(0)
+  createdAt                   DateTime            @default(now())
+  updatedAt                   DateTime            @updatedAt
+
+  rules    CollectionRule[]
+  products CollectionProduct[]
+
+  @@unique([storeId, handle])
+  @@index([storeId, type])
+  @@index([storeId, publishedAt])
+}
+
+model CollectionRule {
+  id                String                 @id @default(uuid(7))
+  storeId           String
+  store             Store                  @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  collectionId      String
+  collection        Collection             @relation(fields: [collectionId], references: [id], onDelete: Cascade)
+  column            CollectionRuleColumn
+  relation          CollectionRuleRelation
+  condition         String
+  conditionObjectId String?
+  position          Int                    @default(0)
+
+  @@index([collectionId])
+  @@index([storeId])
+}
+
+model CollectionProduct {
+  storeId      String
+  store        Store      @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  collectionId String
+  collection   Collection @relation(fields: [collectionId], references: [id], onDelete: Cascade)
+  productId    String
+  product      Product    @relation(fields: [productId], references: [id], onDelete: Cascade)
+  position     Int?
+  createdAt    DateTime   @default(now())
+
+  @@id([collectionId, productId])
+  @@index([productId])
+  @@index([collectionId, position])
+  @@index([storeId])
+}
+
+// ───────────────────────── Inventory ─────────────────────────
+
+enum InventoryQuantityName {
+  AVAILABLE
+  COMMITTED
+  INCOMING
+  ON_HAND
+  RESERVED
+  DAMAGED
+  QUALITY_CONTROL
+  SAFETY_STOCK
+}
+
+enum InventoryAdjustmentReason {
+  CORRECTION
+  CYCLE_COUNT_AVAILABLE
+  DAMAGED
+  MOVEMENT_CREATED
+  MOVEMENT_UPDATED
+  MOVEMENT_RECEIVED
+  MOVEMENT_CANCELED
+  OTHER
+  PROMOTION
+  QUALITY_CONTROL
+  RECEIVED
+  RESERVATION_CREATED
+  RESERVATION_DELETED
+  RESERVATION_UPDATED
+  RESTOCK
+  SAFETY_STOCK
+  SHRINKAGE
+  ORDER_PLACED
+  ORDER_FULFILLED
+  FULFILLMENT_CANCELLED
+  ORDER_CANCELLED
+  ORDER_LINE_REMOVED
+  REFUND_RESTOCK
+}
+
+model InventoryItem {
+  id                   String     @id @default(uuid(7))
+  storeId              String
+  store                Store      @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  tracked              Boolean    @default(true)
+  requiresShipping     Boolean    @default(true)
+  weightGrams          Int        @default(0)
+  weightUnit           WeightUnit @default(KILOGRAMS)
+  unitCost             Int?
+  unitCostCurrencyCode String?    @db.Char(3)
+  countryCodeOfOrigin  String?    @db.Char(2)
+  provinceCodeOfOrigin String?
+  harmonizedSystemCode String?
+  createdAt            DateTime   @default(now())
+  updatedAt            DateTime   @updatedAt
+
+  variant         ProductVariant?
+  inventoryLevels InventoryLevel[]
+  adjustments     InventoryAdjustment[]
+
+  @@index([storeId])
+}
+
+model InventoryLevel {
+  id              String        @id @default(uuid(7))
+  storeId         String
+  store           Store         @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  inventoryItemId String
+  inventoryItem   InventoryItem @relation(fields: [inventoryItemId], references: [id], onDelete: Cascade)
+  locationId      String
+  location        Location      @relation(fields: [locationId], references: [id], onDelete: Cascade)
+  available       Int           @default(0)
+  committed       Int           @default(0)
+  reserved        Int           @default(0)
+  incoming        Int           @default(0)
+  damaged         Int           @default(0)
+  safetyStock     Int           @default(0)
+  qualityControl  Int           @default(0)
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+
+  @@unique([inventoryItemId, locationId])
+  @@index([storeId, locationId])
+  @@index([storeId, available])
+}
+
+model InventoryAdjustment {
+  id                   String                    @id @default(uuid(7))
+  storeId              String
+  store                Store                     @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  groupId              String
+  inventoryItemId      String
+  inventoryItem        InventoryItem             @relation(fields: [inventoryItemId], references: [id], onDelete: Cascade)
+  locationId           String
+  location             Location                  @relation(fields: [locationId], references: [id], onDelete: Cascade)
+  name                 InventoryQuantityName
+  delta                Int
+  quantityAfterChange  Int
+  reason               InventoryAdjustmentReason
+  referenceDocumentUri String?
+  userId               String?
+  createdAt            DateTime                  @default(now())
+
+  @@index([storeId, inventoryItemId, createdAt(sort: Desc)])
+  @@index([storeId, groupId])
+  @@index([storeId, referenceDocumentUri])
+}
+
+// ───────────────────────── Menus (navigation) ─────────────────────────
+
+enum MenuItemType {
+  ARTICLE
+  BLOG
+  CATALOG
+  COLLECTION
+  COLLECTIONS
+  CUSTOMER_ACCOUNT_PAGE
+  FRONTPAGE
+  HTTP
+  METAOBJECT
+  PAGE
+  PRODUCT
+  SEARCH
+  SHOP_POLICY
+}
+
+model Menu {
+  id        String   @id @default(uuid(7))
+  storeId   String
+  store     Store    @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  handle    String
+  title     String
+  isDefault Boolean  @default(false)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  items MenuItem[]
+
+  @@unique([storeId, handle])
+}
+
+model MenuItem {
+  id         String       @id @default(uuid(7))
+  storeId    String
+  store      Store        @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  menuId     String
+  menu       Menu         @relation(fields: [menuId], references: [id], onDelete: Cascade)
+  parentId   String?
+  parent     MenuItem?    @relation("MenuItemChildren", fields: [parentId], references: [id], onDelete: Cascade)
+  children   MenuItem[]   @relation("MenuItemChildren")
+  title      String
+  type       MenuItemType
+  url        String?
+  resourceId String?
+  tags       String[]     @default([])
+  position   Int
+
+  @@index([menuId, parentId, position])
+  @@index([storeId])
+}
+
+enum ShopPolicyType {
+  CONTACT_INFORMATION
+  LEGAL_NOTICE
+  PRIVACY_POLICY
+  REFUND_POLICY
+  SHIPPING_POLICY
+  SUBSCRIPTION_POLICY
+  TERMS_OF_SALE
+  TERMS_OF_SERVICE
+}
+
+model ShopPolicy {
+  id        String         @id @default(uuid(7))
+  storeId   String
+  store     Store          @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  type      ShopPolicyType
+  title     String
+  body      String         @default("")
+  createdAt DateTime       @default(now())
+  updatedAt DateTime       @updatedAt
+
+  @@unique([storeId, type])
+}
+
+// ───────────────────────── Theme (JSON sections) ─────────────────────────
+
+enum ThemeRole {
+  MAIN
+  UNPUBLISHED
+  DEVELOPMENT
+  ARCHIVED
+}
+
+enum ThemeTemplateType {
+  INDEX
+  PRODUCT
+  COLLECTION
+  LIST_COLLECTIONS
+  PAGE
+  BLOG
+  ARTICLE
+  CART
+  SEARCH
+  PASSWORD
+  NOT_FOUND
+  CUSTOMERS_LOGIN
+  CUSTOMERS_ACCOUNT
+  CUSTOMERS_ORDER
+  CUSTOMERS_ADDRESSES
+  GIFT_CARD
+  METAOBJECT
+}
+
+model Theme {
+  id               String    @id @default(uuid(7))
+  storeId          String
+  store            Store     @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  name             String
+  role             ThemeRole @default(UNPUBLISHED)
+  themeKey         String
+  themeVersion     String
+  settingsData     Json      @default("{}")
+  customCss        String?
+  processing       Boolean   @default(false)
+  processingFailed Boolean   @default(false)
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+
+  templates     ThemeTemplate[]
+  sectionGroups ThemeSectionGroup[]
+
+  @@index([storeId, role])
+}
+
+model ThemeTemplate {
+  id           String            @id @default(uuid(7))
+  storeId      String
+  store        Store             @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  themeId      String
+  theme        Theme             @relation(fields: [themeId], references: [id], onDelete: Cascade)
+  templateType ThemeTemplateType
+  suffix       String            @default("")
+  name         String?
+  sectionsJson Json
+  createdAt    DateTime          @default(now())
+  updatedAt    DateTime          @updatedAt
+
+  @@unique([themeId, templateType, suffix])
+  @@index([storeId])
+}
+
+model ThemeSectionGroup {
+  id        String   @id @default(uuid(7))
+  storeId   String
+  store     Store    @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  themeId   String
+  theme     Theme    @relation(fields: [themeId], references: [id], onDelete: Cascade)
+  name      String
+  json      Json
+  updatedAt DateTime @updatedAt
+
+  @@unique([themeId, name])
+  @@index([storeId])
+}
+
 // ───────────────────────── BETTER AUTH (generated) ─────────────────────────
 
 model User {
@@ -385,12 +938,12 @@ model Organization {
 }
 
 model Member {
-  id             String       @id
+  id             String              @id
   organizationId String
-  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  organization   Organization        @relation(fields: [organizationId], references: [id], onDelete: Cascade)
   userId         String
-  user           User         @relation(fields: [userId], references: [id], onDelete: Cascade)
-  role           String       @default("member")
+  user           User                @relation(fields: [userId], references: [id], onDelete: Cascade)
+  role           String              @default("member")
   createdAt      DateTime
   staffProfile   StaffMemberProfile?
 

@@ -1,7 +1,8 @@
 import { notFound } from "next/navigation";
 import { getStoreByHandle } from "@/server/modules/stores";
+import { suspended } from "@/components/suspended";
 
-export default async function StorefrontHome({ params }: { params: Promise<{ store: string }> }) {
+export default suspended(async function StorefrontHome({ params }: PageProps<"/s/[store]">) {
   const { store: handle } = await params;
   const store = await getStoreByHandle(handle);
   if (!store) notFound();
@@ -12,4 +13,4 @@ export default async function StorefrontHome({ params }: { params: Promise<{ sto
       <p className="max-w-md text-neutral-600">{store.description ?? "This store is being set up. Products, collections and checkout arrive in the next phases."}</p>
     </main>
   );
-}
+}, null);

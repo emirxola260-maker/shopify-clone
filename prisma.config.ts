@@ -1,4 +1,5 @@
-import "dotenv/config";
+import { config as loadEnv } from "dotenv";
+loadEnv({ path: [".env.local", ".env"], quiet: true });
 import { defineConfig, env } from "prisma/config";
 
 // Migrations and seeding use the direct (session-mode) connection.

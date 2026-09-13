@@ -6,10 +6,11 @@ import { storefrontUrl } from "@/lib/hosts";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { SignOutButton } from "@/components/platform/sign-out-button";
+import { suspended } from "@/components/suspended";
 
 export const metadata = { title: "Your stores" };
 
-export default async function StoresPage() {
+export default suspended(async function StoresPage() {
   const session = await requireUserOrRedirect("/stores");
   const stores = await listStoresForUser(session.user.id);
 
@@ -66,4 +67,4 @@ export default async function StoresPage() {
       )}
     </main>
   );
-}
+});
