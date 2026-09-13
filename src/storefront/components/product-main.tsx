@@ -1,6 +1,7 @@
 "use client";
 
-import { useEffect, useMemo, useState, useTransition } from "react";
+import { useEffect, useState, useTransition } from "react";
+import { useSearchParams } from "next/navigation";
 import { Minus, Plus } from "lucide-react";
 import { useStorefront } from "@/storefront/context";
 import { addToCartAction } from "@/storefront/actions";
@@ -27,14 +28,9 @@ export function ProductMain({
 }) {
   const { storeId, money, setCart, openDrawer, cartType, href } = useStorefront();
 
-  const initialVariant = useMemo(() => {
-    if (typeof window !== "undefined") {
-      const id = new URLSearchParams(window.location.search).get("variant");
-      const v = product.variants.find((x) => x.id === id);
-      if (v) return v;
-    }
-    return product.variants.find((v) => v.available) ?? product.variants[0];
-  }, [product]);
+  const searchParams = useSearchParams();
+  const initialVariant =
+    product.variants.find((x) => x.id === searchParams.get("variant")) ?? product.variants.find((v) => v.available) ?? product.variants[0];
 
   const [selected, setSelected] = useState<string[]>(initialVariant.options);
   const [quantity, setQuantity] = useState(1);
@@ -44,9 +40,16 @@ export function ProductMain({
   const variant = product.variants.find((v) => v.options.every((o, i) => o === selected[i]));
   const [activeMedia, setActiveMedia] = useState<string | null>(variant?.mediaId ?? product.media[0]?.id ?? null);
 
+  /** Choose an option value; the gallery follows the new variant's image. */
+  const choose = (optionIndex: number, value: string) => {
+    const next = selected.map((x, k) => (k === optionIndex ? value : x));
+    setSelected(next);
+    const v = product.variants.find((x) => x.options.every((o, i) => o === next[i]));
+    if (v?.mediaId) setActiveMedia(v.mediaId);
+  };
+
   useEffect(() => {
     if (!variant) return;
-    if (variant.mediaId) setActiveMedia(variant.mediaId);
     const url = new URL(window.location.href);
     if (product.variants.length > 1) url.searchParams.set("variant", variant.id);
     window.history.replaceState(null, "", url);
@@ -138,7 +141,7 @@ export function ProductMain({
                         <select
                           className="h-11 w-full rounded-[var(--sf-radius)] border border-[color-mix(in_srgb,var(--sf-text)_25%,transparent)] bg-transparent px-3"
                           value={selected[i]}
-                          onChange={(e) => setSelected((s) => s.map((x, k) => (k === i ? e.target.value : x)))}
+                          onChange={(e) => choose(i, e.target.value)}
                         >
                           {option.values.map((v) => (
                             <option key={v.name} value={v.name}>
@@ -162,7 +165,7 @@ export function ProductMain({
                                 key={v.name}
                                 type="button"
                                 aria-pressed={isSelected}
-                                onClick={() => setSelected((s) => s.map((x, k) => (k === i ? v.name : x)))}
+                                onClick={() => choose(i, v.name)}
                                 className={cn(
                                   "min-w-12 rounded-full border px-4 py-2 text-sm transition",
                                   isSelected ? "border-[var(--sf-text)] bg-[var(--sf-text)] text-[var(--sf-bg)]" : "border-[color-mix(in_srgb,var(--sf-text)_25%,transparent)] hover:border-[var(--sf-text)]",

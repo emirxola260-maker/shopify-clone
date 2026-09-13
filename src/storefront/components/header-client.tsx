@@ -138,11 +138,10 @@ function SearchOverlay({ onClose }: { onClose: () => void }) {
     return () => window.removeEventListener("keydown", onKey);
   }, [onClose]);
 
+  const visible = q.trim().length >= 2 ? results : null;
+
   useEffect(() => {
-    if (q.trim().length < 2) {
-      setResults(null);
-      return;
-    }
+    if (q.trim().length < 2) return;
     const ctrl = new AbortController();
     const t = setTimeout(() => {
       fetch(`/api/storefront/search?store=${encodeURIComponent(storeId)}&q=${encodeURIComponent(q)}`, { signal: ctrl.signal })
@@ -175,13 +174,13 @@ function SearchOverlay({ onClose }: { onClose: () => void }) {
             <X className="size-5" />
           </button>
         </form>
-        {results && (results.products.length > 0 || results.collections.length > 0) && (
+        {visible && (visible.products.length > 0 || visible.collections.length > 0) && (
           <div className="mx-auto grid max-w-[var(--sf-page-width)] gap-6 border-t border-[color-mix(in_srgb,var(--sf-text)_10%,transparent)] px-5 py-5 sm:grid-cols-[1fr_2fr]">
-            {results.collections.length > 0 && (
+            {visible.collections.length > 0 && (
               <div>
                 <p className="mb-2 text-xs uppercase tracking-wider opacity-60">Collections</p>
                 <ul className="space-y-1 text-sm">
-                  {results.collections.map((c) => (
+                  {visible.collections.map((c) => (
                     <li key={c.handle}>
                       <Link href={href(`/collections/${c.handle}`)} onClick={onClose} className="hover:underline">
                         {c.title}
@@ -194,7 +193,7 @@ function SearchOverlay({ onClose }: { onClose: () => void }) {
             <div>
               <p className="mb-2 text-xs uppercase tracking-wider opacity-60">Products</p>
               <ul className="space-y-2">
-                {results.products.map((p) => (
+                {visible.products.map((p) => (
                   <li key={p.id}>
                     <Link href={href(`/products/${p.handle}`)} onClick={onClose} className="flex items-center gap-3 hover:underline">
                       <span className="size-12 shrink-0 overflow-hidden rounded bg-[var(--sf-muted)]">

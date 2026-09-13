@@ -97,9 +97,16 @@ export function ProductForm(props: ProductFormProps) {
         return;
       }
       toast.success(productId ? "Product saved" : "Product created");
-      setBaseline(JSON.stringify({ f: form, m: media.map((m) => m.id) }));
-      if (!productId) router.replace(`/store/${handle}/products/${res.data.id}`);
-      else router.refresh();
+      if (!productId) {
+        // Next keeps visited routes mounted (hidden); reset so "Add product" starts blank next time
+        setForm(props.initial);
+        setMedia([]);
+        setBaseline(JSON.stringify({ f: props.initial, m: [] }));
+        router.replace(`/store/${handle}/products/${res.data.id}`);
+      } else {
+        setBaseline(JSON.stringify({ f: form, m: media.map((m) => m.id) }));
+        router.refresh();
+      }
     });
 
   const discard = () => {

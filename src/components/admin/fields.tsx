@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useId, useState } from "react";
+import { useId, useState } from "react";
 import { X } from "lucide-react";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -41,11 +41,12 @@ export function MoneyInput({
   ariaLabel?: string;
 }) {
   const [text, setText] = useState(value == null ? "" : toMajorString(value, currency));
-  useEffect(() => {
-    const parsed = parseMoney(text, currency);
-    if (parsed !== value) setText(value == null ? "" : toMajorString(value, currency));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [value, currency]);
+  // re-sync the visible text when the value changes from outside (e.g. Discard)
+  const [synced, setSynced] = useState({ value, currency });
+  if (synced.value !== value || synced.currency !== currency) {
+    setSynced({ value, currency });
+    if (parseMoney(text, currency) !== value) setText(value == null ? "" : toMajorString(value, currency));
+  }
   const symbol = new Intl.NumberFormat("en", { style: "currency", currency }).formatToParts(0).find((p) => p.type === "currency")?.value ?? currency;
   return (
     <div className="relative">

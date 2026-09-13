@@ -1,7 +1,7 @@
 "use client";
 
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
-import { useState, useTransition } from "react";
+import { useOptimistic, useState, useTransition } from "react";
 import { SlidersHorizontal, X } from "lucide-react";
 import { toMajorString } from "@/lib/money";
 import { cn } from "@/lib/utils";
@@ -20,15 +20,21 @@ type Props = {
 export function CollectionToolbar({ sortOptions, sort, total, enableFiltering, enableSorting, facets, currency }: Props) {
   const router = useRouter();
   const pathname = usePathname();
-  const params = useSearchParams();
+  const searchParams = useSearchParams();
   const [open, setOpen] = useState(false);
   const [pending, start] = useTransition();
+  // show the new filter state immediately while the navigation is in flight
+  const [optimistic, setOptimistic] = useOptimistic(searchParams.toString());
+  const params = new URLSearchParams(optimistic);
 
   const apply = (mutate: (p: URLSearchParams) => void) => {
-    const next = new URLSearchParams(params.toString());
+    const next = new URLSearchParams(optimistic);
     mutate(next);
     next.delete("page");
-    start(() => router.push(`${pathname}${next.size ? `?${next}` : ""}`, { scroll: false }));
+    start(() => {
+      setOptimistic(next.toString());
+      router.push(`${pathname}${next.size ? `?${next}` : ""}`, { scroll: false });
+    });
   };
   const toggle = (key: string, value: string) =>
     apply((p) => {
@@ -160,7 +166,7 @@ export function CollectionToolbar({ sortOptions, sort, total, enableFiltering, e
             </li>
           ))}
           <li>
-            <button type="button" onClick={() => start(() => router.push(pathname, { scroll: false }))} className="px-2 py-1 text-xs underline underline-offset-4">
+            <button type="button" onClick={() => apply((p) => [...p.keys()].filter((k) => k !== "sort").forEach((k) => p.delete(k)))} className="px-2 py-1 text-xs underline underline-offset-4">
               Remove all
             </button>
           </li>

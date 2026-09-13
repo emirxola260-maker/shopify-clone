@@ -55,7 +55,8 @@ test("sign up, create two stores, switch, open storefronts", async ({ page }) =>
   // Each subdomain renders its own storefront (public, no session needed)
   for (const store of [storeA, storeB]) {
     await page.goto(`http://${store.handle}.localhost:3000/`);
-    await expect(page.getByRole("heading", { level: 1 })).toHaveText(store.name);
+    // new stores get the default theme; its header links the store name to the home page
+    await expect(page.getByRole("banner").getByRole("link", { name: store.name })).toBeVisible();
   }
 
   // A signed-out visitor cannot open the admin

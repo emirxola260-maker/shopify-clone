@@ -53,6 +53,9 @@ async function main() {
   const { seedStoreDefaults } = await import("../src/server/modules/stores");
   await db.$transaction((tx) => seedStoreDefaults(tx, store), { timeout: 30_000 });
 
+  const { seedSampleCatalog } = await import("./sample-catalog");
+  if (await seedSampleCatalog(db, store.id)) console.log("Seeded sample catalog (8 products, 4 collections)");
+
   const member = await db.member.findFirstOrThrow({ where: { organizationId: organization.id, userId: user.id } });
   await db.staffMemberProfile.upsert({
     where: { memberId: member.id },

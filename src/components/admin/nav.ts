@@ -54,7 +54,7 @@ export const adminNav: NavItem[] = [
     children: [
       { label: "Metaobjects", href: "/content/metaobjects" },
       { label: "Files", href: "/content/files" },
-      { label: "Menus", href: "/content/menus" },
+      { label: "Menus", href: "/online-store/navigation" },
     ],
   },
   { label: "Analytics", href: "/analytics", icon: BarChart3, children: [{ label: "Reports", href: "/analytics/reports" }] },

@@ -16,6 +16,8 @@ export function RichTextEditor({ value, onChange, placeholder, minHeight = 160, 
       attributes: {
         class: "sf-rte prose-sm max-w-none px-3 py-2 outline-none",
         style: `min-height:${minHeight}px`,
+        role: "textbox",
+        "aria-multiline": "true",
         "aria-label": ariaLabel ?? "Rich text editor",
         ...(placeholder ? { "data-placeholder": placeholder } : {}),
       },
