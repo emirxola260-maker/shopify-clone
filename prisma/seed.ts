@@ -50,11 +50,8 @@ async function main() {
     },
   });
 
-  await db.location.upsert({
-    where: { storeId_name: { storeId: store.id, name: "Shop location" } },
-    update: {},
-    create: { storeId: store.id, name: "Shop location", countryCode: STORE.countryCode, isDefault: true },
-  });
+  const { seedStoreDefaults } = await import("../src/server/modules/stores");
+  await db.$transaction((tx) => seedStoreDefaults(tx, store), { timeout: 30_000 });
 
   const member = await db.member.findFirstOrThrow({ where: { organizationId: organization.id, userId: user.id } });
   await db.staffMemberProfile.upsert({

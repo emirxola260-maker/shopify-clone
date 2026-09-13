@@ -1,0 +1,372 @@
+import "server-only";
+import { cacheLife, cacheTag } from "next/cache";
+import type { Prisma } from "@/generated/prisma/client";
+import { db } from "@/server/db";
+import { tags } from "@/server/cache";
+import { loadPublishedTheme } from "@/server/modules/theme";
+import { resolveMenu } from "@/server/modules/menus";
+
+/** Products a shopper may see. */
+const visible = { status: "ACTIVE", publishedAt: { not: null } } satisfies Prisma.ProductWhereInput;
+
+const cardInclude = {
+  media: { orderBy: { position: "asc" }, take: 2, include: { mediaFile: { select: { url: true, alt: true, width: true, height: true } } } },
+  variants: {
+    orderBy: { position: "asc" },
+    select: {
+      id: true,
+      price: true,
+      compareAtPrice: true,
+      inventoryPolicy: true,
+      inventoryItem: { select: { tracked: true, inventoryLevels: { select: { available: true } } } },
+    },
+  },
+} satisfies Prisma.ProductInclude;
+
+type CardRow = Prisma.ProductGetPayload<{ include: typeof cardInclude }>;
+
+export type ProductCard = {
+  id: string;
+  title: string;
+  handle: string;
+  vendor: string;
+  productType: string;
+  createdAt: string;
+  image: { url: string; alt: string | null } | null;
+  secondImage: { url: string; alt: string | null } | null;
+  price: number;
+  compareAtPrice: number | null;
+  priceVaries: boolean;
+  available: boolean;
+  firstVariantId: string | null;
+  variantCount: number;
+};
+
+type VariantStock = { inventoryPolicy: string; inventoryItem: { tracked: boolean; inventoryLevels: { available: number }[] } };
+
+export function variantAvailable(v: VariantStock) {
+  if (!v.inventoryItem.tracked || v.inventoryPolicy === "CONTINUE") return true;
+  return v.inventoryItem.inventoryLevels.reduce((s, l) => s + l.available, 0) > 0;
+}
+
+function toCard(p: CardRow): ProductCard {
+  const cheapest = [...p.variants].sort((a, b) => a.price - b.price)[0];
+  const prices = new Set(p.variants.map((v) => v.price));
+  const img = (i: number) => (p.media[i] ? { url: p.media[i].mediaFile.url, alt: p.media[i].alt ?? p.media[i].mediaFile.alt } : null);
+  return {
+    id: p.id,
+    title: p.title,
+    handle: p.handle,
+    vendor: p.vendor,
+    productType: p.productType,
+    createdAt: p.createdAt.toISOString(),
+    image: img(0),
+    secondImage: img(1),
+    price: cheapest?.price ?? 0,
+    compareAtPrice: cheapest?.compareAtPrice && cheapest.compareAtPrice > cheapest.price ? cheapest.compareAtPrice : null,
+    priceVaries: prices.size > 1,
+    available: p.variants.some(variantAvailable),
+    firstVariantId: p.variants.find(variantAvailable)?.id ?? p.variants[0]?.id ?? null,
+    variantCount: p.variants.length,
+  };
+}
+
+export async function getTheme(storeId: string) {
+  "use cache";
+  cacheLife("hours");
+  cacheTag(tags.theme(storeId));
+  return loadPublishedTheme(storeId);
+}
+
+export async function getMenu(storeId: string, handle: string) {
+  "use cache";
+  cacheLife("hours");
+  cacheTag(tags.menus(storeId), tags.products(storeId), tags.collections(storeId));
+  return resolveMenu(storeId, handle);
+}
+
+export async function getProductByHandle(storeId: string, handle: string) {
+  "use cache";
+  cacheLife("hours");
+  cacheTag(tags.products(storeId));
+  const p = await db.product.findFirst({
+    where: { storeId, handle, ...visible },
+    include: {
+      options: { orderBy: { position: "asc" }, include: { optionValues: { orderBy: { position: "asc" } } } },
+      variants: {
+        orderBy: { position: "asc" },
+        include: {
+          optionValues: { include: { optionValue: { select: { name: true } } } },
+          inventoryItem: { select: { tracked: true, requiresShipping: true, inventoryLevels: { select: { available: true } } } },
+          media: { select: { mediaFileId: true } },
+        },
+      },
+      media: { orderBy: { position: "asc" }, include: { mediaFile: { select: { id: true, url: true, alt: true, width: true, height: true, mimeType: true } } } },
+    },
+  });
+  if (!p) return null;
+  cacheTag(tags.product(p.id));
+  return {
+    id: p.id,
+    title: p.title,
+    handle: p.handle,
+    vendor: p.vendor,
+    productType: p.productType,
+    tags: p.tags,
+    descriptionHtml: p.descriptionHtml,
+    seoTitle: p.seoTitle,
+    seoDescription: p.seoDescription,
+    options: p.options.map((o) => ({ name: o.name, values: o.optionValues.map((v) => ({ name: v.name, swatchColor: v.swatchColor })) })),
+    media: p.media.map((m) => ({ id: m.mediaFile.id, url: m.mediaFile.url, alt: m.alt ?? m.mediaFile.alt ?? p.title, mimeType: m.mediaFile.mimeType })),
+    variants: p.variants.map((v) => {
+      const byOption = new Map(v.optionValues.map((ov) => [ov.optionId, ov.optionValue.name]));
+      const stock = v.inventoryItem.inventoryLevels.reduce((s, l) => s + l.available, 0);
+      return {
+        id: v.id,
+        title: v.title,
+        sku: v.sku,
+        price: v.price,
+        compareAtPrice: v.compareAtPrice && v.compareAtPrice > v.price ? v.compareAtPrice : null,
+        options: p.options.map((o) => byOption.get(o.id) ?? ""),
+        available: variantAvailable({ inventoryPolicy: v.inventoryPolicy, inventoryItem: v.inventoryItem }),
+        quantityAvailable: v.inventoryItem.tracked && v.inventoryPolicy === "DENY" ? stock : null,
+        mediaId: v.media?.mediaFileId ?? null,
+      };
+    }),
+  };
+}
+export type StorefrontProduct = NonNullable<Awaited<ReturnType<typeof getProductByHandle>>>;
+
+export async function getCollectionByHandle(storeId: string, handle: string) {
+  "use cache";
+  cacheLife("hours");
+  cacheTag(tags.collections(storeId));
+  if (handle === "all") return { id: null, title: "Products", handle: "all", descriptionHtml: "", imageUrl: null, sortOrder: "BEST_SELLING" as const, seoTitle: null, seoDescription: null };
+  const c = await db.collection.findFirst({ where: { storeId, handle, publishedAt: { not: null } }, include: { image: { select: { url: true } } } });
+  if (!c) return null;
+  cacheTag(tags.collection(c.id));
+  return { id: c.id, title: c.title, handle: c.handle, descriptionHtml: c.descriptionHtml, imageUrl: c.image?.url ?? null, sortOrder: c.sortOrder, seoTitle: c.seoTitle, seoDescription: c.seoDescription };
+}
+
+export type SortKey = "manual" | "best-selling" | "title-ascending" | "title-descending" | "price-ascending" | "price-descending" | "created-ascending" | "created-descending";
+
+export const SORT_OPTIONS: { value: SortKey; label: string }[] = [
+  { value: "manual", label: "Featured" },
+  { value: "best-selling", label: "Best selling" },
+  { value: "title-ascending", label: "Alphabetically, A-Z" },
+  { value: "title-descending", label: "Alphabetically, Z-A" },
+  { value: "price-ascending", label: "Price, low to high" },
+  { value: "price-descending", label: "Price, high to low" },
+  { value: "created-ascending", label: "Date, old to new" },
+  { value: "created-descending", label: "Date, new to old" },
+];
+
+const SORT_FROM_COLLECTION: Record<string, SortKey> = {
+  MANUAL: "manual",
+  BEST_SELLING: "best-selling",
+  ALPHA_ASC: "title-ascending",
+  ALPHA_DESC: "title-descending",
+  PRICE_ASC: "price-ascending",
+  PRICE_DESC: "price-descending",
+  CREATED: "created-ascending",
+  CREATED_DESC: "created-descending",
+};
+export const defaultSortFor = (collectionSortOrder: string) => SORT_FROM_COLLECTION[collectionSortOrder] ?? "best-selling";
+
+export type ProductFilters = { available?: "1" | "0"; priceMin?: number; priceMax?: number; types?: string[]; vendors?: string[] };
+
+/**
+ * Products of a collection (or the whole catalog when collectionId is null), with
+ * storefront filtering, sorting and pagination. Cached per argument set.
+ */
+export async function getCollectionProducts(
+  storeId: string,
+  collectionId: string | null,
+  opts: { sort: SortKey; page: number; perPage: number; filters: ProductFilters },
+) {
+  "use cache";
+  cacheLife("hours");
+  cacheTag(tags.products(storeId), tags.collections(storeId));
+  if (collectionId) cacheTag(tags.collection(collectionId));
+
+  const rows = await db.product.findMany({
+    where: { storeId, ...visible, ...(collectionId ? { collections: { some: { collectionId } } } : {}) },
+    include: { ...cardInclude, collections: collectionId ? { where: { collectionId }, select: { position: true } } : false },
+  });
+
+  const facets = {
+    types: [...new Set(rows.map((r) => r.productType).filter(Boolean))].sort(),
+    vendors: [...new Set(rows.map((r) => r.vendor).filter(Boolean))].sort(),
+    priceMax: Math.max(0, ...rows.flatMap((r) => r.variants.map((v) => v.price))),
+  };
+
+  let cards = rows.map((r) => ({ card: toCard(r), position: (r as unknown as { collections?: { position: number | null }[] }).collections?.[0]?.position ?? Number.MAX_SAFE_INTEGER }));
+  const f = opts.filters;
+  cards = cards.filter(({ card }) => {
+    if (f.available === "1" && !card.available) return false;
+    if (f.available === "0" && card.available) return false;
+    if (f.priceMin != null && card.price < f.priceMin) return false;
+    if (f.priceMax != null && card.price > f.priceMax) return false;
+    if (f.types?.length && !f.types.includes(card.productType)) return false;
+    if (f.vendors?.length && !f.vendors.includes(card.vendor)) return false;
+    return true;
+  });
+
+  const by = (fn: (a: ProductCard, b: ProductCard) => number) => cards.sort((a, b) => fn(a.card, b.card));
+  switch (opts.sort) {
+    case "title-ascending":
+      by((a, b) => a.title.localeCompare(b.title));
+      break;
+    case "title-descending":
+      by((a, b) => b.title.localeCompare(a.title));
+      break;
+    case "price-ascending":
+      by((a, b) => a.price - b.price);
+      break;
+    case "price-descending":
+      by((a, b) => b.price - a.price);
+      break;
+    case "created-ascending":
+      by((a, b) => a.createdAt.localeCompare(b.createdAt));
+      break;
+    case "created-descending":
+      by((a, b) => b.createdAt.localeCompare(a.createdAt));
+      break;
+    case "manual":
+      cards.sort((a, b) => a.position - b.position || a.card.title.localeCompare(b.card.title));
+      break;
+    default:
+      // best selling needs order history (Phase 2); fall back to manual position, then newest
+      cards.sort((a, b) => a.position - b.position || b.card.createdAt.localeCompare(a.card.createdAt));
+  }
+
+  const total = cards.length;
+  const start = (opts.page - 1) * opts.perPage;
+  return { total, page: opts.page, perPage: opts.perPage, products: cards.slice(start, start + opts.perPage).map((c) => c.card), facets };
+}
+
+export async function searchProducts(storeId: string, q: string, page: number, perPage: number) {
+  "use cache";
+  cacheLife("minutes");
+  cacheTag(tags.products(storeId));
+  const term = q.trim();
+  if (!term) return { total: 0, products: [] as ProductCard[] };
+  const where: Prisma.ProductWhereInput = {
+    storeId,
+    ...visible,
+    OR: [
+      { title: { contains: term, mode: "insensitive" } },
+      { vendor: { contains: term, mode: "insensitive" } },
+      { productType: { contains: term, mode: "insensitive" } },
+      { tags: { has: term } },
+      { descriptionHtml: { contains: term, mode: "insensitive" } },
+      { variants: { some: { sku: { equals: term, mode: "insensitive" } } } },
+    ],
+  };
+  const [total, rows] = await Promise.all([
+    db.product.count({ where }),
+    db.product.findMany({ where, include: cardInclude, orderBy: { title: "asc" }, skip: (page - 1) * perPage, take: perPage }),
+  ]);
+  return { total, products: rows.map(toCard) };
+}
+
+/** Predictive search for the header search box. */
+export async function predictiveSearch(storeId: string, q: string) {
+  "use cache";
+  cacheLife("minutes");
+  cacheTag(tags.products(storeId), tags.collections(storeId));
+  const term = q.trim();
+  if (term.length < 2) return { products: [] as ProductCard[], collections: [] as { title: string; handle: string }[] };
+  const [products, collections] = await Promise.all([
+    db.product.findMany({ where: { storeId, ...visible, title: { contains: term, mode: "insensitive" } }, include: cardInclude, take: 6, orderBy: { title: "asc" } }),
+    db.collection.findMany({ where: { storeId, publishedAt: { not: null }, title: { contains: term, mode: "insensitive" } }, select: { title: true, handle: true }, take: 4 }),
+  ]);
+  return { products: products.map(toCard), collections };
+}
+
+export async function getProductCardsForCollection(storeId: string, collectionIdOrHandle: string | null, limit: number) {
+  "use cache";
+  cacheLife("hours");
+  cacheTag(tags.products(storeId), tags.collections(storeId));
+  let collectionId: string | null = null;
+  if (collectionIdOrHandle) {
+    const c = await db.collection.findFirst({ where: { storeId, OR: [{ id: collectionIdOrHandle }, { handle: collectionIdOrHandle }] }, select: { id: true } });
+    collectionId = c?.id ?? null;
+  }
+  const rows = await db.product.findMany({
+    where: { storeId, ...visible, ...(collectionId ? { collections: { some: { collectionId } } } : {}) },
+    include: cardInclude,
+    orderBy: { createdAt: "desc" },
+    take: limit,
+  });
+  return rows.map(toCard);
+}
+
+export async function listStorefrontCollections(storeId: string, ids?: string[]) {
+  "use cache";
+  cacheLife("hours");
+  cacheTag(tags.collections(storeId));
+  const rows = await db.collection.findMany({
+    where: { storeId, publishedAt: { not: null }, ...(ids?.length ? { id: { in: ids } } : {}) },
+    include: {
+      image: { select: { url: true, alt: true } },
+      products: { take: 1, orderBy: { position: "asc" }, include: { product: { select: { media: { take: 1, orderBy: { position: "asc" }, include: { mediaFile: { select: { url: true } } } } } } } },
+    },
+    orderBy: { title: "asc" },
+  });
+  const list = rows.map((c) => ({
+    id: c.id,
+    title: c.title,
+    handle: c.handle,
+    productsCount: c.productsCount,
+    imageUrl: c.image?.url ?? c.products[0]?.product.media[0]?.mediaFile.url ?? null,
+  }));
+  return ids?.length ? ids.map((id) => list.find((c) => c.id === id)).filter((c): c is (typeof list)[number] => Boolean(c)) : list;
+}
+
+export async function getRecommendations(storeId: string, productId: string, limit: number) {
+  "use cache";
+  cacheLife("hours");
+  cacheTag(tags.products(storeId));
+  const source = await db.product.findFirst({ where: { id: productId, storeId }, select: { productType: true, collections: { select: { collectionId: true } } } });
+  if (!source) return [];
+  const rows = await db.product.findMany({
+    where: {
+      storeId,
+      ...visible,
+      id: { not: productId },
+      OR: [{ collections: { some: { collectionId: { in: source.collections.map((c) => c.collectionId) } } } }, ...(source.productType ? [{ productType: source.productType }] : [])],
+    },
+    include: cardInclude,
+    take: limit,
+    orderBy: { createdAt: "desc" },
+  });
+  if (rows.length >= limit) return rows.map(toCard);
+  const filler = await db.product.findMany({ where: { storeId, ...visible, id: { notIn: [productId, ...rows.map((r) => r.id)] } }, include: cardInclude, take: limit - rows.length, orderBy: { createdAt: "desc" } });
+  return [...rows, ...filler].map(toCard);
+}
+
+export async function getPolicy(storeId: string, type: string) {
+  "use cache";
+  cacheLife("days");
+  cacheTag(tags.policies(storeId));
+  return db.shopPolicy.findFirst({ where: { storeId, type: type as never }, select: { title: true, body: true, type: true } });
+}
+
+export async function listPolicies(storeId: string) {
+  "use cache";
+  cacheLife("days");
+  cacheTag(tags.policies(storeId));
+  return db.shopPolicy.findMany({ where: { storeId, body: { not: "" } }, select: { title: true, type: true }, orderBy: { type: "asc" } });
+}
+
+export async function getSitemapEntries(storeId: string) {
+  "use cache";
+  cacheLife("hours");
+  cacheTag(tags.products(storeId), tags.collections(storeId));
+  const [products, collections] = await Promise.all([
+    db.product.findMany({ where: { storeId, ...visible }, select: { handle: true, updatedAt: true } }),
+    db.collection.findMany({ where: { storeId, publishedAt: { not: null } }, select: { handle: true, updatedAt: true } }),
+  ]);
+  return { products, collections };
+}

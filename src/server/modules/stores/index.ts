@@ -1,6 +1,10 @@
 import "server-only";
 import { headers } from "next/headers";
-import { cacheLife, cacheTag, revalidateTag } from "next/cache";
+import { cacheLife, cacheTag } from "next/cache";
+import type { Prisma } from "@/generated/prisma/client";
+import { invalidate, tags } from "@/server/cache";
+import { installDefaultTheme } from "@/server/modules/theme";
+import { DEFAULT_MENUS, defaultPolicies } from "@/storefront/theme/defaults";
 import { auth } from "@/server/auth";
 import { db } from "@/server/db";
 import { UserError } from "@/lib/action";
@@ -26,8 +30,33 @@ export async function listStoresForUser(userId: string) {
     .map((m) => ({ role: m.role, handle: m.organization.slug, store: m.organization.store! }));
 }
 
-export function storeTag(storeId: string) {
-  return `store:${storeId}`;
+export const storeTag = tags.store;
+
+/**
+ * Everything Shopify creates with a new shop: default location, published theme,
+ * main + footer menus and starter policies. Idempotent per resource.
+ */
+export async function seedStoreDefaults(tx: Prisma.TransactionClient, store: { id: string; name: string; countryCode: string | null }) {
+  if (!(await tx.location.findFirst({ where: { storeId: store.id } }))) {
+    await tx.location.create({ data: { storeId: store.id, name: "Shop location", countryCode: store.countryCode ?? "US", isDefault: true } });
+  }
+  if (!(await tx.theme.findFirst({ where: { storeId: store.id, role: "MAIN" } }))) {
+    await installDefaultTheme(tx, store.id);
+  }
+  for (const menu of DEFAULT_MENUS) {
+    if (await tx.menu.findFirst({ where: { storeId: store.id, handle: menu.handle } })) continue;
+    const m = await tx.menu.create({ data: { storeId: store.id, handle: menu.handle, title: menu.title, isDefault: true } });
+    await tx.menuItem.createMany({
+      data: menu.items.map((item, position) => ({ storeId: store.id, menuId: m.id, title: item.title, type: item.type, url: "url" in item ? item.url : null, position })),
+    });
+  }
+  for (const policy of defaultPolicies(store.name)) {
+    await tx.shopPolicy.upsert({
+      where: { storeId_type: { storeId: store.id, type: policy.type } },
+      create: { storeId: store.id, ...policy },
+      update: {},
+    });
+  }
 }
 
 /** Storefront-facing store lookup by handle, cached and tagged. */
@@ -66,7 +95,8 @@ export async function createStore(input: CreateStoreInput, user: { id: string; e
   });
   if (!organization) throw new UserError("Could not create the store.");
 
-  const store = await db.$transaction(async (tx) => {
+  const store = await db.$transaction(
+    async (tx) => {
     const store = await tx.store.create({
       data: {
         id: organization.id,
@@ -78,9 +108,7 @@ export async function createStore(input: CreateStoreInput, user: { id: string; e
         ianaTimezone: input.ianaTimezone ?? "UTC",
       },
     });
-    await tx.location.create({
-      data: { storeId: store.id, name: "Shop location", countryCode: store.countryCode!, isDefault: true, fulfillmentPriority: 0 },
-    });
+    await seedStoreDefaults(tx, store);
     const member = await tx.member.findFirst({ where: { organizationId: organization.id, userId: user.id } });
     if (member) {
       await tx.staffMemberProfile.create({ data: { storeId: store.id, memberId: member.id, isShopOwner: true } });
@@ -89,7 +117,9 @@ export async function createStore(input: CreateStoreInput, user: { id: string; e
       data: { storeId: store.id, subjectType: "STORE", subjectId: store.id, action: "create", message: `${user.name} created the store`, userId: user.id, attributeToUser: true },
     });
     return store;
-  });
+    },
+    { timeout: 30_000 },
+  );
 
   await auth.api.setActiveOrganization({ headers: await headers(), body: { organizationId: organization.id } });
   return { store, handle };
@@ -98,6 +128,6 @@ export async function createStore(input: CreateStoreInput, user: { id: string; e
 export async function updateStoreSettings(storeId: string, data: Partial<Pick<CreateStoreInput, "name" | "currencyCode" | "countryCode" | "ianaTimezone">> & Record<string, unknown>) {
   const store = await db.store.update({ where: { id: storeId }, data });
   if (data.name) await db.organization.update({ where: { id: storeId }, data: { name: data.name } });
-  revalidateTag(storeTag(storeId), "max");
+  invalidate(tags.store(storeId));
   return store;
 }

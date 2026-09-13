@@ -97,6 +97,8 @@ model Store {
   themes                     Theme[]
   themeTemplates             ThemeTemplate[]
   themeSectionGroups         ThemeSectionGroup[]
+  carts                      Cart[]
+  cartLines                  CartLine[]
 }
 
 model StaffMemberProfile {
@@ -480,6 +482,7 @@ model ProductVariant {
   updatedAt       DateTime                      @updatedAt
 
   optionValues ProductVariantOptionValue[]
+  cartLines    CartLine[]
 
   @@unique([productId, optionValuesKey])
   @@unique([productId, position])
@@ -845,6 +848,55 @@ model ThemeSectionGroup {
   updatedAt DateTime @updatedAt
 
   @@unique([themeId, name])
+  @@index([storeId])
+}
+
+// ───────────────────────── Cart (checkout fields added in Phase 2) ─────────────────────────
+
+enum CartStatus {
+  ACTIVE
+  COMPLETED
+  EXPIRED
+  MERGED
+}
+
+model Cart {
+  id             String     @id @default(uuid(7))
+  storeId        String
+  store          Store      @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  status         CartStatus @default(ACTIVE)
+  visitorId      String?
+  email          String?
+  note           String?
+  attributes     Json       @default("[]")
+  currencyCode   String     @db.Char(3)
+  lastActivityAt DateTime   @default(now())
+  expiresAt      DateTime?
+  completedAt    DateTime?
+  createdAt      DateTime   @default(now())
+  updatedAt      DateTime   @updatedAt
+
+  lines CartLine[]
+
+  @@index([storeId, status, lastActivityAt])
+}
+
+model CartLine {
+  id            String         @id @default(uuid(7))
+  storeId       String
+  store         Store          @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  cartId        String
+  cart          Cart           @relation(fields: [cartId], references: [id], onDelete: Cascade)
+  variantId     String
+  variant       ProductVariant @relation(fields: [variantId], references: [id], onDelete: Cascade)
+  quantity      Int
+  attributes    Json           @default("[]")
+  attributesKey String         @default("")
+  createdAt     DateTime       @default(now())
+  updatedAt     DateTime       @updatedAt
+
+  @@unique([cartId, variantId, attributesKey])
+  @@index([cartId])
   @@index([storeId])
 }
 

@@ -1,3 +1,4 @@
+import { PLATFORM_NAME } from "@/lib/brand";
 import { ShoppingBag } from "lucide-react";
 
 export function AuthCard({ title, subtitle, children }: { title: string; subtitle?: string; children: React.ReactNode }) {
@@ -8,7 +9,7 @@ export function AuthCard({ title, subtitle, children }: { title: string; subtitl
           <span className="grid size-9 place-items-center rounded-lg bg-[var(--p-text)] text-white">
             <ShoppingBag className="size-5" />
           </span>
-          <span className="text-lg font-semibold tracking-tight">shopify clone</span>
+          <span className="text-lg font-semibold tracking-tight">{PLATFORM_NAME}</span>
         </div>
         <div className="rounded-xl border border-[var(--p-border)] bg-[var(--p-surface)] p-6 shadow-[var(--p-shadow-card)]">
           <h1 className="text-xl font-semibold">{title}</h1>

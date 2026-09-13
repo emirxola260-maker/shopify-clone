@@ -1,5 +1,6 @@
 "use client";
 
+import { PLATFORM_NAME } from "@/lib/brand";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { Bell, Check, ChevronDown, ExternalLink, LogOut, Search, ShoppingBag } from "lucide-react";
@@ -42,7 +43,7 @@ export function AdminTopbar({
         <span className="grid size-8 place-items-center rounded-lg bg-white/10">
           <ShoppingBag className="size-4" />
         </span>
-        <span className="hidden text-sm font-semibold sm:inline">shopify clone</span>
+        <span className="hidden text-sm font-semibold sm:inline">{PLATFORM_NAME}</span>
       </Link>
 
       <div className="mx-auto flex w-full max-w-xl items-center">

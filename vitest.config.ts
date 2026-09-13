@@ -1,10 +1,22 @@
 import { defineConfig } from "vitest/config";
+import { config as loadDotenv } from "dotenv";
 import path from "node:path";
+
+loadDotenv({ path: [".env.local", ".env"], quiet: true });
 
 export default defineConfig({
   test: {
-    include: ["tests/unit/**/*.test.ts", "src/**/*.test.ts"],
+    include: ["tests/unit/**/*.test.ts", "tests/integration/**/*.test.ts", "src/**/*.test.ts"],
     environment: "node",
+    // integration tests share one database; run files one at a time
+    fileParallelism: false,
+    testTimeout: 30_000,
   },
-  resolve: { alias: { "@": path.resolve(__dirname, "src") } },
+  resolve: {
+    alias: {
+      "@": path.resolve(__dirname, "src"),
+      // Next resolves these inside the app; outside Next they are no-ops for tests
+      "server-only": path.resolve(__dirname, "tests/support/empty.ts"),
+    },
+  },
 });
