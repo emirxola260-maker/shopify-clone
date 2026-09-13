@@ -1,0 +1,1935 @@
+# Shopify Clone — multi-store platform for personal use
+
+## Context
+
+The working directory is empty (no code, no git). You asked for a "100%" Shopify clone for personal use, not to resell as a service. Two decisions were made with you:
+
+1. **Shape: multi-store platform.** One login, create as many stores as you like; each store has its own admin data and its own storefront host, exactly like Shopify.
+2. **Hosting: Vercel + Supabase.** App on Vercel, Postgres + file storage on Supabase provisioned through the Vercel Marketplace. Local development runs the Supabase CLI Docker stack, so nothing costs money until you deploy.
+
+"100%" is read as *feature-complete for everything a merchant touches*: the admin (products, orders, customers, discounts, analytics, content, settings, staff), the online store (theme, pages, blog, navigation, domains, theme editor), checkout and payments, customer accounts, notifications. Deliberately excluded because they are businesses rather than software: Shopify Payments' banking and fraud infrastructure, POS hardware, the third-party app store, Shopify Capital/Balance. Features Shopify itself ships as apps (reviews, email campaigns) are last in the roadmap.
+
+The project is decomposed into six phases. Each phase is a shippable increment with a "done when" check. Implementation starts with Phase 0 and proceeds in order; every phase gets tests before its code (calculators, services) and an end-to-end check.
+
+## Defaults I chose (say so if you want different)
+
+| Area | Choice | Why |
+|---|---|---|
+| App topology | One Next.js app serves the platform admin **and** every storefront, routed by hostname | One deploy, shared code, exactly how Shopify presents itself; can be split later |
+| Auth | Better Auth (self-hosted in our Postgres), not Supabase Auth | Its organization plugin maps 1:1 onto "one account owns many stores with staff roles"; sessions stay independent of the storage provider |
+| Card payments | Stripe **Payment Intents + Payment Element** | Stripe steers most integrations to Checkout Sessions, but a Shopify-style checkout computes discounts, shipping and tax itself and needs the custom flow. Manual methods (cash on delivery, bank deposit) work with no Stripe account at all |
+| Admin look | Shopify Polaris design language rebuilt with shadcn/ui + Tailwind v4 | `@shopify/polaris` React is in maintenance and fights React 19/App Router; rebuilding the tokens gives the same look with no dead dependency |
+| Storefront | Default theme modeled on Shopify's Dawn, rendered from JSON sections/blocks from day one | The Phase 4 theme editor then only edits JSON; nothing is rewritten |
+| Money | Integer minor units (cents) + currency code, never floats | Matches Stripe, avoids rounding bugs; calculators are pure functions with unit tests |
+| Rich text | Tiptap editor, stored as sanitized HTML | Same model as Shopify product descriptions |
+| Search | Postgres full-text search | No extra service for personal scale |
+| Background work | `after()` for post-response tasks + a `Job` table drained by a Vercel Cron route | Retries for emails and webhook deliveries with no queue product |
+
+## Architecture
+
+### Hosts and routing
+
+| Surface | Production | Local |
+|---|---|---|
+| Platform: login, store picker, admin | `https://<root>/…`, admin at `/store/{handle}/…` | `http://localhost:3000/…` |
+| Storefront | `https://{handle}.<root>` and custom domains | `http://{handle}.localhost:3000` (Chrome/Firefox resolve `*.localhost` to 127.0.0.1) |
+| Path fallback (no wildcard domain yet) | `https://<root>/s/{handle}` | `http://localhost:3000/s/{handle}` |
+
+- `src/proxy.ts` (Next 16 renamed middleware to `proxy`; Node runtime only) reads the Host header. Storefront hosts are rewritten to `/s/{handle}/{path}`; custom domains are resolved through a cached `Domain → store` lookup. `/api/*`, `/_next/*` and static files are never rewritten.
+- Two root layouts through route groups: `src/app/(platform)/` and `src/app/(storefront)/s/[store]/`.
+- Custom domains (Phase 4) are added to the Vercel project through the Vercel Domains API and verified from the admin.
+
+### Auth and tenancy
+
+- One Better Auth instance with the Prisma adapter and plugins: `organization` (store = organization, staff = members with role-based access control statements), `admin` (you, the platform owner), `emailOTP` (passwordless customer login on storefronts), `nextCookies`.
+- `Store.id` **is** `organization.id` (1:1 sharing the primary key). The session's `activeOrganizationId` is the store being administered.
+- Staff sessions live in a cookie on the root host; customer sessions live in a cookie on each storefront host. Cookies are host-scoped, so no cross-subdomain cookie configuration is needed and a customer of store A is not logged in on store B. `trustedOrigins` lists `http://*.localhost:3000` and `https://*.<root>`.
+- Customers are a store-scoped `Customer` row with an optional link to the global `user` row. The same email can be a customer of several stores, each with its own record, as in Shopify.
+- Every Server Action re-validates: parse input with Zod, `requireStore(handle, permission)` (session + membership + permission), then call the service. Next.js documents that Server Functions are reachable by direct POST, so this is not optional.
+- Unverified detail to test first in Phase 0: session cookies on `{handle}.localhost` subdomains (Better Auth has no official recipe). Fallback is the path mode `/s/{handle}`.
+
+### Data layer
+
+- Prisma **7.10.0 pinned** (`prisma` 8 is only a release candidate as of 2026-09-12 and its CLI is a rewrite). `prisma-client` generator with `output = "../src/generated/prisma"`, `@prisma/adapter-pg`, config in `prisma.config.ts` (the `datasource` block carries no URL in v7).
+- Runtime connects with the pooled URL (`POSTGRES_PRISMA_URL` from the Vercel Supabase integration → `DATABASE_URL`); migrations use the direct URL (`POSTGRES_URL_NON_POOLING` → `DIRECT_URL`) from `prisma.config.ts`. Locally both point at `postgresql://postgres:postgres@127.0.0.1:54322/postgres`.
+- Domain services live in `src/server/modules/<domain>/` and every function takes `storeId` explicitly; Prisma queries always filter by it. Unique constraints are store-scoped (`@@unique([storeId, handle])`).
+- IDs: `uuid(7)` (time-ordered). Human numbers (order #1001) are per-store sequences.
+
+### Files, email, jobs, caching
+
+- **Files:** Supabase Storage through its S3-compatible endpoint with `@aws-sdk/client-s3`. Uploads go through a route handler (`/api/upload`, Vercel accepts 100 MB bodies) into a public `media` bucket under `stores/{storeId}/…`; the storefront uses `next/image` with `remotePatterns` for the Supabase host. Dev needs `images.dangerouslyAllowLocalIP` because Next 16 blocks optimizing images from 127.0.0.1. Local buckets are declared in `supabase/config.toml`.
+- **Email:** one `sendEmail()` in `src/server/email/`; templates with React Email; Resend in production, Nodemailer → Mailpit (port 54325, inbox at http://127.0.0.1:54324) in development.
+- **Jobs:** `after()` from `next/server` for fire-and-forget work; a `Job` table with attempts/backoff drained by `/api/cron/jobs` on a Vercel Cron schedule for retries, outgoing webhooks, abandoned-checkout emails, automated-collection recompute.
+- **Caching:** `cacheComponents: true`. Storefront reads are `'use cache'` functions tagged per store (`store:{id}:products`, `product:{id}`); admin layouts wrap page content in `<Suspense>` with skeletons (Shopify admin does the same). Mutations call `updateTag()` in Server Actions and `revalidateTag(tag, 'max')` in route handlers (Next 16 requires the second argument). If this slows development it is a one-line switch to turn off.
+
+## Stack (versions verified against live docs on 2026-09-12)
+
+| Package | Version | Notes |
+|---|---|---|
+| next / react | 16.3.5 / 19.2 | Turbopack default, `proxy.ts`, Cache Components, async `params`/`cookies` |
+| prisma, @prisma/client, @prisma/adapter-pg | 7.10.0 (pinned) | `postinstall: prisma generate` for Vercel |
+| better-auth | 1.7.4 | CLI is `npx auth@latest generate` (the old `@better-auth/cli` is deprecated) |
+| tailwindcss / shadcn CLI | 4.3.3 / 4.21.0 | `npx shadcn@latest init --yes --base radix --css-variables`; base color is fixed at init (neutral) |
+| @tanstack/react-table | 9.x | shadcn's data-table pattern uses the **v9** API (`useTable`, `createColumnHelper`), not v8 |
+| recharts (via shadcn chart) | 3.x | analytics charts |
+| zod | 4.6 | `import * as z from "zod"` |
+| stripe / @stripe/stripe-js / @stripe/react-stripe-js | 22.6 / 9.16 / 6.10 | API version `2026-08-26.dahlia`; Stripe CLI for local webhooks |
+| @aws-sdk/client-s3 | latest | `forcePathStyle: true` against Supabase |
+| resend / react-email / nodemailer | 6.28 / 6.9 / 10.0 | `render`/`pretty` import from `react-email` in v6 |
+| supabase (CLI, devDependency) | 2.117 | `supabase start` → API 54321, Postgres 54322, Studio 54323, Mailpit 54324/54325 |
+| @tiptap/react + starter-kit | latest | rich text |
+| vitest, @playwright/test | latest | unit/integration and end-to-end |
+| pnpm | 12.3 (installed) | package manager |
+
+Local tooling already present: Node 24, Docker 29, psql 17, Vercel CLI 58 (upgrade to latest before linking), Supabase CLI 2.98.
+
+## Project structure
+
+```
+shopify-clone/                      (package name; lives directly in this folder)
+├─ prisma/schema.prisma, migrations/, seed.ts
+├─ prisma.config.ts
+├─ supabase/config.toml              (local stack; auth disabled, media bucket declared)
+├─ src/
+│  ├─ proxy.ts                       host → /s/{handle} rewrite, custom-domain lookup
+│  ├─ app/
+│  │  ├─ (platform)/                 root layout A (root host)
+│  │  │  ├─ login, signup, verify, forgot-password
+│  │  │  ├─ stores/                  store picker + "Create store" wizard
+│  │  │  └─ store/[handle]/          admin shell: sidebar, topbar, <Suspense>
+│  │  │     ├─ page.tsx (Home)  orders/  products/  customers/  content/
+│  │  │     ├─ analytics/  marketing/  discounts/  online-store/  settings/
+│  │  ├─ (storefront)/s/[store]/     root layout B (storefront hosts)
+│  │  │  ├─ page.tsx  products/[handle]  collections/[handle]  search  cart
+│  │  │  ├─ checkout/[token]  orders/[token]  account/…  pages/[handle]  blogs/…  policies/…
+│  │  └─ api/  auth/[...all]  stripe/webhook  upload  cron/jobs  storefront/events
+│  ├─ server/
+│  │  ├─ db.ts  auth.ts  storage.ts  email/  jobs/  money.ts  permissions.ts
+│  │  └─ modules/  stores  staff  products  collections  inventory  files  cart
+│  │        checkout  shipping  tax  discounts  payments  orders  fulfillment  refunds
+│  │        customers  giftcards  analytics  content  theme  domains  webhooks  notifications
+│  ├─ components/  ui/ (shadcn)  admin/ (Polaris-style primitives)  storefront/ (theme sections)
+│  ├─ emails/                        React Email templates
+│  └─ lib/                           shared pure helpers (money formatting, slugs, zod schemas)
+├─ tests/  unit/  integration/  e2e/
+└─ vercel.json (crons), .env.example, README.md
+```
+
+## Data model (summary; full Prisma draft in Appendix A)
+
+- **Platform:** Better Auth tables (`user`, `session`, `account`, `verification`, `organization`, `member`, `invitation`, `organizationRole`) + `Store` (id = organization id; name, handle, currency, country, timezone, order number prefix/sequence, settings JSON) + `Domain` + `StoreEvent` (activity log) + `Job`.
+- **Catalog:** `Product` (status active/draft/archived, handle, vendor, type, tags, descriptionHtml, SEO), `ProductOption` + values, `ProductVariant` (price, compareAtPrice, cost, sku, barcode, weight, taxable, requiresShipping, inventoryPolicy continue/deny, position), `ProductMedia`, `Collection` (manual or automated with rule set + disjunctive flag, sort order), `CollectionProduct`, `File`.
+- **Inventory:** `Location`, `InventoryItem` (1:1 variant, tracked flag), `InventoryLevel` (item × location: available, committed, incoming), `InventoryAdjustment` log.
+- **Selling:** `Cart`/`Checkout` (token, line items with snapshot of price, discount codes, shipping selection, addresses, Stripe payment intent id, recovery email state), `Order` (number, financialStatus, fulfillmentStatus, totals, tax lines, addresses, note, tags, cancel reason, closedAt), `OrderLineItem` (with discount allocations and tax lines), `OrderTransaction` (kind sale/authorization/capture/refund/void; gateway stripe/manual; stripe ids), `Fulfillment` + items + tracking, `Refund` + line items + restock flags, `DraftOrder`, `OrderEvent` (timeline).
+- **Pricing rules:** `Discount` (classes product/order/shipping; method code/automatic; value; buy X get Y config; combinesWith flags; min requirements; customer eligibility; usage limits; dates), `DiscountCode`, `DiscountUsage`; `ShippingProfile` → `ShippingZone` (countries/provinces) → `ShippingRate` (flat, price- or weight-conditioned) + local pickup; `TaxRate` by country/region with per-store "prices include tax".
+- **Customers:** `Customer` (store-scoped, optional userId, email, marketing consent, tax exempt, tags, note, stats), `CustomerAddress`, `CustomerSegment` (saved filters), `GiftCard` + transactions.
+- **Content & theme:** `Theme` (settings JSON, templates JSON with sections/blocks, published flag), `Menu`/`MenuItem`, `Page`, `Blog`/`Article`, `UrlRedirect`, `Policy`, `NotificationTemplate`.
+- **Extensibility:** `MetafieldDefinition`/`Metafield`, `Metaobject`, `WebhookSubscription`/`WebhookDelivery`, `AccessToken` (Admin/Storefront API), `StorefrontEvent`.
+
+## Roadmap
+
+### Phase 0 — Foundation (platform, auth, admin shell, deploy pipeline)
+Scaffold, local Supabase stack, Prisma schema + migrations + seed, Better Auth with organizations, host routing, platform pages (sign up, log in, verify email, store picker, create-store wizard), Polaris-style admin shell with all navigation entries (empty states), storage + email adapters, test tooling, first Vercel deploy with the Supabase Marketplace integration.
+**Done when:** you sign up, create two stores, switch between them in the admin, and `store-a.localhost:3000` / `store-b.localhost:3000` render a placeholder storefront with the store's name; `pnpm test`, `pnpm typecheck`, `pnpm build` pass; the same works on the Vercel URL in path mode.
+
+### Phase 1 — Catalog and storefront
+Admin: products (list with tabs/filters/bulk actions, editor with media, options → variants, pricing, inventory per location, shipping, SEO, contextual save bar), collections (manual + automated rules), inventory page, locations, files library, navigation menus, basic theme settings. Storefront (Dawn-style): header/footer, home sections, collection pages with filters and sorting, product page with variant picker, search, cart page + drawer (server cart via cookie), policy pages, sitemap/robots/metadata.
+**Done when:** a product with 3 options and images created in the admin appears on the storefront, is filterable, and can be added to the cart; changing a tag moves it in/out of an automated collection; product pages are served from cache and invalidated on edit.
+
+### Phase 2 — Checkout, shipping, taxes, discounts, payments, orders
+Settings for shipping profiles/zones/rates, taxes, payment methods. One-page Shopify-style checkout (contact → delivery → shipping method → payment, order summary with discount code field). Discount engine and Discounts admin (amount off products/order, buy X get Y, free shipping; code or automatic; combinations; minimums; eligibility; usage limits; schedules). Stripe Payment Intents + Payment Element, webhook route with signature check and event dedupe, manual payment methods. Orders admin: list tabs, order page (items, payment, customer, addresses, timeline, tags, notes), mark as paid, fulfill with tracking, cancel with restock, refund with restock, archive, packing slip; draft orders with invoice email; abandoned checkouts with recovery email; order status page; order/shipping/refund emails.
+**Done when:** Stripe test card 4242 completes a checkout, the webhook creates a paid order with inventory decremented and a confirmation email in Mailpit; a refund from the admin appears in the Stripe test dashboard; a cash-on-delivery order completes with no Stripe keys configured.
+
+### Phase 3 — Customers, accounts, gift cards, analytics, settings
+Customers admin (list, filters, saved segments, profile with orders/addresses/notes/tags/consent, CSV export). Storefront customer accounts with email OTP login (orders, addresses, profile). Gift cards (issue, balance, redeem at checkout). Analytics dashboard and reports (sales, orders, AOV, sessions, conversion, top products, date-range compare) fed by a storefront event beacon. Settings: general, staff and permissions (invites, roles, custom roles), locations, notifications editing, checkout settings, policies, activity log. Metafield definitions and values in editors.
+**Done when:** a customer logs in with an OTP from Mailpit and sees their orders; a staff member invited with a "limited" role cannot open Settings; the dashboard's numbers match a SQL check against orders.
+
+### Phase 4 — Online Store: theme editor, CMS, domains
+Theme editor with live preview: add/remove/reorder sections and blocks per template, section settings from schemas, theme settings (colors, typography, layout), draft/publish, theme library. Pages, blogs/articles, nested navigation editor, URL redirects, password page, SEO defaults. Custom domains per store through the Vercel Domains API with verification status and primary-domain redirects.
+**Done when:** rearranging the home page in the editor changes the live storefront after publish, and a custom domain you own serves a store.
+
+### Phase 5 — Platform tail
+Markets (multi-currency pricing per market, country routing), Admin API + Storefront API with per-store access tokens, outgoing webhooks (HMAC-signed, retried), order editing, returns, inventory transfers, product reviews, basic email campaigns, optional Stripe-based subscriptions. Each item is its own small spec when reached.
+
+## Phase 0 in detail
+
+Commands run from this folder (the folder name has spaces, so the app is scaffolded under a valid package name and moved to the root):
+
+```bash
+pnpm create next-app@latest shopify-clone --typescript --tailwind --eslint --app --src-dir --import-alias "@/*" --use-pnpm --yes
+mv shopify-clone/{*,.*} . 2>/dev/null; rmdir shopify-clone
+pnpm add -D prisma@7.10.0 @types/pg tsx supabase vitest @vitejs/plugin-react @playwright/test @types/nodemailer
+pnpm add @prisma/client@7.10.0 @prisma/adapter-pg pg better-auth zod @aws-sdk/client-s3 resend react-email nodemailer stripe @stripe/stripe-js @stripe/react-stripe-js @tanstack/react-table @tiptap/react @tiptap/starter-kit
+npx prisma init --datasource-provider postgresql --output ../src/generated/prisma
+npx supabase init && npx supabase start
+npx shadcn@latest init --yes --base radix --css-variables
+npx shadcn@latest add --yes sidebar sheet command calendar chart sonner table form dialog dropdown-menu select input label badge card tabs skeleton breadcrumb avatar separator scroll-area popover tooltip alert-dialog checkbox switch textarea pagination button-group input-group field empty item kbd spinner combobox drawer input-otp
+```
+
+Files to create, in order:
+
+1. `next.config.ts`: `cacheComponents: true`, `images.remotePatterns` (Supabase host + local API), `dangerouslyAllowLocalIP` in dev only.
+2. `supabase/config.toml`: `[auth] enabled = false`; `[storage.buckets.media]` with `public = true`, `file_size_limit = "25MiB"`, image/video MIME types (applied locally on `supabase start`; the CLI can push the same config to the hosted project). `.env.local` from `supabase status -o json` (`DB_URL`, `API_URL`, `S3_PROTOCOL_ACCESS_KEY_ID`, `S3_PROTOCOL_ACCESS_KEY_SECRET`, `S3_PROTOCOL_REGION=local`, S3 endpoint `http://127.0.0.1:54321/storage/v1/s3`) + `BETTER_AUTH_SECRET` (`npx auth@latest secret`), `BETTER_AUTH_URL`, `ROOT_DOMAIN=localhost:3000`, SMTP host/port for Mailpit.
+3. `prisma/schema.prisma` with the Phase 0 slice of Appendix A (Store, Domain, Location, File, Event, Job); each later phase adds its own domain's models from the appendix in a new migration, so the design is fixed up front but materialized incrementally. `prisma.config.ts` (schema path, `migrations.seed = "tsx prisma/seed.ts"`, `datasource.url = env("DIRECT_URL")`), `src/server/db.ts` singleton with `PrismaPg`. Run `npx auth@latest generate` to emit the Better Auth models, then `prisma migrate dev --name init`. Partial unique indexes and CHECK constraints (one default location, one primary domain, one published theme, …) are hand-written SQL inside the migration files.
+4. `src/server/auth.ts` (plugins above; `emailAndPassword` with verification email; `organization` with access-control statements for `products, orders, customers, discounts, content, analytics, settings, staff` and roles owner/admin/staff/limited; `allowUserToCreateOrganization` gated by `PLATFORM_SIGNUP_MODE`), `src/app/api/auth/[...all]/route.ts`, `src/lib/auth-client.ts`, `src/server/permissions.ts` with `requireUser()` / `requireStore(handle, permission)`.
+5. `src/proxy.ts` host routing + `src/server/modules/stores` (create store: organization + `Store` + default location, menus, policies, theme, notification templates, shipping profile) + `getStoreByHandle` (`'use cache'`, tagged).
+6. `(platform)` pages: login, signup, verify, store picker, create-store wizard, admin shell (`components/admin/`: `Page`, `Card`, `IndexTable`, `SaveBar`, `Badge`, `EmptyState`, sidebar with Shopify's nav order: Home, Orders, Products, Customers, Content, Analytics, Marketing, Discounts, Online Store, Settings).
+7. `(storefront)/s/[store]/layout.tsx` + placeholder home; `src/server/storage.ts` (S3 client, `putObject`, public URL) + `/api/upload`; `src/server/email/` (`sendEmail`, Resend/Nodemailer switch) + verification email template.
+8. `prisma/seed.ts`: your user, a demo store with sample products for later phases.
+9. Tooling: `vitest.config.ts`, `playwright.config.ts`, scripts `dev`, `build`, `typecheck`, `test`, `test:e2e`, `db:migrate`, `db:seed`, `db:reset`; `.env.example`; README with the local runbook.
+10. Git init + commit. Deploy: `pnpm add -g vercel@latest`, `vercel link`, `vercel integration add supabase` (you may need to finish a browser step), map `POSTGRES_PRISMA_URL`→`DATABASE_URL` and `POSTGRES_URL_NON_POOLING`→`DIRECT_URL` in Vercel env, create the `media` bucket in the Supabase dashboard, `vercel deploy`, run `prisma migrate deploy` against production. Marketplace discovery (run today, read-only) confirms `stripe` and `resend/resend-email` are installable the same way; they are added in Phase 2 (`vercel integration add stripe`, which links your Stripe account in the browser) and when production email is wanted (`vercel integration add resend/resend-email`), so keys are synced into Vercel env rather than pasted by hand.
+
+## Cross-cutting conventions
+
+- **Store scoping is enforced at the service boundary.** No Prisma call outside `src/server/modules`; every module function's first argument is `storeId`. A unit test scans the schema and fails if a commerce model lacks `storeId`.
+- **Server Actions:** Zod-parse → `requireStore` → service → `updateTag` → return `{ ok: true, data } | { ok: false, error }`; never throw for expected failures. Forms use react-hook-form + shadcn `Form` with the same Zod schema, and the Polaris contextual save bar.
+- **Calculators are pure and test-driven:** money, discounts, shipping, tax, inventory transitions live in `src/lib/*` or module `engine.ts` files with Vitest specs written first.
+- **Route handlers** (webhooks, uploads, cron) verify a secret or signature, return 2xx fast, and push heavy work to `after()` or `Job`.
+- **UI language:** admin follows Polaris (Inter, 13px body, neutral canvas, white cards, dark primary button, green/amber/red status badges, page header with primary action, index tables with tabs/filters/bulk actions, skeleton pages). Storefront follows Dawn (large type, generous whitespace, section-based pages).
+- **Commits per task**, conventional messages; `pnpm typecheck && pnpm test` before each commit.
+
+## Verification
+
+- **Local runbook:** `npx supabase start` → `pnpm db:migrate && pnpm db:seed` → `pnpm dev` → admin at http://localhost:3000, storefront at http://demo.localhost:3000, Mailpit at http://127.0.0.1:54324, Studio at http://127.0.0.1:54323. For Phase 2: `stripe listen --forward-to localhost:3000/api/stripe/webhook`.
+- **Automated:** Vitest unit specs for every calculator; integration specs for services against the local database (reset between runs); Playwright flows: sign up → create store → create product → storefront add to cart → checkout with test card → order appears in admin → refund. `pnpm build` must pass with Cache Components enabled.
+- **Manual per phase:** the "done when" checks above, executed in the in-app browser, plus the Vercel deployment in path mode after each phase.
+
+## What I will need from you during implementation
+
+- Nothing to start; Phases 0–1 run fully locally.
+- Phase 0 deploy: the Vercel CLI is already logged in (account `imaarturkey-netizen`) and has the marketplace commands; a browser step may still be needed for the Supabase Marketplace integration if the CLI asks for it.
+- Phase 2: Stripe **test** keys (`sk_test…`, `pk_test…`) and the Stripe CLI (not installed yet: `brew install stripe/stripe-cli/stripe`, then `stripe login`); without them, manual payment methods still work.
+- Phase 4: a domain you own, with nameservers or a wildcard CNAME pointed at Vercel, for `{handle}.<root>` storefronts and custom domains. Until then, storefronts use the path mode on the Vercel URL.
+- Production email: a Resend API key and verified sender domain (Mailpit covers development).
+
+## Appendices — design reference (verified against shopify.dev Admin API object pages on 2026-09-13 unless noted in Appendix I)
+
+Money is integer minor units in `Order.currencyCode`. Rates are stored as parts-per-million (`ratePpm`) and percentages as basis points (`percentageBps`). Every mutation below runs inside one Postgres transaction and writes its ledger/event rows in the same transaction.
+
+## Appendix A — Prisma schema draft
+
+Conventions: `String @id @default(uuid(7))`, `createdAt`/`updatedAt` on every table, `storeId` + `onDelete: Cascade` on every store-scoped table, money as `Int` minor units. `Store` carries a back-relation array for every store-scoped model (omitted below for brevity; Prisma requires them). Comments starting with `-- migration SQL` are partial unique indexes added by hand to the migration.
+
+### A.1 Header and Better Auth reference
+
+```prisma
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+datasource db {
+  provider = "postgresql"   // no url in Prisma 7: prisma.config.ts → datasource.url = env("DIRECT_URL")
+}
+// Better Auth 1.7.4 models (organization + admin + emailOTP plugins) are generated by `npx auth@latest generate`:
+//   user, session (activeOrganizationId), account, verification, organization (id, name, slug, logo, metadata),
+//   member (organizationId, userId, role), invitation, organizationRole
+// Add back-relations: Organization.store Store?, User.customers Customer[], Member.staffProfile StaffMemberProfile?
+```
+
+### A.2 Tenancy, store settings, staff profile, payment providers
+
+```prisma
+enum UnitSystem { METRIC_SYSTEM IMPERIAL_SYSTEM }
+enum WeightUnit { GRAMS KILOGRAMS OUNCES POUNDS }
+enum CustomerAccountsSetting { DISABLED OPTIONAL REQUIRED }
+enum PaymentProviderKind { STRIPE MANUAL }
+enum CaptureMethod { AUTOMATIC MANUAL }
+
+model Store {
+  id                            String   @id                       // == organization.id (1:1, shared PK)
+  organization                  Organization @relation(fields: [id], references: [id], onDelete: Cascade)
+  name                          String
+  email                         String                             // owner / sender
+  contactEmail                  String?
+  description                   String?
+  shopOwnerName                 String?
+  currencyCode                  String   @db.Char(3)               // store currency for all Int money
+  moneyFormat                   String   @default("${{amount}}")
+  moneyWithCurrencyFormat       String   @default("${{amount}} {{currency}}")
+  ianaTimezone                  String   @default("UTC")
+  primaryLocale                 String   @default("en")
+  unitSystem                    UnitSystem @default(METRIC_SYSTEM)
+  weightUnit                    WeightUnit @default(KILOGRAMS)
+  taxesIncluded                 Boolean  @default(false)
+  taxShipping                   Boolean  @default(false)
+  customerAccounts              CustomerAccountsSetting @default(OPTIONAL)
+  orderNumberFormatPrefix       String   @default("#")
+  orderNumberFormatSuffix       String   @default("")
+  nextOrderNumber               Int      @default(1001)            // bumped under row lock
+  nextDraftOrderNumber          Int      @default(1)
+  address1 address2 city provinceCode zip phone   String?          // (one line each) ShopAddress
+  countryCode                   String?  @db.Char(2)
+  passwordEnabled               Boolean  @default(false)
+  storefrontPassword            String?
+  storefrontPasswordMessage     String?
+  abandonedCheckoutEmailEnabled Boolean  @default(true)
+  abandonedCheckoutDelayMinutes Int      @default(600)
+  checkoutSettings              Json     @default("{}")            // requirePhone, showCompany, showAddress2, marketingConsentPrechecked, holdUnpaidFulfillment, staffNotificationEmails
+  giftCardsEnabled              Boolean  @default(true)
+  setupRequired                 Boolean  @default(true)
+  createdAt                     DateTime @default(now())
+  updatedAt                     DateTime @updatedAt
+  // + back-relations to every store-scoped model
+}
+
+model StaffMemberProfile {          // staff extras not held by Better Auth
+  id          String   @id @default(uuid(7))
+  storeId     String;  store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  memberId    String   @unique;  member Member @relation(fields: [memberId], references: [id], onDelete: Cascade)
+  firstName   String?
+  lastName    String?
+  phone       String?
+  locale      String   @default("en")
+  active      Boolean  @default(true)
+  isShopOwner Boolean  @default(false)
+  lastSeenAt  DateTime?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  @@index([storeId])
+}
+
+model PaymentProvider {             // Stripe + manual methods (bank deposit, cash on delivery)
+  id                String   @id @default(uuid(7))
+  storeId           String;  store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  kind              PaymentProviderKind
+  handle            String                        // "stripe" | "bank_deposit" | "cash_on_delivery"
+  name              String
+  enabled           Boolean  @default(true)
+  position          Int      @default(0)
+  instructions      String?                       // manual: shown at checkout
+  additionalDetails String?                       // manual: thank-you page / email
+  captureMethod     CaptureMethod @default(AUTOMATIC)
+  stripeAccountId   String?                       // null → platform Stripe account
+  stripeLivemode    Boolean  @default(false)
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+  carts             Cart[]
+  @@unique([storeId, handle])
+  @@index([storeId, enabled, position])
+  // -- migration SQL: CREATE UNIQUE INDEX payment_provider_one_stripe ON "PaymentProvider"("storeId") WHERE kind = 'STRIPE';
+}
+```
+
+### A.3 Catalog
+
+```prisma
+enum ProductStatus { ACTIVE ARCHIVED DRAFT }
+enum ProductVariantInventoryPolicy { DENY CONTINUE }
+enum MediaContentType { EXTERNAL_VIDEO IMAGE MODEL_3D VIDEO }
+enum MediaStatus { UPLOADED PROCESSING READY FAILED }
+enum CollectionType { CUSTOM SMART }
+enum CollectionSortOrder { ALPHA_ASC ALPHA_DESC BEST_SELLING CREATED CREATED_DESC MANUAL PRICE_ASC PRICE_DESC }
+enum CollectionRuleColumn { IS_PRICE_REDUCED PRODUCT_CATEGORY_ID PRODUCT_METAFIELD_DEFINITION TAG TITLE TYPE VARIANT_COMPARE_AT_PRICE VARIANT_INVENTORY VARIANT_METAFIELD_DEFINITION VARIANT_PRICE VARIANT_TITLE VARIANT_WEIGHT VENDOR }
+enum CollectionRuleRelation { CONTAINS ENDS_WITH EQUALS GREATER_THAN IS_NOT_SET IS_SET LESS_THAN NOT_CONTAINS NOT_EQUALS STARTS_WITH }
+
+model Product {
+  id                     String   @id @default(uuid(7))
+  storeId                String;  store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  title                  String
+  handle                 String
+  descriptionHtml        String   @default("")
+  vendor                 String   @default("")
+  productType            String   @default("")
+  category               String?
+  tags                   String[] @default([])
+  status                 ProductStatus @default(ACTIVE)   // ARCHIVED = soft delete
+  publishedAt            DateTime?
+  templateSuffix         String?
+  seoTitle               String?
+  seoDescription         String?
+  isGiftCard             Boolean  @default(false)
+  featuredMediaId        String?  @unique
+  featuredMedia          ProductMedia? @relation("ProductFeaturedMedia", fields: [featuredMediaId], references: [id], onDelete: SetNull)
+  createdAt              DateTime @default(now())
+  updatedAt              DateTime @updatedAt
+  options ProductOption[]; variants ProductVariant[]; media ProductMedia[] @relation("ProductMediaItems"); collections CollectionProduct[]
+  lineItems LineItem[]; draftOrderLineItems DraftOrderLineItem[]; discountItems DiscountItem[]
+  @@unique([storeId, handle])
+  @@index([storeId, status, updatedAt(sort: Desc)])
+  @@index([storeId, vendor]); @@index([storeId, productType]); @@index([storeId, publishedAt])
+  @@index([tags], type: Gin)
+}
+
+model ProductOption {                 // ≤ 3 per product
+  id String @id @default(uuid(7)); storeId String; store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  productId String; product Product @relation(fields: [productId], references: [id], onDelete: Cascade)
+  name      String                    // "Size"
+  position  Int                       // 1..3
+  linkedMetafieldNamespace String?; linkedMetafieldKey String?
+  createdAt DateTime @default(now()); updatedAt DateTime @updatedAt
+  optionValues ProductOptionValue[]; variantOptionValues ProductVariantOptionValue[]
+  @@unique([productId, name]); @@unique([productId, position]); @@index([storeId])
+}
+
+model ProductOptionValue {
+  id String @id @default(uuid(7)); storeId String; store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  optionId String; option ProductOption @relation(fields: [optionId], references: [id], onDelete: Cascade)
+  name     String                     // "Large"
+  position Int
+  swatchColor String?; swatchMediaFileId String?; swatchMediaFile MediaFile? @relation(fields: [swatchMediaFileId], references: [id], onDelete: SetNull)
+  linkedMetafieldValue String?
+  createdAt DateTime @default(now()); updatedAt DateTime @updatedAt
+  variantOptionValues ProductVariantOptionValue[]
+  @@unique([optionId, name]); @@index([optionId, position]); @@index([storeId])
+}
+
+model ProductVariant {
+  id String @id @default(uuid(7)); storeId String; store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  productId String; product Product @relation(fields: [productId], references: [id], onDelete: Cascade)
+  title             String   @default("Default Title")   // option values joined by " / "
+  position          Int
+  price             Int
+  compareAtPrice    Int?
+  sku               String?
+  barcode           String?
+  taxable           Boolean  @default(true)
+  inventoryPolicy   ProductVariantInventoryPolicy @default(DENY)
+  inventoryItemId   String   @unique;  inventoryItem InventoryItem @relation(fields: [inventoryItemId], references: [id])
+  mediaId           String?;           media ProductMedia? @relation(fields: [mediaId], references: [id], onDelete: SetNull)
+  deliveryProfileId String?;           deliveryProfile DeliveryProfile? @relation(fields: [deliveryProfileId], references: [id], onDelete: SetNull)
+  optionValuesKey   String   @default("")                 // sorted option value ids joined "|" → unique combination
+  createdAt DateTime @default(now()); updatedAt DateTime @updatedAt
+  optionValues ProductVariantOptionValue[]; cartLines CartLine[]; lineItems LineItem[]; draftOrderLineItems DraftOrderLineItem[]; discountItems DiscountItem[]
+  @@unique([productId, optionValuesKey]); @@unique([productId, position])
+  @@index([storeId, sku]); @@index([storeId, barcode])
+}
+
+model ProductVariantOptionValue {     // selectedOptions, ≤ 3 rows per variant
+  storeId String; store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  variantId String; variant ProductVariant @relation(fields: [variantId], references: [id], onDelete: Cascade)
+  optionId String; option ProductOption @relation(fields: [optionId], references: [id], onDelete: Cascade)
+  optionValueId String; optionValue ProductOptionValue @relation(fields: [optionValueId], references: [id], onDelete: Cascade)
+  @@id([variantId, optionId]); @@unique([variantId, optionValueId]); @@index([optionValueId]); @@index([storeId])
+}
+
+model MediaFile {                     // Files + MediaImage/Video: one uploaded asset
+  id String @id @default(uuid(7)); storeId String; store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  mediaContentType MediaContentType @default(IMAGE)
+  status           MediaStatus @default(UPLOADED)
+  filename         String
+  storageKey       String              // bucket object path
+  url              String              // public CDN url
+  mimeType String?; byteSize Int?; width Int?; height Int?
+  alt              String?
+  thumbhash        String?
+  externalVideoUrl String?
+  fileErrors       Json     @default("[]")
+  createdAt DateTime @default(now()); updatedAt DateTime @updatedAt
+  productMedia ProductMedia[]; optionValueSwatches ProductOptionValue[]; collections Collection[]; articles Article[]
+  @@index([storeId, createdAt(sort: Desc)]); @@index([storeId, mediaContentType])
+}
+
+model ProductMedia {
+  id String @id @default(uuid(7)); storeId String; store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  productId String; product Product @relation("ProductMediaItems", fields: [productId], references: [id], onDelete: Cascade)
+  mediaFileId String; mediaFile MediaFile @relation(fields: [mediaFileId], references: [id], onDelete: Cascade)
+  position  Int
+  alt       String?
+  createdAt DateTime @default(now())
+  featuredOf Product? @relation("ProductFeaturedMedia"); variants ProductVariant[]
+  @@unique([productId, mediaFileId]); @@index([productId, position]); @@index([storeId])
+}
+
+model Collection {
+  id String @id @default(uuid(7)); storeId String; store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  type                        CollectionType @default(CUSTOM)   // SMART = has rules
+  title                       String
+  handle                      String
+  descriptionHtml             String   @default("")
+  imageFileId String?; image MediaFile? @relation(fields: [imageFileId], references: [id], onDelete: SetNull)
+  sortOrder                   CollectionSortOrder @default(BEST_SELLING)
+  templateSuffix              String?
+  publishedAt                 DateTime?
+  seoTitle String?; seoDescription String?
+  ruleSetAppliedDisjunctively Boolean  @default(false)        // OR vs AND
+  productsCount               Int      @default(0)
+  createdAt DateTime @default(now()); updatedAt DateTime @updatedAt
+  rules CollectionRule[]; products CollectionProduct[]; discountItems DiscountItem[]; taxOverrides TaxOverride[]
+  @@unique([storeId, handle]); @@index([storeId, type]); @@index([storeId, publishedAt])
+}
+
+model CollectionRule {
+  id String @id @default(uuid(7)); storeId String; store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  collectionId String; collection Collection @relation(fields: [collectionId], references: [id], onDelete: Cascade)
+  column            CollectionRuleColumn
+  relation          CollectionRuleRelation
+  condition         String              // "red", "1000" (minor units), "true"
+  conditionObjectId String?
+  position          Int      @default(0)
+  @@index([collectionId]); @@index([storeId])
+}
+
+model CollectionProduct {             // membership for manual and smart collections (smart materialized by COLLECTION_RECOMPUTE job)
+  storeId String; store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  collectionId String; collection Collection @relation(fields: [collectionId], references: [id], onDelete: Cascade)
+  productId String; product Product @relation(fields: [productId], references: [id], onDelete: Cascade)
+  position  Int?
+  createdAt DateTime @default(now())
+  @@id([collectionId, productId]); @@index([productId]); @@index([collectionId, position]); @@index([storeId])
+}
+```
+
+### A.4 Inventory and locations
+
+```prisma
+enum DeliveryLocalPickupTime { ONE_HOUR TWO_HOURS FOUR_HOURS TWENTY_FOUR_HOURS TWO_TO_FOUR_DAYS FIVE_OR_MORE_DAYS }
+enum InventoryQuantityName { AVAILABLE COMMITTED INCOMING ON_HAND RESERVED DAMAGED QUALITY_CONTROL SAFETY_STOCK }
+enum InventoryAdjustmentReason {
+  CORRECTION CYCLE_COUNT_AVAILABLE DAMAGED MOVEMENT_CREATED MOVEMENT_UPDATED MOVEMENT_RECEIVED MOVEMENT_CANCELED OTHER PROMOTION QUALITY_CONTROL RECEIVED RESERVATION_CREATED RESERVATION_DELETED RESERVATION_UPDATED RESTOCK SAFETY_STOCK SHRINKAGE
+  ORDER_PLACED ORDER_FULFILLED FULFILLMENT_CANCELLED ORDER_CANCELLED ORDER_LINE_REMOVED REFUND_RESTOCK   // ours
+}
+
+model Location {
+  id String @id @default(uuid(7)); storeId String; store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  name                    String
+  address1 address2 city provinceCode zip phone String?; countryCode String @db.Char(2); latitude Int?; longitude Int?   // micro-degrees
+  isActive                Boolean  @default(true)
+  deactivatedAt           DateTime?
+  fulfillsOnlineOrders    Boolean  @default(true)
+  fulfillmentPriority     Int      @default(0)           // lower = routed first
+  isDefault               Boolean  @default(false)
+  localPickupEnabled      Boolean  @default(false)
+  localPickupInstructions String?
+  localPickupTime         DeliveryLocalPickupTime @default(TWENTY_FOUR_HOURS)
+  createdAt DateTime @default(now()); updatedAt DateTime @updatedAt
+  inventoryLevels InventoryLevel[]; inventoryAdjustments InventoryAdjustment[]; inventoryReservations InventoryReservation[]
+  fulfillmentOrders FulfillmentOrder[]; fulfillments Fulfillment[]; refundLineItems RefundLineItem[]
+  locationGroupLocations DeliveryLocationGroupLocation[]; shippingLinesPickup ShippingLine[]; cartsPickup Cart[]
+  @@unique([storeId, name]); @@index([storeId, isActive, fulfillmentPriority])
+  // -- migration SQL: CREATE UNIQUE INDEX location_one_default ON "Location"("storeId") WHERE "isDefault";
+}
+
+model InventoryItem {
+  id String @id @default(uuid(7)); storeId String; store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  tracked              Boolean  @default(true)
+  requiresShipping     Boolean  @default(true)
+  weightGrams          Int      @default(0)
+  weightUnit           WeightUnit @default(KILOGRAMS)   // merchant's display unit
+  unitCost             Int?
+  unitCostCurrencyCode String?  @db.Char(3)
+  countryCodeOfOrigin  String?  @db.Char(2)
+  provinceCodeOfOrigin String?
+  harmonizedSystemCode String?
+  createdAt DateTime @default(now()); updatedAt DateTime @updatedAt
+  variant ProductVariant?; inventoryLevels InventoryLevel[]; adjustments InventoryAdjustment[]; reservations InventoryReservation[]; fulfillmentOrderLineItems FulfillmentOrderLineItem[]
+  @@index([storeId])
+}
+
+model InventoryLevel {                // onHand = available + committed + reserved + damaged + safetyStock + qualityControl
+  id String @id @default(uuid(7)); storeId String; store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  inventoryItemId String; inventoryItem InventoryItem @relation(fields: [inventoryItemId], references: [id], onDelete: Cascade)
+  locationId String; location Location @relation(fields: [locationId], references: [id], onDelete: Cascade)
+  available Int @default(0); committed Int @default(0); reserved Int @default(0); incoming Int @default(0)
+  damaged Int @default(0); safetyStock Int @default(0); qualityControl Int @default(0)
+  createdAt DateTime @default(now()); updatedAt DateTime @updatedAt
+  @@unique([inventoryItemId, locationId]); @@index([storeId, locationId]); @@index([storeId, available])
+}
+
+model InventoryAdjustment {          // append-only ledger
+  id String @id @default(uuid(7)); storeId String; store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  groupId              String                       // one uuid per batch
+  inventoryItemId String; inventoryItem InventoryItem @relation(fields: [inventoryItemId], references: [id], onDelete: Cascade)
+  locationId String; location Location @relation(fields: [locationId], references: [id], onDelete: Cascade)
+  name                 InventoryQuantityName
+  delta                Int
+  quantityAfterChange  Int
+  reason               InventoryAdjustmentReason
+  referenceDocumentUri String?                      // "order:<id>", "refund:<id>", "fulfillment:<id>", "cart:<id>", "draft_order:<id>"
+  userId               String?                      // staff actor; null = system
+  createdAt            DateTime @default(now())
+  @@index([storeId, inventoryItemId, createdAt(sort: Desc)]); @@index([storeId, groupId]); @@index([storeId, referenceDocumentUri])
+}
+
+model InventoryReservation {         // Stripe checkout (PI created → webhook) and DraftOrder.reserveInventoryUntil
+  id String @id @default(uuid(7)); storeId String; store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  inventoryItemId String; inventoryItem InventoryItem @relation(fields: [inventoryItemId], references: [id], onDelete: Cascade)
+  locationId String; location Location @relation(fields: [locationId], references: [id], onDelete: Cascade)
+  quantity     Int
+  cartId String?; cart Cart? @relation(fields: [cartId], references: [id], onDelete: Cascade)
+  draftOrderId String?; draftOrder DraftOrder? @relation(fields: [draftOrderId], references: [id], onDelete: Cascade)
+  expiresAt    DateTime
+  consumedAt   DateTime?                            // reserved → committed
+  releasedAt   DateTime?                            // expired/cancelled → available
+  createdAt    DateTime @default(now())
+  @@index([storeId, expiresAt]); @@index([cartId]); @@index([inventoryItemId, locationId])
+}
+```
+
+### A.5 Customers and addresses
+
+```prisma
+enum CustomerState { ENABLED INVITED DISABLED DECLINED }
+enum CustomerEmailMarketingState { NOT_SUBSCRIBED PENDING SUBSCRIBED UNSUBSCRIBED REDACTED INVALID }
+enum CustomerSmsMarketingState { NOT_SUBSCRIBED PENDING SUBSCRIBED UNSUBSCRIBED }
+enum CustomerMarketingOptInLevel { SINGLE_OPT_IN CONFIRMED_OPT_IN UNKNOWN }
+
+model Customer {
+  id String @id @default(uuid(7)); storeId String; store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  userId String?; user User? @relation(fields: [userId], references: [id], onDelete: SetNull)   // linked on first OTP login for this store
+  email                    String?
+  phone                    String?                        // E.164
+  firstName String?; lastName String?
+  state                    CustomerState @default(ENABLED)
+  verifiedEmail            Boolean  @default(false)
+  locale                   String?
+  note                     String?
+  tags                     String[] @default([])
+  taxExempt                Boolean  @default(false)
+  emailMarketingState      CustomerEmailMarketingState @default(NOT_SUBSCRIBED)
+  emailMarketingOptInLevel CustomerMarketingOptInLevel @default(UNKNOWN)
+  emailMarketingUpdatedAt  DateTime?
+  smsMarketingState        CustomerSmsMarketingState @default(NOT_SUBSCRIBED)
+  smsMarketingOptInLevel   CustomerMarketingOptInLevel @default(UNKNOWN)
+  smsMarketingUpdatedAt    DateTime?
+  dataSaleOptOut           Boolean  @default(false)
+  defaultAddressId String? @unique; defaultAddress CustomerAddress? @relation("CustomerDefaultAddress", fields: [defaultAddressId], references: [id], onDelete: SetNull)
+  numberOfOrders           Int      @default(0)           // denormalized
+  amountSpent              Int      @default(0)           // denormalized
+  lastOrderId              String?
+  lastOrderAt              DateTime?
+  createdAt DateTime @default(now()); updatedAt DateTime @updatedAt
+  addresses CustomerAddress[] @relation("CustomerAddresses"); orders Order[]; draftOrders DraftOrder[]; carts Cart[]
+  giftCards GiftCard[] @relation("GiftCardOwner"); discountCustomers DiscountCustomer[]; discountUsages DiscountUsage[]
+  @@unique([storeId, email]); @@unique([storeId, phone]); @@unique([storeId, userId])
+  @@index([storeId, lastName, firstName]); @@index([storeId, createdAt(sort: Desc)]); @@index([tags], type: Gin)
+}
+
+model CustomerAddress {               // mutable address-book entry
+  id String @id @default(uuid(7)); storeId String; store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  customerId String; customer Customer @relation("CustomerAddresses", fields: [customerId], references: [id], onDelete: Cascade)
+  firstName lastName company address1 address2 city province provinceCode country zip phone String?; countryCode String? @db.Char(2)
+  createdAt DateTime @default(now()); updatedAt DateTime @updatedAt
+  defaultOf Customer? @relation("CustomerDefaultAddress")
+  @@index([customerId]); @@index([storeId])
+}
+
+model MailingAddress {                // immutable snapshot for Order / DraftOrder / Cart / FulfillmentOrder destination
+  id String @id @default(uuid(7)); storeId String; store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  firstName lastName company address1 address2 city province provinceCode country zip phone String?; countryCode String? @db.Char(2)
+  latitude Int?; longitude Int?
+  createdAt DateTime @default(now())
+  ordersBilling Order[] @relation("OrderBillingAddress"); ordersShipping Order[] @relation("OrderShippingAddress")
+  draftsBilling DraftOrder[] @relation("DraftOrderBillingAddress"); draftsShipping DraftOrder[] @relation("DraftOrderShippingAddress")
+  cartsBilling Cart[] @relation("CartBillingAddress"); cartsShipping Cart[] @relation("CartShippingAddress")
+  fulfillmentOrderDestinations FulfillmentOrder[]
+  @@index([storeId])
+}
+```
+
+### A.6 Orders: order, line items, tax/shipping lines, applied discounts, transactions
+
+```prisma
+enum OrderFinancialStatus { PENDING AUTHORIZED PARTIALLY_PAID PAID PARTIALLY_REFUNDED REFUNDED VOIDED }
+enum OrderFulfillmentStatus { UNFULFILLED PARTIALLY_FULFILLED FULFILLED ON_HOLD SCHEDULED }
+enum OrderCancelReason { CUSTOMER DECLINED FRAUD INVENTORY OTHER STAFF }
+enum DeliveryMethodType { SHIPPING PICK_UP LOCAL NONE }
+enum DiscountApplicationType { AUTOMATIC DISCOUNT_CODE MANUAL }
+enum DiscountClass { PRODUCT ORDER SHIPPING }
+enum DiscountApplicationAllocationMethod { ACROSS EACH }
+enum DiscountApplicationTargetSelection { ALL ENTITLED EXPLICIT }
+enum DiscountApplicationTargetType { LINE_ITEM SHIPPING_LINE }
+enum PricingValueType { PERCENTAGE FIXED_AMOUNT }
+enum OrderTransactionKind { AUTHORIZATION CAPTURE SALE VOID REFUND }
+enum OrderTransactionStatus { PENDING SUCCESS FAILURE ERROR AWAITING_RESPONSE UNKNOWN }
+
+model Order {
+  id String @id @default(uuid(7)); storeId String; store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  number                        Int                           // per store, starts 1001
+  name                          String                        // "#1001"
+  confirmationNumber            String?
+  statusPageToken               String   @unique @default(uuid(7))   // /orders/{token}
+  customerId String?; customer Customer? @relation(fields: [customerId], references: [id], onDelete: SetNull)
+  email String?; phone String?; customerLocale String?
+  customerAcceptsMarketing      Boolean  @default(false)
+  billingAddressId String?; billingAddress MailingAddress? @relation("OrderBillingAddress", fields: [billingAddressId], references: [id], onDelete: SetNull)
+  shippingAddressId String?; shippingAddress MailingAddress? @relation("OrderShippingAddress", fields: [shippingAddressId], references: [id], onDelete: SetNull)
+  currencyCode                  String   @db.Char(3)
+  presentmentCurrencyCode       String   @db.Char(3)          // = currencyCode in v1
+  presentmentExchangeRateMicros Int?
+  financialStatus               OrderFinancialStatus
+  fulfillmentStatus             OrderFulfillmentStatus @default(UNFULFILLED)
+  confirmed                     Boolean  @default(true)
+  test                          Boolean  @default(false)      // Stripe livemode = false
+  taxesIncluded                 Boolean
+  taxExempt                     Boolean  @default(false)
+  requiresShipping              Boolean
+  // amounts at creation
+  totalLineItemsPrice Int; subtotalPrice Int; totalDiscounts Int; cartDiscountAmount Int; totalShippingPrice Int; totalTax Int; totalPrice Int; totalWeightGrams Int @default(0)
+  // current amounts (after refunds)
+  currentSubtotalPrice Int; currentTotalDiscounts Int; currentShippingPrice Int; currentTotalTax Int; currentTotalPrice Int; currentTotalWeightGrams Int @default(0)
+  // payment aggregates derived from OrderTransaction (same DB tx)
+  totalReceived Int @default(0); totalRefunded Int @default(0); totalRefundedShipping Int @default(0); totalCapturable Int @default(0); totalOutstanding Int; netPayment Int @default(0); refundDiscrepancy Int @default(0)
+  // lifecycle
+  processedAt DateTime @default(now()); cancelledAt DateTime?; cancelReason OrderCancelReason?; cancellationStaffNote String?; closedAt DateTime?
+  // context
+  note String?; customAttributes Json @default("[]"); tags String[] @default([]); poNumber String?
+  sourceName String @default("web"); sourceIdentifier String?; clientIp String?; landingSite String?; referringSite String?
+  paymentGatewayNames String[] @default([])
+  cartId String? @unique; cart Cart? @relation(fields: [cartId], references: [id], onDelete: SetNull)
+  draftOrderId String? @unique; draftOrder DraftOrder? @relation(fields: [draftOrderId], references: [id], onDelete: SetNull)
+  createdByUserId String?
+  createdAt DateTime @default(now()); updatedAt DateTime @updatedAt
+  lineItems LineItem[]; shippingLines ShippingLine[]; taxLines TaxLine[]; discountApplications DiscountApplication[]; discountAllocations DiscountAllocation[]
+  transactions OrderTransaction[]; fulfillmentOrders FulfillmentOrder[]; fulfillments Fulfillment[]; refunds Refund[]
+  giftCardsIssued GiftCard[]; giftCardTransactions GiftCardTransaction[]; discountUsages DiscountUsage[]; storefrontEvents StorefrontEvent[]
+  @@unique([storeId, number])
+  @@index([storeId, createdAt(sort: Desc)]); @@index([storeId, customerId, createdAt(sort: Desc)])
+  @@index([storeId, financialStatus]); @@index([storeId, fulfillmentStatus]); @@index([storeId, email]); @@index([storeId, closedAt]); @@index([storeId, cancelledAt])
+  @@index([tags], type: Gin)
+}
+
+model LineItem {
+  id String @id @default(uuid(7)); storeId String; store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  orderId String; order Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  variantId String?; variant ProductVariant? @relation(fields: [variantId], references: [id], onDelete: SetNull)
+  productId String?; product Product? @relation(fields: [productId], references: [id], onDelete: SetNull)
+  title String; variantTitle String?; name String; sku String?; vendor String?; imageUrl String?
+  quantity          Int
+  currentQuantity   Int                           // quantity − refundedQuantity
+  refundedQuantity  Int      @default(0)
+  fulfilledQuantity Int      @default(0)
+  originalUnitPrice Int
+  originalTotal     Int
+  totalDiscount     Int      @default(0)          // PRODUCT-class allocations only
+  discountedTotal   Int
+  taxable Boolean @default(true); requiresShipping Boolean @default(true); isGiftCard Boolean @default(false)
+  weightGrams       Int      @default(0)
+  customAttributes  Json     @default("[]")
+  createdAt         DateTime @default(now())
+  taxLines TaxLine[]; discountAllocations DiscountAllocation[]; fulfillmentLineItems FulfillmentLineItem[]; fulfillmentOrderLineItems FulfillmentOrderLineItem[]; refundLineItems RefundLineItem[]; giftCards GiftCard[]
+  @@index([orderId]); @@index([storeId, variantId]); @@index([storeId, productId])
+}
+
+model TaxLine {                       // on a line item or shipping line
+  id String @id @default(uuid(7)); storeId String; store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  orderId String; order Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  lineItemId String?; lineItem LineItem? @relation(fields: [lineItemId], references: [id], onDelete: Cascade)
+  shippingLineId String?; shippingLine ShippingLine? @relation(fields: [shippingLineId], references: [id], onDelete: Cascade)
+  title     String                    // "VAT"
+  ratePpm   Int                       // 0.20 → 200000
+  price     Int
+  source    String   @default("store_rate")
+  taxRateId String?
+  @@index([orderId]); @@index([lineItemId]); @@index([shippingLineId]); @@index([storeId])
+}
+
+model ShippingLine {
+  id String @id @default(uuid(7)); storeId String; store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  orderId String; order Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  title                  String
+  code                   String?
+  source                 String   @default("shopify")   // "custom" for draft orders
+  custom                 Boolean  @default(false)
+  shippingRateHandle     String?                        // method definition ids or "pickup:<locationId>"
+  deliveryMethodType     DeliveryMethodType @default(SHIPPING)
+  pickupLocationId String?; pickupLocation Location? @relation(fields: [pickupLocationId], references: [id], onDelete: SetNull)
+  originalPrice          Int
+  discountedPrice        Int                            // after SHIPPING-class discounts
+  currentDiscountedPrice Int                            // after refunds
+  phone                  String?
+  isRemoved              Boolean  @default(false)
+  taxLines TaxLine[]; discountAllocations DiscountAllocation[]; refundShippingLines RefundShippingLine[]
+  @@index([orderId]); @@index([storeId])
+}
+
+model DiscountApplication {
+  id String @id @default(uuid(7)); storeId String; store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  orderId String; order Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  index            Int                                 // application order
+  type             DiscountApplicationType
+  discountId String?; discount Discount? @relation(fields: [discountId], references: [id], onDelete: SetNull)
+  title String?; code String?; description String?
+  discountClass    DiscountClass
+  allocationMethod DiscountApplicationAllocationMethod
+  targetSelection  DiscountApplicationTargetSelection
+  targetType       DiscountApplicationTargetType
+  valueType        PricingValueType
+  percentageBps Int?; amount Int?
+  totalAllocated   Int
+  allocations      DiscountAllocation[]
+  @@unique([orderId, index]); @@index([storeId, discountId])
+}
+
+model DiscountAllocation {            // per application × line (or shipping line); basis for refund proration
+  id String @id @default(uuid(7)); storeId String; store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  orderId String; order Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  discountApplicationId String; discountApplication DiscountApplication @relation(fields: [discountApplicationId], references: [id], onDelete: Cascade)
+  lineItemId String?; lineItem LineItem? @relation(fields: [lineItemId], references: [id], onDelete: Cascade)
+  shippingLineId String?; shippingLine ShippingLine? @relation(fields: [shippingLineId], references: [id], onDelete: Cascade)
+  allocatedAmount Int
+  refundedAmount  Int @default(0)
+  @@unique([discountApplicationId, lineItemId]); @@unique([discountApplicationId, shippingLineId]); @@index([lineItemId]); @@index([storeId])
+}
+
+// OrderTransaction and the fulfillment / refund / draft-order models are in A.7–A.9 below.
+```
+
+### A.7 OrderTransaction, fulfillment orders, fulfillments
+
+```prisma
+enum FulfillmentOrderStatus { OPEN IN_PROGRESS SCHEDULED ON_HOLD INCOMPLETE CLOSED CANCELLED }
+enum FulfillmentHoldReason { AWAITING_PAYMENT INVENTORY_OUT_OF_STOCK INCORRECT_ADDRESS HIGH_RISK_OF_FRAUD AWAITING_RETURN_ITEMS OTHER }
+enum FulfillmentStatus { SUCCESS CANCELLED ERROR FAILURE }
+enum FulfillmentDisplayStatus { FULFILLED IN_TRANSIT OUT_FOR_DELIVERY ATTEMPTED_DELIVERY DELIVERED READY_FOR_PICKUP PICKED_UP FAILURE CANCELED LABEL_PRINTED }
+enum FulfillmentEventStatus { LABEL_PRINTED LABEL_PURCHASED CONFIRMED IN_TRANSIT OUT_FOR_DELIVERY ATTEMPTED_DELIVERY DELIVERED READY_FOR_PICKUP PICKED_UP FAILURE }
+
+model OrderTransaction {
+  id String @id @default(uuid(7)); storeId String; store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  orderId String; order Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  parentTransactionId String?; parent OrderTransaction? @relation("TransactionChildren", fields: [parentTransactionId], references: [id], onDelete: SetNull); children OrderTransaction[] @relation("TransactionChildren")
+  kind                       OrderTransactionKind
+  status                     OrderTransactionStatus
+  amount                     Int
+  currencyCode               String   @db.Char(3)
+  gateway                    String                              // "stripe" | "manual" | "gift_card"
+  formattedGateway           String                              // "Stripe", provider name, "Gift card"
+  manualPaymentGateway       Boolean  @default(false)
+  paymentProviderId          String?
+  giftCardId String?; giftCard GiftCard? @relation(fields: [giftCardId], references: [id], onDelete: SetNull)
+  refundId String?; refund Refund? @relation(fields: [refundId], references: [id], onDelete: SetNull)
+  stripePaymentIntentId String?; stripeChargeId String?; stripeBalanceTransactionId String?; stripeRefundId String? @unique
+  paymentDetails             Json?                               // { brand, last4, expMonth, expYear, wallet }
+  accountNumber              String?                             // "•••• 4242"
+  authorizationCode          String?
+  authorizationExpiresAt     DateTime?
+  errorCode                  String?
+  message                    String?
+  test                       Boolean  @default(false)
+  receiptJson                Json?
+  processedAt                DateTime @default(now())
+  createdByUserId            String?
+  createdAt                  DateTime @default(now())
+  @@index([orderId, createdAt]); @@index([storeId, kind, status]); @@index([stripePaymentIntentId])
+}
+
+model FulfillmentOrder {              // one per (assigned location, delivery method) at order creation
+  id String @id @default(uuid(7)); storeId String; store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  orderId String; order Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  status             FulfillmentOrderStatus @default(OPEN)
+  assignedLocationId String; assignedLocation Location @relation(fields: [assignedLocationId], references: [id])
+  destinationId String?; destination MailingAddress? @relation(fields: [destinationId], references: [id], onDelete: SetNull)
+  destinationEmail   String?
+  deliveryMethodType DeliveryMethodType @default(SHIPPING)
+  deliveryMethodName String?
+  fulfillAt          DateTime?                                   // SCHEDULED
+  fulfillBy          DateTime?
+  createdAt DateTime @default(now()); updatedAt DateTime @updatedAt
+  lineItems FulfillmentOrderLineItem[]; holds FulfillmentHold[]; fulfillments Fulfillment[]
+  @@index([orderId]); @@index([storeId, status]); @@index([storeId, assignedLocationId, status])
+}
+
+model FulfillmentOrderLineItem {
+  id String @id @default(uuid(7)); storeId String; store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  fulfillmentOrderId String; fulfillmentOrder FulfillmentOrder @relation(fields: [fulfillmentOrderId], references: [id], onDelete: Cascade)
+  lineItemId String; lineItem LineItem @relation(fields: [lineItemId], references: [id], onDelete: Cascade)
+  inventoryItemId String?; inventoryItem InventoryItem? @relation(fields: [inventoryItemId], references: [id], onDelete: SetNull)
+  totalQuantity     Int
+  remainingQuantity Int
+  @@unique([fulfillmentOrderId, lineItemId]); @@index([storeId])
+}
+
+model FulfillmentHold {
+  id String @id @default(uuid(7)); storeId String; store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  fulfillmentOrderId String; fulfillmentOrder FulfillmentOrder @relation(fields: [fulfillmentOrderId], references: [id], onDelete: Cascade)
+  reason      FulfillmentHoldReason
+  reasonNotes String?
+  heldByUserId String?
+  releasedAt  DateTime?
+  createdAt   DateTime @default(now())
+  @@index([fulfillmentOrderId, releasedAt]); @@index([storeId])
+}
+
+model Fulfillment {
+  id String @id @default(uuid(7)); storeId String; store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  orderId String; order Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  fulfillmentOrderId String; fulfillmentOrder FulfillmentOrder @relation(fields: [fulfillmentOrderId], references: [id], onDelete: Cascade)
+  locationId String; location Location @relation(fields: [locationId], references: [id])
+  name           String                                          // "#1001.1"
+  status         FulfillmentStatus @default(SUCCESS)
+  displayStatus  FulfillmentDisplayStatus @default(FULFILLED)
+  notifyCustomer Boolean  @default(true)
+  totalQuantity  Int
+  estimatedDeliveryAt DateTime?; deliveredAt DateTime?; inTransitAt DateTime?
+  createdByUserId String?
+  createdAt DateTime @default(now()); updatedAt DateTime @updatedAt
+  lineItems FulfillmentLineItem[]; trackingInfo FulfillmentTrackingInfo[]; events FulfillmentEvent[]
+  @@index([orderId]); @@index([storeId, createdAt(sort: Desc)])
+}
+
+model FulfillmentLineItem {
+  id String @id @default(uuid(7)); storeId String; store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  fulfillmentId String; fulfillment Fulfillment @relation(fields: [fulfillmentId], references: [id], onDelete: Cascade)
+  lineItemId String; lineItem LineItem @relation(fields: [lineItemId], references: [id], onDelete: Cascade)
+  quantity Int
+  @@unique([fulfillmentId, lineItemId]); @@index([storeId])
+}
+
+model FulfillmentTrackingInfo {
+  id String @id @default(uuid(7)); storeId String; store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  fulfillmentId String; fulfillment Fulfillment @relation(fields: [fulfillmentId], references: [id], onDelete: Cascade)
+  company String?; number String?; url String?
+  @@index([fulfillmentId]); @@index([storeId])
+}
+
+model FulfillmentEvent {
+  id String @id @default(uuid(7)); storeId String; store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  fulfillmentId String; fulfillment Fulfillment @relation(fields: [fulfillmentId], references: [id], onDelete: Cascade)
+  status     FulfillmentEventStatus
+  happenedAt DateTime @default(now())
+  message String?; city String?; province String?; country String?; zip String?; address1 String?
+  estimatedDeliveryAt DateTime?
+  createdAt  DateTime @default(now())
+  @@index([fulfillmentId, happenedAt]); @@index([storeId])
+}
+```
+
+### A.8 Refunds
+
+```prisma
+enum RefundLineItemRestockType { CANCEL RETURN NO_RESTOCK }
+enum OrderAdjustmentKind { REFUND_DISCREPANCY SHIPPING_REFUND }
+
+model Refund {
+  id String @id @default(uuid(7)); storeId String; store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  orderId String; order Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  note            String?
+  notifyCustomer  Boolean  @default(true)
+  totalRefunded   Int      @default(0)                           // Σ SUCCESS refund transactions
+  processedAt     DateTime?
+  createdByUserId String?
+  createdAt DateTime @default(now()); updatedAt DateTime @updatedAt
+  lineItems RefundLineItem[]; shippingLines RefundShippingLine[]; adjustments OrderAdjustment[]; transactions OrderTransaction[]; giftCardTransactions GiftCardTransaction[]
+  @@index([orderId]); @@index([storeId, createdAt(sort: Desc)])
+}
+
+model RefundLineItem {
+  id String @id @default(uuid(7)); storeId String; store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  refundId String; refund Refund @relation(fields: [refundId], references: [id], onDelete: Cascade)
+  lineItemId String; lineItem LineItem @relation(fields: [lineItemId], references: [id], onDelete: Cascade)
+  quantity    Int
+  restockType RefundLineItemRestockType
+  restocked   Boolean  @default(false)
+  locationId String?; location Location? @relation(fields: [locationId], references: [id], onDelete: SetNull)
+  price       Int                                                // unit, after all discounts
+  subtotal    Int
+  totalTax    Int
+  @@unique([refundId, lineItemId]); @@index([storeId])
+}
+
+model RefundShippingLine {
+  id String @id @default(uuid(7)); storeId String; store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  refundId String; refund Refund @relation(fields: [refundId], references: [id], onDelete: Cascade)
+  shippingLineId String; shippingLine ShippingLine @relation(fields: [shippingLineId], references: [id], onDelete: Cascade)
+  subtotalAmount Int
+  taxAmount      Int
+  @@unique([refundId, shippingLineId]); @@index([storeId])
+}
+
+model OrderAdjustment {
+  id String @id @default(uuid(7)); storeId String; store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  refundId String; refund Refund @relation(fields: [refundId], references: [id], onDelete: Cascade)
+  kind      OrderAdjustmentKind
+  amount    Int                                                  // signed; refund total − suggested total
+  taxAmount Int      @default(0)
+  reason    String?
+  createdAt DateTime @default(now())
+  @@index([refundId]); @@index([storeId])
+}
+```
+
+### A.9 Draft orders
+
+```prisma
+enum DraftOrderStatus { OPEN INVOICE_SENT COMPLETED }
+
+model DraftOrder {
+  id String @id @default(uuid(7)); storeId String; store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  number Int; name String                                        // "#D1"
+  status DraftOrderStatus @default(OPEN)
+  customerId String?; customer Customer? @relation(fields: [customerId], references: [id], onDelete: SetNull)
+  email String?; phone String?; note String?; tags String[] @default([]); customAttributes Json @default("[]"); poNumber String?
+  billingAddressId String?; billingAddress MailingAddress? @relation("DraftOrderBillingAddress", fields: [billingAddressId], references: [id], onDelete: SetNull)
+  shippingAddressId String?; shippingAddress MailingAddress? @relation("DraftOrderShippingAddress", fields: [shippingAddressId], references: [id], onDelete: SetNull)
+  taxExempt                    Boolean  @default(false)
+  appliedDiscountTitle String?; appliedDiscountValueType PricingValueType?; appliedDiscountValue Int?; appliedDiscountAmount Int?   // order-level manual discount
+  shippingLineTitle String?; shippingLinePrice Int?; shippingLineCustom Boolean @default(false); shippingRateHandle String?
+  paymentTerms                 String?                           // "due_on_receipt" | "due_on_fulfillment" | "net_30" …
+  subtotalPrice Int @default(0); totalDiscounts Int @default(0); totalShippingPrice Int @default(0); totalTax Int @default(0); totalPrice Int @default(0)
+  currencyCode                 String   @db.Char(3)
+  totalWeightGrams             Int      @default(0)
+  invoiceToken                 String   @unique @default(uuid(7))   // /invoices/{token}
+  invoiceSentAt                DateTime?
+  invoiceEmailTemplateSubject  String?
+  reserveInventoryUntil        DateTime?
+  visibleToCustomer            Boolean  @default(true)
+  allowDiscountCodesInCheckout Boolean  @default(false)
+  acceptAutomaticDiscounts     Boolean  @default(false)
+  completedAt                  DateTime?
+  createdByUserId              String?
+  createdAt DateTime @default(now()); updatedAt DateTime @updatedAt
+  lineItems DraftOrderLineItem[]; order Order?; reservations InventoryReservation[]; carts Cart[]
+  @@unique([storeId, number]); @@index([storeId, status, updatedAt(sort: Desc)]); @@index([storeId, customerId])
+}
+
+model DraftOrderLineItem {
+  id String @id @default(uuid(7)); storeId String; store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  draftOrderId String; draftOrder DraftOrder @relation(fields: [draftOrderId], references: [id], onDelete: Cascade)
+  variantId String?; variant ProductVariant? @relation(fields: [variantId], references: [id], onDelete: SetNull)
+  productId String?; product Product? @relation(fields: [productId], references: [id], onDelete: SetNull)
+  custom                   Boolean  @default(false)
+  title String; variantTitle String?; name String; sku String?; vendor String?
+  quantity                 Int
+  originalUnitPrice        Int
+  priceOverridden          Boolean  @default(false)
+  appliedDiscountTitle String?; appliedDiscountValueType PricingValueType?; appliedDiscountValue Int?; appliedDiscountAmount Int?
+  discountedTotal          Int
+  taxable Boolean @default(true); requiresShipping Boolean @default(true); weightGrams Int @default(0)
+  customAttributes         Json     @default("[]")
+  position                 Int      @default(0)
+  @@index([draftOrderId]); @@index([storeId])
+}
+```
+
+### A.10 Cart / checkout and Stripe webhook idempotency
+
+```prisma
+enum CartStatus { ACTIVE COMPLETED EXPIRED MERGED }
+enum RecoveryEmailState { NOT_SENT SCHEDULED SENT SUPPRESSED }
+enum StripeWebhookEventStatus { RECEIVED PROCESSED FAILED IGNORED }
+
+model Cart {                          // carries the checkout; abandoned checkout = checkoutStartedAt set and no orderId
+  id String @id @default(uuid(7)); storeId String; store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)   // id = cart token (httpOnly cookie)
+  status                     CartStatus @default(ACTIVE)
+  customerId String?; customer Customer? @relation(fields: [customerId], references: [id], onDelete: SetNull)
+  visitorId                  String?
+  email String?; phone String?; countryCode String? @db.Char(2); customerLocale String?
+  acceptsMarketing           Boolean  @default(false)
+  note                       String?
+  attributes                 Json     @default("[]")
+  billingAddressId String?; billingAddress MailingAddress? @relation("CartBillingAddress", fields: [billingAddressId], references: [id], onDelete: SetNull)
+  shippingAddressId String?; shippingAddress MailingAddress? @relation("CartShippingAddress", fields: [shippingAddressId], references: [id], onDelete: SetNull)
+  billingSameAsShipping      Boolean  @default(true)
+  saveAddressToCustomer      Boolean  @default(true)
+  selectedDeliveryHandle String?; selectedDeliveryMethodType DeliveryMethodType?; selectedDeliveryTitle String?; selectedDeliveryPrice Int?
+  pickupLocationId String?; pickupLocation Location? @relation(fields: [pickupLocationId], references: [id], onDelete: SetNull)
+  paymentProviderId String?; paymentProvider PaymentProvider? @relation(fields: [paymentProviderId], references: [id], onDelete: SetNull)
+  stripePaymentIntentId      String?  @unique
+  stripePaymentIntentStatus  String?
+  paymentStartedAt           DateTime?
+  pricingSnapshot            Json?                             // frozen pricing used for the PI
+  pricingHash                String?
+  subtotalAmount Int @default(0); totalDiscountAmount Int @default(0); totalShippingAmount Int @default(0); totalTaxAmount Int @default(0); totalAmount Int @default(0); totalQuantity Int @default(0)
+  currencyCode               String   @db.Char(3)
+  checkoutStartedAt DateTime?; contactInfoSubmittedAt DateTime?; shippingInfoSubmittedAt DateTime?; paymentInfoSubmittedAt DateTime?
+  lastActivityAt             DateTime @default(now())
+  expiresAt                  DateTime?
+  completedAt                DateTime?
+  orderId String? @unique; order Order?                        // set exactly once by convertCartToOrder
+  draftOrderId String?; draftOrder DraftOrder? @relation(fields: [draftOrderId], references: [id], onDelete: SetNull)
+  recoveryToken              String   @unique @default(uuid(7))   // /checkouts/recover/{token}
+  recoveryEmailState         RecoveryEmailState @default(NOT_SENT)
+  recoveryEmailSentAt DateTime?; recoveredAt DateTime?
+  landingSite String?; referringSite String?
+  createdAt DateTime @default(now()); updatedAt DateTime @updatedAt
+  lines CartLine[]; discountCodes CartDiscountCode[]; appliedGiftCards CartAppliedGiftCard[]; reservations InventoryReservation[]; storefrontEvents StorefrontEvent[]
+  @@index([storeId, customerId]); @@index([storeId, status, checkoutStartedAt]); @@index([storeId, status, lastActivityAt]); @@index([storeId, expiresAt])
+}
+
+model CartLine {
+  id String @id @default(uuid(7)); storeId String; store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  cartId String; cart Cart @relation(fields: [cartId], references: [id], onDelete: Cascade)
+  variantId String; variant ProductVariant @relation(fields: [variantId], references: [id], onDelete: Cascade)
+  quantity      Int
+  attributes    Json     @default("[]")
+  attributesKey String   @default("")                          // canonical hash of attributes
+  createdAt DateTime @default(now()); updatedAt DateTime @updatedAt
+  @@unique([cartId, variantId, attributesKey]); @@index([cartId]); @@index([storeId])
+}
+
+model CartDiscountCode {
+  id String @id @default(uuid(7)); storeId String; store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  cartId String; cart Cart @relation(fields: [cartId], references: [id], onDelete: Cascade)
+  code       String
+  applicable Boolean  @default(false)                          // re-evaluated on every pricing pass
+  discountId String?
+  position   Int      @default(0)
+  createdAt  DateTime @default(now())
+  @@unique([cartId, code]); @@index([storeId])
+}
+
+model CartAppliedGiftCard {
+  id String @id @default(uuid(7)); storeId String; store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  cartId String; cart Cart @relation(fields: [cartId], references: [id], onDelete: Cascade)
+  giftCardId String; giftCard GiftCard @relation(fields: [giftCardId], references: [id], onDelete: Cascade)
+  amountUsed     Int
+  balanceAtApply Int
+  createdAt      DateTime @default(now())
+  @@unique([cartId, giftCardId]); @@index([storeId])
+}
+
+model StripeWebhookEvent {           // PK = Stripe event.id, global by nature
+  id              String   @id
+  storeId String?; store Store? @relation(fields: [storeId], references: [id], onDelete: SetNull)
+  stripeAccountId String?
+  type            String
+  livemode        Boolean
+  apiVersion      String?
+  payload         Json
+  status          StripeWebhookEventStatus @default(RECEIVED)
+  attempts        Int      @default(0)
+  error           String?
+  orderId         String?
+  receivedAt      DateTime @default(now())
+  processedAt     DateTime?
+  @@index([status, receivedAt]); @@index([type, receivedAt]); @@index([storeId])
+}
+```
+
+### A.11 Discounts
+
+```prisma
+enum DiscountMethod { CODE AUTOMATIC }
+enum DiscountType { BASIC BXGY FREE_SHIPPING }
+enum DiscountItemsType { ALL PRODUCTS COLLECTIONS }
+enum DiscountCustomerSelectionType { ALL CUSTOMERS }
+enum DiscountMinimumRequirementType { NONE SUBTOTAL QUANTITY }
+enum DiscountCustomerBuysValueType { QUANTITY PURCHASE_AMOUNT }
+enum DiscountDestinationSelectionType { ALL COUNTRIES }
+enum DiscountItemRole { CUSTOMER_GETS CUSTOMER_BUYS }
+
+model Discount {
+  id String @id @default(uuid(7)); storeId String; store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  title                         String
+  method                        DiscountMethod
+  type                          DiscountType
+  discountClass                 DiscountClass                  // BASIC→PRODUCT|ORDER, BXGY→PRODUCT, FREE_SHIPPING→SHIPPING
+  startsAt                      DateTime @default(now())
+  endsAt                        DateTime?
+  usageLimit                    Int?
+  usageCount                    Int      @default(0)
+  appliesOncePerCustomer        Boolean  @default(false)
+  usesPerOrderLimit             Int?                           // BXGY
+  combinesWithOrderDiscounts Boolean @default(false); combinesWithProductDiscounts Boolean @default(false); combinesWithShippingDiscounts Boolean @default(false)
+  customerSelectionType         DiscountCustomerSelectionType @default(ALL)
+  minimumRequirementType        DiscountMinimumRequirementType @default(NONE)
+  minimumSubtotal Int?; minimumQuantity Int?
+  customerGetsItemsType         DiscountItemsType @default(ALL)
+  valueType                     PricingValueType?              // null for FREE_SHIPPING
+  percentageBps Int?; amount Int?
+  appliesOnEachItem             Boolean  @default(false)
+  customerGetsQuantity          Int?                           // BXGY
+  customerBuysItemsType DiscountItemsType?; customerBuysValueType DiscountCustomerBuysValueType?; customerBuysQuantity Int?; customerBuysAmount Int?
+  maximumShippingPrice          Int?
+  destinationSelectionType      DiscountDestinationSelectionType @default(ALL)
+  destinationCountryCodes       String[] @default([])
+  includeRestOfWorld            Boolean  @default(false)
+  totalSales                    Int      @default(0)
+  createdAt DateTime @default(now()); updatedAt DateTime @updatedAt
+  codes DiscountRedeemCode[]; items DiscountItem[]; customers DiscountCustomer[]; usages DiscountUsage[]; applications DiscountApplication[]
+  @@index([storeId, method, startsAt, endsAt]); @@index([storeId, updatedAt(sort: Desc)])
+}
+
+model DiscountRedeemCode {
+  id String @id @default(uuid(7)); storeId String; store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  discountId String; discount Discount @relation(fields: [discountId], references: [id], onDelete: Cascade)
+  code           String
+  codeNormalized String                                        // upper/trimmed
+  usageCount     Int      @default(0)
+  createdAt      DateTime @default(now())
+  usages         DiscountUsage[]
+  @@unique([storeId, codeNormalized]); @@index([discountId])
+}
+
+model DiscountItem {                  // entitled (customerGets) and prerequisite (customerBuys) products / variants / collections
+  id String @id @default(uuid(7)); storeId String; store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  discountId String; discount Discount @relation(fields: [discountId], references: [id], onDelete: Cascade)
+  role         DiscountItemRole
+  productId String?; product Product? @relation(fields: [productId], references: [id], onDelete: Cascade)
+  variantId String?; variant ProductVariant? @relation(fields: [variantId], references: [id], onDelete: Cascade)
+  collectionId String?; collection Collection? @relation(fields: [collectionId], references: [id], onDelete: Cascade)
+  @@unique([discountId, role, productId]); @@unique([discountId, role, variantId]); @@unique([discountId, role, collectionId])
+  @@index([productId]); @@index([variantId]); @@index([collectionId]); @@index([storeId])
+}
+
+model DiscountCustomer {
+  storeId String; store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  discountId String; discount Discount @relation(fields: [discountId], references: [id], onDelete: Cascade)
+  customerId String; customer Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  @@id([discountId, customerId]); @@index([customerId]); @@index([storeId])
+}
+
+model DiscountUsage {                 // one per (discount, order)
+  id String @id @default(uuid(7)); storeId String; store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  discountId String; discount Discount @relation(fields: [discountId], references: [id], onDelete: Cascade)
+  redeemCodeId String?; redeemCode DiscountRedeemCode? @relation(fields: [redeemCodeId], references: [id], onDelete: SetNull)
+  orderId String; order Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  customerId String?; customer Customer? @relation(fields: [customerId], references: [id], onDelete: SetNull)
+  email     String?
+  createdAt DateTime @default(now())
+  @@unique([discountId, orderId]); @@index([discountId, customerId]); @@index([discountId, email]); @@index([storeId])
+}
+```
+
+### A.12 Gift cards
+
+```prisma
+enum GiftCardTransactionKind { CREDIT DEBIT }
+
+model GiftCard {
+  id String @id @default(uuid(7)); storeId String; store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  codeHash               String                                // sha256(code); only last 4 exposed
+  lastCharacters         String   @db.Char(4)
+  initialValue Int; balance Int; currencyCode String @db.Char(3)
+  enabled                Boolean  @default(true)
+  expiresOn              DateTime? @db.Date
+  note String?; templateSuffix String?
+  customerId String?; customer Customer? @relation("GiftCardOwner", fields: [customerId], references: [id], onDelete: SetNull)
+  orderId String?; order Order? @relation(fields: [orderId], references: [id], onDelete: SetNull)
+  lineItemId String?; lineItem LineItem? @relation(fields: [lineItemId], references: [id], onDelete: SetNull)
+  recipientEmail String?; recipientPreferredName String?; recipientMessage String?; sendNotificationAt DateTime?; notificationSentAt DateTime?
+  deactivatedAt DateTime?; createdByUserId String?
+  createdAt DateTime @default(now()); updatedAt DateTime @updatedAt
+  transactions GiftCardTransaction[]; orderTransactions OrderTransaction[]; cartApplications CartAppliedGiftCard[]
+  @@unique([storeId, codeHash]); @@index([storeId, customerId]); @@index([storeId, lastCharacters])
+}
+
+model GiftCardTransaction {
+  id String @id @default(uuid(7)); storeId String; store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  giftCardId String; giftCard GiftCard @relation(fields: [giftCardId], references: [id], onDelete: Cascade)
+  kind        GiftCardTransactionKind
+  amount      Int                                              // positive; kind gives direction
+  note        String?
+  orderId String?; order Order? @relation(fields: [orderId], references: [id], onDelete: SetNull)
+  refundId String?; refund Refund? @relation(fields: [refundId], references: [id], onDelete: SetNull)
+  processedAt DateTime @default(now()); createdAt DateTime @default(now())
+  @@index([giftCardId, createdAt]); @@index([storeId])
+}
+```
+
+### A.13 Metafields and metaobjects
+
+```prisma
+enum MetafieldOwnerType { PRODUCT PRODUCTVARIANT COLLECTION CUSTOMER ORDER DRAFTORDER PAGE BLOG ARTICLE SHOP LOCATION MARKET DISCOUNT }
+enum MetaobjectPublishStatus { ACTIVE DRAFT }
+
+model MetafieldDefinition {
+  id String @id @default(uuid(7)); storeId String; store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  ownerType MetafieldOwnerType; namespace String; key String; name String; description String?
+  type                     String                              // "single_line_text_field", "list.product_reference", …
+  validations              Json     @default("[]")
+  pinnedPosition           Int?
+  storefrontAccess         Boolean  @default(true)
+  useAsCollectionCondition Boolean  @default(false)
+  createdAt DateTime @default(now()); updatedAt DateTime @updatedAt
+  metafields Metafield[]
+  @@unique([storeId, ownerType, namespace, key])
+}
+
+model Metafield {                     // polymorphic owner (no FK); owner deletion enqueues METAFIELD_CLEANUP
+  id String @id @default(uuid(7)); storeId String; store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  ownerType MetafieldOwnerType; ownerId String; namespace String; key String; type String
+  value        String                                          // always a string; parsed at read
+  definitionId String?; definition MetafieldDefinition? @relation(fields: [definitionId], references: [id], onDelete: SetNull)
+  createdAt DateTime @default(now()); updatedAt DateTime @updatedAt
+  @@unique([storeId, ownerType, ownerId, namespace, key]); @@index([storeId, ownerType, ownerId]); @@index([storeId, namespace, key])
+}
+
+model MetaobjectDefinition {
+  id String @id @default(uuid(7)); storeId String; store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  type String; name String; description String?; displayNameKey String?
+  storefrontAccess Boolean @default(true); publishable Boolean @default(false); renderable Boolean @default(false)
+  metaTitleKey String?; metaDescriptionKey String?; onlineStoreEnabled Boolean @default(false); onlineStoreUrlHandle String?; canCreateRedirects Boolean @default(false)
+  createdByUserId String?; createdAt DateTime @default(now()); updatedAt DateTime @updatedAt
+  fieldDefinitions MetaobjectFieldDefinition[]; metaobjects Metaobject[]
+  @@unique([storeId, type])
+}
+
+model MetaobjectFieldDefinition {
+  id String @id @default(uuid(7)); storeId String; store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  definitionId String; definition MetaobjectDefinition @relation(fields: [definitionId], references: [id], onDelete: Cascade)
+  key String; name String; description String?; type String; required Boolean @default(false); validations Json @default("[]"); position Int @default(0)
+  @@unique([definitionId, key]); @@index([storeId])
+}
+
+model Metaobject {
+  id String @id @default(uuid(7)); storeId String; store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  definitionId String; definition MetaobjectDefinition @relation(fields: [definitionId], references: [id], onDelete: Cascade)
+  handle String; displayName String
+  fields         Json     @default("{}")                      // { key: stringValue }
+  publishStatus  MetaobjectPublishStatus @default(ACTIVE)
+  templateSuffix String?; createdByUserId String?
+  createdAt DateTime @default(now()); updatedAt DateTime @updatedAt
+  @@unique([definitionId, handle]); @@index([storeId, definitionId, updatedAt(sort: Desc)])
+}
+```
+
+### A.14 Delivery profiles, zones, rates
+
+```prisma
+enum DeliveryConditionField { TOTAL_PRICE TOTAL_WEIGHT }
+enum DeliveryConditionOperator { GREATER_THAN_OR_EQUAL_TO LESS_THAN_OR_EQUAL_TO }
+enum DeliveryRateProviderType { RATE_DEFINITION }
+
+model DeliveryProfile {
+  id String @id @default(uuid(7)); storeId String; store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  name    String
+  default Boolean  @default(false)                             // exactly one per store
+  createdAt DateTime @default(now()); updatedAt DateTime @updatedAt
+  locationGroups DeliveryLocationGroup[]; variants ProductVariant[]
+  @@unique([storeId, name])
+  // -- migration SQL: CREATE UNIQUE INDEX delivery_profile_one_default ON "DeliveryProfile"("storeId") WHERE "default";
+}
+
+model DeliveryLocationGroup {
+  id String @id @default(uuid(7)); storeId String; store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  profileId String; profile DeliveryProfile @relation(fields: [profileId], references: [id], onDelete: Cascade)
+  name String?; createdAt DateTime @default(now())
+  locations DeliveryLocationGroupLocation[]; zones DeliveryZone[]
+  @@index([profileId]); @@index([storeId])
+}
+
+model DeliveryLocationGroupLocation {
+  storeId String; store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  groupId String; group DeliveryLocationGroup @relation(fields: [groupId], references: [id], onDelete: Cascade)
+  locationId String; location Location @relation(fields: [locationId], references: [id], onDelete: Cascade)
+  profileId String                                             // denormalized: one group per location per profile
+  @@id([groupId, locationId]); @@unique([profileId, locationId]); @@index([storeId])
+}
+
+model DeliveryZone {
+  id String @id @default(uuid(7)); storeId String; store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  locationGroupId String; locationGroup DeliveryLocationGroup @relation(fields: [locationGroupId], references: [id], onDelete: Cascade)
+  name String; position Int @default(0)
+  countries DeliveryZoneCountry[]; methodDefinitions DeliveryMethodDefinition[]
+  @@index([locationGroupId]); @@index([storeId])
+}
+
+model DeliveryZoneCountry {           // countryCode or restOfWorld, optional province subset
+  id String @id @default(uuid(7)); storeId String; store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  zoneId String; zone DeliveryZone @relation(fields: [zoneId], references: [id], onDelete: Cascade)
+  locationGroupId String
+  countryCode   String?  @db.Char(2)                           // null when restOfWorld
+  restOfWorld   Boolean  @default(false)
+  provinceCodes String[] @default([])                          // empty = whole country
+  @@unique([zoneId, countryCode]); @@index([locationGroupId, countryCode]); @@index([storeId])
+}
+
+model DeliveryMethodDefinition {      // a shipping rate
+  id String @id @default(uuid(7)); storeId String; store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  zoneId String; zone DeliveryZone @relation(fields: [zoneId], references: [id], onDelete: Cascade)
+  name String; description String?; active Boolean @default(true)
+  rateProviderType DeliveryRateProviderType @default(RATE_DEFINITION)
+  price    Int
+  position Int @default(0)
+  createdAt DateTime @default(now()); updatedAt DateTime @updatedAt
+  conditions DeliveryCondition[]
+  @@index([zoneId, active, position]); @@index([storeId])
+}
+
+model DeliveryCondition {
+  id String @id @default(uuid(7)); storeId String; store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  methodDefinitionId String; methodDefinition DeliveryMethodDefinition @relation(fields: [methodDefinitionId], references: [id], onDelete: Cascade)
+  field DeliveryConditionField; operator DeliveryConditionOperator
+  criteriaAmount Int?; criteriaWeightGrams Int?
+  @@index([methodDefinitionId]); @@index([storeId])
+}
+```
+
+### A.15 Tax
+
+```prisma
+model TaxRate {
+  id String @id @default(uuid(7)); storeId String; store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  countryCode  String   @db.Char(2)
+  provinceCode String?                                         // null = country-level
+  title        String                                          // "VAT", "GST"
+  ratePpm      Int                                             // 200000 = 20%
+  position     Int      @default(0)
+  createdAt DateTime @default(now()); updatedAt DateTime @updatedAt
+  @@unique([storeId, countryCode, provinceCode, title]); @@index([storeId, countryCode, provinceCode])
+}
+
+model TaxOverride {                   // collection or shipping at a different rate in a region
+  id String @id @default(uuid(7)); storeId String; store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  collectionId String?; collection Collection? @relation(fields: [collectionId], references: [id], onDelete: Cascade)
+  isShipping   Boolean  @default(false)
+  countryCode  String   @db.Char(2)
+  provinceCode String?
+  ratePpm      Int
+  @@index([storeId, countryCode, provinceCode]); @@index([collectionId])
+}
+```
+
+### A.16 Markets (minimal)
+
+```prisma
+enum MarketStatus { ACTIVE DRAFT }
+
+model Market {
+  id String @id @default(uuid(7)); storeId String; store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  name String; handle String; status MarketStatus @default(DRAFT); primary Boolean @default(false)
+  currencyCode       String?  @db.Char(3)                      // display only in v1
+  priceAdjustmentBps Int      @default(0)
+  subfolderSuffix    String?
+  defaultLocale      String   @default("en")
+  createdAt DateTime @default(now()); updatedAt DateTime @updatedAt
+  regions MarketRegion[]
+  @@unique([storeId, handle])
+  // -- migration SQL: CREATE UNIQUE INDEX market_one_primary ON "Market"("storeId") WHERE "primary";
+}
+
+model MarketRegion {
+  storeId String; store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  marketId String; market Market @relation(fields: [marketId], references: [id], onDelete: Cascade)
+  countryCode String @db.Char(2)
+  @@id([marketId, countryCode]); @@unique([storeId, countryCode])
+}
+```
+
+### A.17 Online store content
+
+```prisma
+enum MenuItemType { ARTICLE BLOG CATALOG COLLECTION COLLECTIONS CUSTOMER_ACCOUNT_PAGE FRONTPAGE HTTP METAOBJECT PAGE PRODUCT SEARCH SHOP_POLICY }
+enum CommentPolicy { AUTO_PUBLISHED CLOSED MODERATED }
+enum CommentStatus { PENDING PUBLISHED REMOVED SPAM UNAPPROVED }
+enum ShopPolicyType { CONTACT_INFORMATION LEGAL_NOTICE PRIVACY_POLICY REFUND_POLICY SHIPPING_POLICY SUBSCRIPTION_POLICY TERMS_OF_SALE TERMS_OF_SERVICE }
+
+model Menu {
+  id String @id @default(uuid(7)); storeId String; store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  handle String; title String; isDefault Boolean @default(false)
+  createdAt DateTime @default(now()); updatedAt DateTime @updatedAt
+  items MenuItem[]
+  @@unique([storeId, handle])
+}
+
+model MenuItem {                      // ≤ 3 levels (app-enforced)
+  id String @id @default(uuid(7)); storeId String; store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  menuId String; menu Menu @relation(fields: [menuId], references: [id], onDelete: Cascade)
+  parentId String?; parent MenuItem? @relation("MenuItemChildren", fields: [parentId], references: [id], onDelete: Cascade); children MenuItem[] @relation("MenuItemChildren")
+  title String; type MenuItemType; url String?; resourceId String?; tags String[] @default([]); position Int
+  @@index([menuId, parentId, position]); @@index([storeId])
+}
+
+model Page {
+  id String @id @default(uuid(7)); storeId String; store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  title String; handle String; body String @default(""); isPublished Boolean @default(true); publishedAt DateTime?
+  templateSuffix String?; seoTitle String?; seoDescription String?
+  createdAt DateTime @default(now()); updatedAt DateTime @updatedAt
+  @@unique([storeId, handle])
+}
+
+model Blog {
+  id String @id @default(uuid(7)); storeId String; store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  title String; handle String; commentPolicy CommentPolicy @default(CLOSED); templateSuffix String?; seoTitle String?; seoDescription String?
+  createdAt DateTime @default(now()); updatedAt DateTime @updatedAt
+  articles Article[]
+  @@unique([storeId, handle])
+}
+
+model Article {
+  id String @id @default(uuid(7)); storeId String; store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  blogId String; blog Blog @relation(fields: [blogId], references: [id], onDelete: Cascade)
+  title String; handle String; body String @default(""); summary String?; authorName String; authorUserId String?
+  imageFileId String?; image MediaFile? @relation(fields: [imageFileId], references: [id], onDelete: SetNull)
+  isPublished Boolean @default(false); publishedAt DateTime?; tags String[] @default([]); templateSuffix String?; seoTitle String?; seoDescription String?
+  createdAt DateTime @default(now()); updatedAt DateTime @updatedAt
+  comments Comment[]
+  @@unique([blogId, handle]); @@index([storeId, publishedAt(sort: Desc)]); @@index([tags], type: Gin)
+}
+
+model Comment {
+  id String @id @default(uuid(7)); storeId String; store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  articleId String; article Article @relation(fields: [articleId], references: [id], onDelete: Cascade)
+  authorName String; authorEmail String; body String; bodyHtml String; status CommentStatus @default(PENDING); ip String?; userAgent String?; publishedAt DateTime?
+  createdAt DateTime @default(now()); updatedAt DateTime @updatedAt
+  @@index([articleId, status, createdAt]); @@index([storeId])
+}
+
+model UrlRedirect {
+  id String @id @default(uuid(7)); storeId String; store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  path String; target String; createdAt DateTime @default(now())
+  @@unique([storeId, path])
+}
+
+model ShopPolicy {
+  id String @id @default(uuid(7)); storeId String; store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  type ShopPolicyType; title String; body String @default("")
+  createdAt DateTime @default(now()); updatedAt DateTime @updatedAt
+  @@unique([storeId, type])
+}
+```
+
+### A.18 Themes (OS 2.0 JSON templates) and domains
+
+```prisma
+enum ThemeRole { MAIN UNPUBLISHED DEVELOPMENT ARCHIVED }
+enum ThemeTemplateType { INDEX PRODUCT COLLECTION LIST_COLLECTIONS PAGE BLOG ARTICLE CART SEARCH PASSWORD NOT_FOUND CUSTOMERS_LOGIN CUSTOMERS_ACCOUNT CUSTOMERS_ORDER CUSTOMERS_ADDRESSES GIFT_CARD METAOBJECT }
+enum DomainVerificationStatus { PENDING VERIFIED FAILED }
+
+model Theme {                         // one installed instance of a React theme package with its own settings + template JSON
+  id String @id @default(uuid(7)); storeId String; store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  name         String
+  role         ThemeRole @default(UNPUBLISHED)
+  themeKey     String                                          // registered theme package ("dawn")
+  themeVersion String
+  settingsData Json     @default("{}")                         // settings_data.json "current"
+  customCss    String?
+  processing Boolean @default(false); processingFailed Boolean @default(false)
+  createdAt DateTime @default(now()); updatedAt DateTime @updatedAt
+  templates ThemeTemplate[]; sectionGroups ThemeSectionGroup[]
+  @@index([storeId, role])
+  // -- migration SQL: CREATE UNIQUE INDEX theme_one_main ON "Theme"("storeId") WHERE role = 'MAIN';
+}
+
+model ThemeTemplate {                 // templates/{type}[.{suffix}].json: { sections: { [id]: { type, settings, blocks, block_order } }, order: [] }
+  id String @id @default(uuid(7)); storeId String; store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  themeId String; theme Theme @relation(fields: [themeId], references: [id], onDelete: Cascade)
+  templateType ThemeTemplateType
+  suffix       String   @default("")
+  name         String?
+  sectionsJson Json
+  createdAt DateTime @default(now()); updatedAt DateTime @updatedAt
+  @@unique([themeId, templateType, suffix]); @@index([storeId])
+}
+
+model ThemeSectionGroup {             // sections/{name}-group.json: header / footer / aside
+  id String @id @default(uuid(7)); storeId String; store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  themeId String; theme Theme @relation(fields: [themeId], references: [id], onDelete: Cascade)
+  name String; json Json; updatedAt DateTime @updatedAt
+  @@unique([themeId, name]); @@index([storeId])
+}
+
+model Domain {
+  id String @id @default(uuid(7)); storeId String; store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  host               String   @unique                          // globally unique
+  isPrimary          Boolean  @default(false)
+  redirectToPrimary  Boolean  @default(true)
+  sslEnabled         Boolean  @default(false)
+  verificationStatus DomainVerificationStatus @default(PENDING)
+  verificationToken  String   @default(uuid(7))                // TXT record value
+  vercelDomainAdded  Boolean  @default(false)
+  defaultLocale      String   @default("en")
+  createdAt DateTime @default(now()); updatedAt DateTime @updatedAt
+  @@index([storeId])
+  // -- migration SQL: CREATE UNIQUE INDEX domain_one_primary ON "Domain"("storeId") WHERE "isPrimary";
+}
+```
+
+### A.19 Notifications
+
+```prisma
+enum NotificationKind {
+  ORDER_CONFIRMATION ORDER_CANCELLED ORDER_REFUND ORDER_PAYMENT_PENDING_INSTRUCTIONS DRAFT_ORDER_INVOICE ABANDONED_CHECKOUT
+  SHIPPING_CONFIRMATION SHIPPING_UPDATE OUT_FOR_DELIVERY DELIVERED READY_FOR_PICKUP PICKED_UP
+  GIFT_CARD_CREATED CUSTOMER_LOGIN_CODE CUSTOMER_WELCOME STAFF_NEW_ORDER STAFF_PAYMENT_FAILED
+}
+enum NotificationChannel { EMAIL }
+enum NotificationDeliveryStatus { QUEUED SENT FAILED SUPPRESSED }
+
+model NotificationTemplate {
+  id String @id @default(uuid(7)); storeId String; store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  kind NotificationKind; channel NotificationChannel @default(EMAIL); enabled Boolean @default(true)
+  subject String?; body String?                                // null → built-in default
+  createdAt DateTime @default(now()); updatedAt DateTime @updatedAt
+  @@unique([storeId, kind, channel])
+}
+
+model NotificationDelivery {
+  id String @id @default(uuid(7)); storeId String; store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  kind NotificationKind; channel NotificationChannel @default(EMAIL); recipient String; subject String
+  status NotificationDeliveryStatus @default(QUEUED); providerMessageId String?; error String?
+  orderId String?; customerId String?; cartId String?; jobId String?; sentAt DateTime?
+  createdAt DateTime @default(now())
+  @@index([storeId, createdAt(sort: Desc)]); @@index([storeId, orderId])
+}
+```
+
+### A.20 Activity log, webhooks, jobs, storefront analytics
+
+```prisma
+enum EventSubjectType { ORDER DRAFT_ORDER PRODUCT COLLECTION CUSTOMER DISCOUNT GIFT_CARD PAGE BLOG ARTICLE STORE THEME LOCATION }
+enum EventType { BASIC COMMENT }
+enum WebhookTopic {
+  ORDERS_CREATE ORDERS_UPDATED ORDERS_PAID ORDERS_CANCELLED ORDERS_FULFILLED ORDERS_PARTIALLY_FULFILLED ORDER_TRANSACTIONS_CREATE
+  REFUNDS_CREATE FULFILLMENTS_CREATE FULFILLMENTS_UPDATE FULFILLMENT_EVENTS_CREATE
+  PRODUCTS_CREATE PRODUCTS_UPDATE PRODUCTS_DELETE VARIANTS_IN_STOCK VARIANTS_OUT_OF_STOCK
+  COLLECTIONS_CREATE COLLECTIONS_UPDATE COLLECTIONS_DELETE
+  CUSTOMERS_CREATE CUSTOMERS_UPDATE CUSTOMERS_DELETE CUSTOMERS_EMAIL_MARKETING_CONSENT_UPDATE
+  INVENTORY_ITEMS_CREATE INVENTORY_ITEMS_UPDATE INVENTORY_ITEMS_DELETE INVENTORY_LEVELS_UPDATE INVENTORY_LEVELS_CONNECT INVENTORY_LEVELS_DISCONNECT
+  CHECKOUTS_CREATE CHECKOUTS_UPDATE CARTS_CREATE CARTS_UPDATE
+  DRAFT_ORDERS_CREATE DRAFT_ORDERS_UPDATE DRAFT_ORDERS_DELETE
+  DISCOUNTS_CREATE DISCOUNTS_UPDATE DISCOUNTS_DELETE THEMES_PUBLISH SHOP_UPDATE
+}
+enum WebhookFormat { JSON }
+enum WebhookDeliveryStatus { PENDING DELIVERING SUCCEEDED FAILED }
+enum JobType { SEND_EMAIL WEBHOOK_DELIVERY COLLECTION_RECOMPUTE ABANDONED_CHECKOUT_SCAN ABANDONED_CHECKOUT_EMAIL GIFT_CARD_ISSUE RESERVATION_EXPIRY CART_CLEANUP METAFIELD_CLEANUP BEST_SELLING_RECOMPUTE STRIPE_EVENT_REPROCESS EXPORT_CSV }
+enum JobStatus { PENDING RUNNING SUCCEEDED FAILED CANCELLED }
+enum StorefrontEventType { PAGE_VIEW PRODUCT_VIEW COLLECTION_VIEW SEARCH ADD_TO_CART REMOVE_FROM_CART CART_VIEW CHECKOUT_STARTED CHECKOUT_CONTACT_INFO_SUBMITTED CHECKOUT_SHIPPING_INFO_SUBMITTED PAYMENT_INFO_SUBMITTED CHECKOUT_COMPLETED }
+
+model Event {                         // the timeline on orders, products, customers, …
+  id String @id @default(uuid(7)); storeId String; store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  type            EventType @default(BASIC)
+  subjectType     EventSubjectType
+  subjectId       String
+  action          String                                       // "placed", "paid", "fulfilled", "refunded", "cancelled", "update", "comment", …
+  message         String
+  arguments       Json     @default("[]")
+  attributeToUser Boolean @default(false); attributeToApp Boolean @default(false); userId String?; appTitle String?
+  criticalAlert   Boolean  @default(false)
+  editedAt DateTime?; deletedAt DateTime?
+  createdAt       DateTime @default(now())
+  @@index([storeId, subjectType, subjectId, createdAt(sort: Desc)]); @@index([storeId, createdAt(sort: Desc)])
+}
+
+model WebhookSubscription {
+  id String @id @default(uuid(7)); storeId String; store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  topic WebhookTopic; uri String; format WebhookFormat @default(JSON)
+  includeFields String[] @default([]); metafieldNamespaces String[] @default([]); filter String?; apiVersion String @default("2026-09")
+  sharedSecret String                                          // HMAC-SHA256 → X-Webhook-Hmac-SHA256
+  enabled      Boolean  @default(true)
+  createdAt DateTime @default(now()); updatedAt DateTime @updatedAt
+  deliveries WebhookDelivery[]
+  @@unique([storeId, topic, uri])
+}
+
+model WebhookDelivery {
+  id String @id @default(uuid(7)); storeId String; store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  subscriptionId String; subscription WebhookSubscription @relation(fields: [subscriptionId], references: [id], onDelete: Cascade)
+  topic WebhookTopic; eventId String; payload Json
+  status WebhookDeliveryStatus @default(PENDING); attempts Int @default(0); lastResponseStatus Int?; lastError String?; nextAttemptAt DateTime?; deliveredAt DateTime?
+  createdAt DateTime @default(now())
+  @@unique([subscriptionId, eventId]); @@index([storeId, status, nextAttemptAt])
+}
+
+model Job {                           // Postgres-backed queue; claim with FOR UPDATE SKIP LOCKED; drained by Vercel Cron + after() kick
+  id String @id @default(uuid(7)); storeId String?; store Store? @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  type        JobType
+  payload     Json     @default("{}")
+  status      JobStatus @default(PENDING)
+  priority    Int      @default(100)                           // lower runs first
+  runAt       DateTime @default(now())
+  attempts    Int      @default(0)
+  maxAttempts Int      @default(8)                             // backoff 30s·2^attempts
+  lockedAt DateTime?; lockedBy String?; lastError String?
+  uniqueKey   String?  @unique                                 // dedupe, e.g. "collection_recompute:<storeId>:<collectionId>"
+  finishedAt  DateTime?
+  createdAt DateTime @default(now()); updatedAt DateTime @updatedAt
+  @@index([status, runAt, priority]); @@index([storeId, type, status])
+}
+// Claim: UPDATE "Job" SET status='RUNNING', lockedAt=now(), lockedBy=$worker, attempts=attempts+1
+//        WHERE id = (SELECT id FROM "Job" WHERE status='PENDING' AND runAt <= now() ORDER BY priority, runAt LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING *;
+
+model StorefrontEvent {               // append-only analytics stream (web-pixel standard events)
+  id String @id @default(uuid(7)); storeId String; store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  type       StorefrontEventType
+  occurredAt DateTime @default(now())
+  visitorId  String                                            // first-party cookie
+  sessionId String?; customerId String?
+  cartId String?; cart Cart? @relation(fields: [cartId], references: [id], onDelete: SetNull)
+  orderId String?; order Order? @relation(fields: [orderId], references: [id], onDelete: SetNull)
+  path String?; referrer String?; utmSource String?; utmMedium String?; utmCampaign String?; utmTerm String?; utmContent String?
+  productId String?; variantId String?; collectionId String?; searchQuery String?; quantity Int?; value Int?; currencyCode String? @db.Char(3); countryCode String? @db.Char(2)
+  deviceType String?; userAgent String?; data Json?
+  @@index([storeId, occurredAt(sort: Desc)]); @@index([storeId, type, occurredAt(sort: Desc)]); @@index([storeId, visitorId, occurredAt]); @@index([storeId, productId, occurredAt]); @@index([cartId])
+}
+```
+
+## Appendix B — Order state machines
+
+### B.1 `financialStatus` (derived from `OrderTransaction` rows with `status = SUCCESS`, recomputed in the same transaction as every transaction write)
+
+```
+received   = Σ amount of SUCCESS (SALE | CAPTURE)                                  → Order.totalReceived
+refunded   = Σ amount of SUCCESS REFUND                                            → Order.totalRefunded
+authorized = Σ SUCCESS AUTHORIZATION − Σ its children (CAPTURE | VOID)             → Order.totalCapturable
+netPayment = received − refunded
+totalOutstanding = max(0, currentTotalPrice − netPayment)
+
+if received == 0 and refunded == 0:
+    authorized > 0                       → AUTHORIZED
+    ∃ AUTHORIZATION voided/expired       → VOIDED
+    cancelledAt != null                  → VOIDED        (cancelled unpaid order)
+    else                                 → PENDING
+elif refunded == 0:
+    received >= totalPrice ? PAID : PARTIALLY_PAID
+else:
+    refunded >= received ? REFUNDED : PARTIALLY_REFUNDED
+```
+
+| From | Trigger (write) | To |
+|---|---|---|
+| — | Checkout completed with manual provider → `SALE` gateway=manual status=PENDING | PENDING |
+| — | `payment_intent.succeeded` (automatic capture) → `SALE` stripe SUCCESS = PI amount | PAID |
+| — | `payment_intent.amount_capturable_updated` (manual capture) → `AUTHORIZATION` SUCCESS | AUTHORIZED |
+| — | Gift cards cover 100% → `SALE` gateway=gift_card SUCCESS, no PI | PAID |
+| — | Draft order completed "payment pending" / "mark as paid" | PENDING / PAID |
+| PENDING | Admin "Mark as paid" → PENDING SALE becomes SUCCESS (`processedAt=now`) | PAID |
+| PENDING | Admin records partial manual payment → extra SALE manual SUCCESS | PARTIALLY_PAID |
+| PENDING | Cancel order → PENDING SALE set to FAILURE, `cancelledAt` | VOIDED |
+| AUTHORIZED | Admin "Capture" full → `CAPTURE` SUCCESS (parent = auth) via `paymentIntents.capture` | PAID |
+| AUTHORIZED | Partial capture with `final_capture: true` | PARTIALLY_PAID |
+| AUTHORIZED | Cancel / "Void" → `VOID` SUCCESS via `paymentIntents.cancel`; or Stripe `payment_intent.canceled` after 7-day auth expiry | VOIDED |
+| PARTIALLY_PAID | Remaining paid (manual SALE or second PI) | PAID |
+| PAID / PARTIALLY_PAID | Refund with `refunded < received` | PARTIALLY_REFUNDED |
+| PAID / PARTIALLY_REFUNDED | Refund reaching `received` | REFUNDED |
+| PAID | Cancel without refund | PAID (Shopify keeps it paid until a refund is created) |
+| REFUNDED, VOIDED | — | terminal |
+
+Stripe REFUND transactions carry Stripe's own status (`succeeded → SUCCESS`, `pending → PENDING`, `failed → FAILURE`); `refund.updated` finalizes PENDING ones and recomputes.
+
+### B.2 `fulfillmentStatus` (derived from `FulfillmentOrder` rows, recomputed on every fulfillment-domain write)
+
+```
+openFOs   = FOs with status ∉ {CLOSED, CANCELLED}
+remaining = Σ FulfillmentOrderLineItem.remainingQuantity over openFOs
+fulfilled = Σ LineItem.fulfilledQuantity
+
+remaining == 0 and fulfilled > 0                → FULFILLED
+fulfilled > 0                                   → PARTIALLY_FULFILLED
+openFOs non-empty and all ON_HOLD               → ON_HOLD
+openFOs non-empty and all SCHEDULED             → SCHEDULED
+else                                            → UNFULFILLED (also cancelled orders)
+```
+
+| FulfillmentOrder from | Trigger | To |
+|---|---|---|
+| — | Order created; one FO per (assigned location, delivery method) | OPEN |
+| — | `fulfillAt` in the future (draft order "schedule") | SCHEDULED |
+| — | Manual payment and store setting "hold until paid" | ON_HOLD (AWAITING_PAYMENT) |
+| SCHEDULED | `fulfillAt` reached (job) or "fulfill now" | OPEN |
+| OPEN / IN_PROGRESS | Fulfillment created for part of remaining | IN_PROGRESS |
+| OPEN / IN_PROGRESS | Fulfillment covers all remaining | CLOSED |
+| any open | Hold added (`FulfillmentHold` row) | ON_HOLD |
+| ON_HOLD | Last hold released; AWAITING_PAYMENT auto-releases when order is marked paid | OPEN (or SCHEDULED) |
+| any open | Refund with restockType CANCEL on unfulfilled units reduces `remainingQuantity`/`totalQuantity`; FO with nothing left and no fulfillments | CLOSED |
+| any open | Order cancelled | CANCELLED |
+| CLOSED | Fulfillment cancelled → quantities restored | IN_PROGRESS / OPEN |
+| any open | "Change location" | same status, new `assignedLocationId`, committed stock moves location |
+
+Fulfillments are created directly as `SUCCESS` (no fulfillment services); `displayStatus` follows `FulfillmentEvent.status` (IN_TRANSIT, OUT_FOR_DELIVERY, DELIVERED, READY_FOR_PICKUP, PICKED_UP). Cancelling a fulfillment restores FO quantities and `LineItem.fulfilledQuantity` and re-commits inventory. `closedAt` is set when fulfilled and nothing outstanding, or when every line was refunded/cancelled; cancelling sets `cancelledAt` and closes.
+
+## Appendix C — Checkout → Order conversion
+
+Entry points, all calling the same `convertCartToOrder(cartId, evidence)`:
+
+1. Stripe webhook `payment_intent.succeeded` (automatic capture) or `payment_intent.amount_capturable_updated` (manual capture).
+2. Client return path after `stripe.confirmPayment` (redirect/3DS): the server retrieves the PI and, if `succeeded`/`requires_capture`, calls the same function so the thank-you page never waits for the webhook.
+3. Manual payment provider: Server Action "Complete order", immediate.
+4. Draft order "mark as paid / payment pending": creates a Cart from the draft, then 3.
+
+Webhook idempotency:
+
+```
+handleStripeWebhook(rawBody, signature):
+  event = stripe.webhooks.constructEvent(rawBody, signature, secret)
+  try INSERT StripeWebhookEvent(id=event.id, type, livemode, payload, status=RECEIVED)
+  except UniqueViolation:
+    row = SELECT … WHERE id = event.id
+    if row.status in (PROCESSED, IGNORED): return 200
+    # FAILED / RECEIVED (crashed mid-way): fall through; conversion itself is idempotent
+  try:
+    result = dispatch(event)          # convertCartToOrder / recordCapture / recordRefund / voidAuth
+    UPDATE StripeWebhookEvent SET status=PROCESSED, processedAt=now(), orderId=result.orderId, attempts+1
+    return 200
+  except e:
+    UPDATE StripeWebhookEvent SET status=FAILED, error=e.message, attempts+1
+    return 500                        # Stripe retries; a STRIPE_EVENT_REPROCESS job also retries FAILED rows
+```
+
+Cart lookup: `paymentIntent.metadata.cartId` and `Cart.stripePaymentIntentId` (unique) must agree; mismatch → event IGNORED with error.
+
+Pricing freeze: `beginPayment` prices the cart fully (Appendices F, G, H), stores `Cart.pricingSnapshot` + `pricingHash`, creates the PI with `amount = snapshot.totalAmount − giftCardAmount`, `metadata: { storeId, cartId, pricingHash }`, `idempotencyKey = cartId + ":" + pricingHash`. Any later cart mutation invalidates the snapshot and updates the PI. At conversion the snapshot is authoritative; it is never re-priced.
+
+Write set (one transaction, `SELECT … FOR UPDATE` on the cart first):
+
+```
+convertCartToOrder(cartId, evidence):
+  BEGIN
+    cart = Cart FOR UPDATE
+    if cart.orderId != null: (replay) upsert Stripe ids on the existing transaction; COMMIT; return order
+    snapshot = evidence.kind == "stripe" ? cart.pricingSnapshot (assert pricingHash matches; on mismatch still create from snapshot and log CRITICAL event)
+                                       : priceCart(cart) + validateManualPath(snapshot)   # inventory DENY, discount limits, gift card balances → UserError before any write
+    store = Store FOR UPDATE; number = store.nextOrderNumber; nextOrderNumber += 1          # gapless per store
+    customer = findOrCreateCustomer(store, cart.email, cart.customerId)                     # (storeId, email) unique
+    billing/shipping = INSERT MailingAddress copies
+    order = INSERT Order(number, name = prefix+number+suffix, confirmationNumber, customer, email, phone, addresses,
+        currencyCode, financialStatus = manual ? PENDING : automatic ? PAID : AUTHORIZED, fulfillmentStatus = UNFULFILLED,
+        taxesIncluded, taxExempt, requiresShipping, all totals from snapshot (total* and current* pairs), totalOutstanding = totalPrice,
+        note, customAttributes, sourceName = draft ? "draft_order" : "web", cartId, draftOrderId, landingSite, referringSite, clientIp, paymentGatewayNames)
+    INSERT LineItem rows (snapshot of title/variantTitle/sku/vendor/imageUrl/quantity/currentQuantity/originalUnitPrice/originalTotal/totalDiscount/discountedTotal/taxable/requiresShipping/isGiftCard/weightGrams/customAttributes)
+    INSERT DiscountApplication + DiscountAllocation rows, ShippingLine (unless nothing shippable), TaxLine rows
+    payments:
+      stripe  → OrderTransaction(kind = manual capture ? AUTHORIZATION : SALE, SUCCESS, amount = pi.amount, gateway "stripe", stripePaymentIntentId, stripeChargeId, stripeBalanceTransactionId, paymentDetails, authorizationExpiresAt = created + 7d if manual, test = !livemode)
+      manual  → OrderTransaction(SALE, PENDING, amount = total − giftCardAmount, gateway "manual", paymentProviderId)
+      gift cards → for each applied card FOR UPDATE: use = min(balance, amountUsed); balance −= use; GiftCardTransaction(DEBIT); OrderTransaction(SALE, SUCCESS, gateway "gift_card")  # shortfall stays outstanding, never fails after Stripe charged
+    recomputeFinancialAggregates(order)
+    fulfillment: groups = routeLines(lines, cart) (Appendix D); per group INSERT FulfillmentOrder(OPEN, or ON_HOLD/AWAITING_PAYMENT for manual when the store holds unpaid orders) + FulfillmentOrderLineItem(totalQuantity = remainingQuantity = q)
+                 per tracked line moveInventory(item, location, from = reservation ? RESERVED : AVAILABLE, to = COMMITTED, q, ORDER_PLACED); mark cart reservations consumed
+    discounts: INSERT DiscountUsage per application; Discount.usageCount += 1, totalSales += totalPrice; DiscountRedeemCode.usageCount += 1
+    customer: numberOfOrders += 1, amountSpent += totalPrice, lastOrderId/At, marketing consent; upsert CustomerAddress if asked
+    UPDATE Cart SET status = COMPLETED, completedAt, orderId, recoveryEmailState = SUPPRESSED; DraftOrder → COMPLETED if any
+    INSERT Event("placed"), and "paid" | "sale_pending"
+    INSERT Job rows: SEND_EMAIL(ORDER_CONFIRMATION | ORDER_PAYMENT_PENDING_INSTRUCTIONS), SEND_EMAIL(STAFF_NEW_ORDER),
+                     WEBHOOK_DELIVERY(ORDERS_CREATE, ORDERS_PAID if paid, INVENTORY_LEVELS_UPDATE, CHECKOUTS_UPDATE),
+                     GIFT_CARD_ISSUE if any gift-card line (deferred until paid), BEST_SELLING_RECOMPUTE (uniqueKey per store, runAt now+1h)
+  COMMIT; after(): kick the job runner
+```
+
+Failure semantics: any exception rolls everything back (including the order-number bump). On the Stripe path nothing after the lock may raise a user error: under `CONTINUE` inventory goes negative; under `DENY` a race that slipped past the reservation creates the FO `ON_HOLD (INVENTORY_OUT_OF_STOCK)` plus a critical Event instead of failing.
+
+## Appendix D — Inventory movement rules
+
+Quantities per `InventoryLevel`: `available`, `committed`, `reserved`, `incoming`, `damaged`, `safetyStock`, `qualityControl`; `onHand = available + committed + reserved + damaged + safetyStock + qualityControl`. Every movement writes `InventoryAdjustment` ledger rows (one per quantity touched, shared `groupId`, with `quantityAfterChange`) through a single `moveInventory()` code path. Untracked items never move.
+
+| Moment | Movement (per line, quantity q, at the FO's location) | Ledger reason |
+|---|---|---|
+| Stripe `beginPayment` (PI created) | `available −q`, `reserved +q`; `InventoryReservation(cartId, expiresAt = now + 30 min)` | RESERVATION_CREATED |
+| Reservation expires / PI fails / cart abandoned | `reserved −q`, `available +q` | RESERVATION_DELETED |
+| Order created (Stripe path) | `reserved −q`, `committed +q` | ORDER_PLACED |
+| Order created (manual path) | `available −q`, `committed +q` | ORDER_PLACED |
+| Draft order with `reserveInventoryUntil` | `available −q`, `reserved +q` | RESERVATION_CREATED |
+| Fulfillment created | `committed −q` (onHand drops) | ORDER_FULFILLED |
+| Fulfillment cancelled | `committed +q` | FULFILLMENT_CANCELLED |
+| Order cancelled, restock | `committed −q`, `available +q` | ORDER_CANCELLED |
+| Order cancelled, no restock | `committed −q` | ORDER_LINE_REMOVED |
+| Refund line CANCEL (unfulfilled) | `committed −q`, `available +q` | REFUND_RESTOCK |
+| Refund line RETURN (fulfilled) | `available +q` at chosen location | REFUND_RESTOCK |
+| Refund line NO_RESTOCK, unfulfilled | `committed −q` | ORDER_LINE_REMOVED |
+| Admin adjustment | `available ±n` (or damaged/safetyStock/qualityControl/incoming) | merchant-chosen reason |
+
+Oversell policy (`ProductVariant.inventoryPolicy`): `sellable = tracked ? Σ available over active locations that fulfil online orders : ∞`. DENY rejects add-to-cart/checkout/beginPayment when `requested > sellable`; CONTINUE always allows (available may go negative). The manual conversion path re-checks under the Store lock; the Stripe path never fails (Appendix C).
+
+Location routing: candidates = active locations with `fulfillsOnlineOrders`, ordered by `fulfillmentPriority`; pickup orders route to the pickup location. Prefer one location that covers every shippable line; otherwise split per line into the first location with stock; a line no location can cover goes to the highest-priority location (allowed under CONTINUE or on the Stripe path, where it creates the out-of-stock hold). Non-shippable lines form an FO with `deliveryMethodType = NONE` at the default location. `VARIANTS_OUT_OF_STOCK` / `VARIANTS_IN_STOCK` webhooks fire when `sellable` crosses 0.
+
+## Appendix E — Refund flow
+
+Input mirrors Shopify's `refundCreate`: `refundLineItems[{lineItemId, quantity, restockType, locationId?}]`, `shipping{fullRefund | amount}`, `transactions[{parentTransactionId, amount}]`, `note`, `notify`, optional `overrideTotal`.
+
+```
+suggestedRefund(order, input):
+  for each rl: li = line item; Q = li.quantity; already = li.refundedQuantity; q = rl.quantity (≤ li.currentQuantity)
+    share(total) = round(total*(already+q)/Q) − round(total*already/Q)         # cumulative proration, no drift across partial refunds
+    lineSubtotal = share(li.discountedTotal)                                    # after PRODUCT-class discounts
+    orderLevel   = Σ over ORDER-class DiscountAllocation a on li: part = round(a.allocatedAmount*(already+q)/Q) − a.refundedAmount; a.refundedAmount += part
+    rl.subtotal  = lineSubtotal − orderLevel;  rl.price = rl.subtotal / q;  rl.totalTax = Σ li.taxLines t: share(t.price)
+  shippingRefund = fullRefund ? (sl.currentDiscountedPrice, prorated shipping tax) : (amount, amount × sl rate)
+  subtotal = Σ rl.subtotal + shippingRefund.subtotal; tax = Σ rl.totalTax + shippingRefund.tax
+  maxRefundable = order.totalReceived − order.totalRefunded
+  return { lineItems, shipping, subtotal, tax, total = min(subtotal + tax, maxRefundable), maxRefundable }
+
+createRefund(order, input):
+  BEGIN; lock Order; s = suggestedRefund(order, input); amount = input.overrideTotal ?? s.total (0 < amount ≤ s.maxRefundable)
+  INSERT Refund, RefundLineItem rows (restocked = restockType != NO_RESTOCK), RefundShippingLine (and ShippingLine.currentDiscountedPrice −= subtotal)
+  if amount != s.total: INSERT OrderAdjustment(REFUND_DISCREPANCY, amount − s.total, reason)
+  for each t in input.transactions (Σ == amount), parent = OrderTransaction(t.parentTransactionId):
+    stripe    → r = stripe.refunds.create({ payment_intent, amount, metadata }, { idempotencyKey: refund.id + ":" + parent.id }); OrderTransaction(REFUND, map(r.status), gateway "stripe", parentTransactionId, refundId, stripeRefundId)
+    gift_card → GiftCard.balance += amount; GiftCardTransaction(CREDIT); OrderTransaction(REFUND, SUCCESS, gateway "gift_card")
+    manual    → OrderTransaction(REFUND, SUCCESS, gateway "manual")
+  Refund.totalRefunded = Σ SUCCESS refund transactions; processedAt
+  per rl: LineItem.currentQuantity −= q, refundedQuantity += q; FO/inventory per Appendix D by restockType
+  recompute Order.current* (subtotal, tax, shipping, discounts, total), financial aggregates, fulfillment status, maybe closedAt
+  Customer.amountSpent −= amount; Event("refunded"); Job SEND_EMAIL(ORDER_REFUND) if notify; Jobs WEBHOOK_DELIVERY(REFUNDS_CREATE, ORDERS_UPDATED, INVENTORY_LEVELS_UPDATE)
+  COMMIT
+```
+
+`refund.failed` sets that REFUND transaction to FAILURE, recomputes aggregates and writes a critical Event; restock/line-quantity changes are not reverted automatically (money and stock are independent, as in Shopify). Cancel order = optional refund of all `currentQuantity` with restock, or void the authorization / fail the pending manual sale; sets `cancelledAt`, `cancelReason`, FOs → CANCELLED, inventory per Appendix D, Event, ORDER_CANCELLED email, ORDERS_CANCELLED webhook.
+
+## Appendix F — Discount evaluation
+
+Sources: active `Discount.method = AUTOMATIC` rows plus the cart's entered codes (`CartDiscountCode`, in entry order). Draft-order manual discounts are separate `ManualDiscountApplication` rows.
+
+Combination (Shopify `combinesWith`): A and B coexist iff `A.combinesWith[class(B)] && B.combinesWith[class(A)]`. Entered codes win over automatic discounts; a new code that conflicts with an applied one is kept with `applicable = false` (NOT_COMBINABLE). Application order: PRODUCT → ORDER → SHIPPING; order discounts act on the subtotal already reduced by product discounts; same-class discounts compound. Discounts apply before tax. Gift-card lines never receive product/order discounts.
+
+```
+evaluateDiscounts(cart, ctx = { store, customer, email, now, shippingAddress, selectedShipping }):
+  lines = [{ lineId, variant, product, collectionIds, qty, unitPrice, originalTotal, discountedTotal = originalTotal, isGiftCard, taxable, requiresShipping }]
+  candidates = entered codes (resolved via DiscountRedeemCode.codeNormalized = upper(trim(code)); unknown → applicable=false NOT_FOUND)
+             + automatic discounts with startsAt <= now < (endsAt ?? ∞)
+
+  # 1. eligibility (reject reasons: EXPIRED_OR_SCHEDULED, CUSTOMER_NOT_ELIGIBLE, USAGE_LIMIT_REACHED, CUSTOMER_REQUIRED, ALREADY_USED, MIN_SUBTOTAL, MIN_QUANTITY, BXGY_PREREQ, DESTINATION, NO_ENTITLED_ITEMS)
+  for c in candidates: d = c.discount
+    date window; customerSelectionType CUSTOMERS → customer ∈ d.customers; usageLimit vs usageCount
+    appliesOncePerCustomer → needs customer or email, and no DiscountUsage for (discountId, customerId | email)
+    scope = entitledLines(d, lines)    # customerGetsItemsType ALL → all non-gift-card lines; PRODUCTS/COLLECTIONS → matching variant/product/collection
+    reqLines = d.type == BXGY ? prerequisiteLines(d, lines) : scope
+    minimumRequirementType SUBTOTAL → Σ reqLines.discountedTotal >= minimumSubtotal; QUANTITY → Σ reqLines.qty >= minimumQuantity
+    BXGY: customerBuysValueType QUANTITY → Σ buys.qty >= customerBuysQuantity; PURCHASE_AMOUNT → Σ buys.discountedTotal >= customerBuysAmount
+    FREE_SHIPPING: destinationSelectionType COUNTRIES → shippingAddress.countryCode ∈ destinationCountryCodes or includeRestOfWorld
+    scope empty and type != FREE_SHIPPING → NO_ENTITLED_ITEMS
+
+  # 2. combination set: codes first (entry order), then automatic by estimated value desc; keep c iff combinable with every accepted
+  # 3. PRODUCT class (compounds on discountedTotal); allocationMethod = fixed amount not per item ? ACROSS : EACH
+    BASIC PERCENTAGE      → per entitled line amt = round(discountedTotal × percentageBps / 10000)
+    BASIC FIXED per item  → amt = min(discountedTotal, amount × qty)
+    BASIC FIXED across    → splitAcross(entitled lines, min(amount, Σ discountedTotal))
+    BXGY                  → sets = min(floor(prerequisites / customerBuysQuantity), usesPerOrderLimit); reward the cheapest entitled units (sets × customerGetsQuantity); amt per line = percentage or min(perUnit × n, amount × n)
+  # 4. ORDER class on the reduced subtotal: total = percentage of subtotal or min(amount, subtotal); splitAcross(all non-gift-card lines) — recorded per line but does not change discountedTotal
+  # 5. SHIPPING class after a shipping option is chosen: skip if selectedShipping.price > maximumShippingPrice; allocate the full shipping price
+
+  return { lines (discountedTotal, totalDiscount = Σ PRODUCT allocations), applications (index = order), allocations,
+           subtotal = Σ discountedTotal − Σ ORDER allocations, cartDiscountAmount, totalDiscounts, shippingDiscount, rejected }
+
+allocate(app, line, amt): amt = min(amt, line.discountedTotal); PRODUCT class also reduces line.discountedTotal; record allocation; app.totalAllocated += amt
+splitAcross(app, lines, total): largest-remainder split proportional to discountedTotal so Σ parts == total exactly
+```
+
+Storage at conversion: `DiscountApplication` (one per accepted discount, `index`) and `DiscountAllocation` (per application × line, `allocatedAmount`, `refundedAmount`). `LineItem.totalDiscount`/`discountedTotal` carry only the PRODUCT-class part (Shopify semantics); ORDER-class parts are recoverable per line for refund proration.
+
+## Appendix G — Shipping rate resolution
+
+Hierarchy: `DeliveryProfile` (per variant, default profile otherwise) → `DeliveryLocationGroup` (locations sharing rates) → `DeliveryZone` (countries/provinces, rest of world) → `DeliveryMethodDefinition` (flat price + optional TOTAL_PRICE / TOTAL_WEIGHT conditions). Local pickup is per `Location`.
+
+```
+resolveDeliveryOptions(cart, pricing):
+  dest = cart.shippingAddress (else needsAddress)
+  shippable = lines whose inventoryItem.requiresShipping; none → [{ handle "none", NONE, price 0 }]
+  for (locationId, lines) in routeLines(shippable):                       # Appendix D routing
+    for each profile among those lines:
+      group = DeliveryLocationGroup of profile containing locationId (none → empty rate set)
+      zone  = matchZone(group.zones, dest) (none → empty rate set)
+      subtotal = Σ lines.discountedTotal after product+order discounts, before tax; weight = Σ qty × weightGrams
+      rates = zone.methodDefinitions where active and all conditions hold (TOTAL_PRICE/TOTAL_WEIGHT with GREATER_THAN_OR_EQUAL_TO / LESS_THAN_OR_EQUAL_TO)
+  any empty rate set → unshippable ("This order can't be shipped to your address")
+  combine rate sets: same-name rates merge by summing prices, otherwise Cartesian product with titles joined by " + "; handle = ids joined by "+"
+  local pickup: each active location with localPickupEnabled that can supply every shippable line → { handle "pickup:<id>", PICK_UP, price 0, pickupTime, instructions, address }
+  sort by price, then title; SHIPPING-class discounts apply to the selected option afterwards
+
+matchZone(zones, dest): exact country+province > country without provinces > restOfWorld
+```
+
+The selection is stored on the cart (`selectedDeliveryHandle`, `selectedDeliveryPrice`, `pickupLocationId`), re-validated at `beginPayment`, and becomes the order's `ShippingLine` and the FO `deliveryMethodType`.
+
+## Appendix H — Tax computation
+
+Inputs: `Store.taxesIncluded`, `Store.taxShipping`, `TaxRate` (country, optional province, `ratePpm`, title), `TaxOverride` (collection or shipping, country/province), `Customer.taxExempt`, `ProductVariant.taxable`, gift-card lines (never taxed).
+
+```
+taxAddress = pickup ? pickupLocation.address : (shippingAddress ?? billingAddress ?? store.address)
+ratesFor(country, province, line) = TaxOverride for a collection of the line at (country, province) ?? TaxRate rows for (country, province) ?? rows for (country, null)   # several rows = several TaxLines, non-compounded
+computeTax(pricing, cart):
+  taxExempt → no tax
+  per taxable non-gift-card line: base = discountedTotal − ORDER-class allocations on the line
+     inclusive: tax = round(base × r / (1_000_000 + r));  exclusive: tax = round(base × r / 1_000_000)   (r = ratePpm)
+  shipping (if store.taxShipping): same on shippingLine.discountedPrice with the shipping override or the destination rates
+  totalTax = Σ taxLines; totalPrice = taxesIncluded ? subtotal + shipping : subtotal + shipping + totalTax
+```
+
+Per line: exclusive `tax = round(P × r)`, `charged = P + tax`; inclusive `tax = round(P × r / (1 + r))`, `charged = P` (shown as "Includes … tax"). Rounding half-up per tax line in minor units; `Order.taxLines` aggregates by (title, rate). Refund tax is prorated from stored `TaxLine.price`, never recomputed, so later rate edits do not alter history.
+
+## Appendix I — Left out on purpose, risks, unverified points
+
+Left out (each is additive later): multi-currency presentment / price lists (the hardest retrofit: it doubles every money column; `presentmentCurrencyCode` + `presentmentExchangeRateMicros` on Order keep display conversion possible), order editing (the original/current column pairs already follow Shopify's shape), returns objects (refund `RETURN` restock covers stock and money), fulfillment services and carrier-calculated rates, publications/sales channels, translations, saved searches, Shopify Functions, apps, risk analysis, payouts/disputes, POS, B2B, selling plans, duties, tipping, bundles, unit prices, compounded taxes, local-delivery radius.
+
+Risks to manage from day one:
+- Polymorphic `Metafield.ownerType/ownerId` and `Event.subjectType/subjectId` have no FK; orphan cleanup is a job.
+- Denormalized aggregates (`Order.total*`, `Customer.numberOfOrders/amountSpent`, `Discount.usageCount`, `Collection.productsCount`, `LineItem.fulfilledQuantity`) are written in the same transaction as their sources; a `reconcile` job recomputes from source.
+- Partial unique indexes and CHECK constraints live in hand-written migration SQL (Prisma's schema language cannot express them).
+- Global uniques on purpose: `Domain.host`, `StripeWebhookEvent.id`, `Job.uniqueKey`.
+- `Cart` doubles as checkout: `orderId` and `stripePaymentIntentId` stay unique; `MERGED` status exists for cart merging.
+- `InventoryLevel` stores quantity columns; every write goes through `moveInventory()` which also writes the ledger.
+- Order numbers serialize on the Store row lock (fine at personal scale, gapless).
+- `StorefrontEvent` grows unbounded; partition by month before tens of millions of rows.
+- Weights stored in grams plus the merchant's display unit.
+- `ProductVariant.optionValuesKey` is recomputed only inside the variant service.
+
+Not verified against shopify.dev (Shopify help-center knowledge or our own rule): discount sequencing PRODUCT → ORDER → SHIPPING and code-over-automatic precedence; "minimum requirement applies to entitled items only"; inventory timing (available → committed on placement, on-hand drop on fulfillment); abandoned-checkout email delays (default 10 h); `OrderAdjustment` discrepancy reason values (modelled as text); exact `CollectionSortOrder` enum spellings; nested `DiscountCustomerGets` / `DiscountMinimumRequirement` union field names; `UnitSystem` and customer-accounts setting values. Everything else in Appendix A (Product, ProductVariant, ProductOption/Value, Media, Collection rules, InventoryItem/Level, Location, Order, LineItem, Fulfillment/FulfillmentOrder/Hold/Event, Refund objects, OrderTransaction kinds/statuses, DraftOrder, Customer, MailingAddress, discount code/automatic types, GiftCard, Metafield/Metaobject, Delivery profile/zone/method/condition/local pickup, TaxLine, Market, Menu/MenuItem, Page, Blog/Article, UrlRedirect, ShopPolicy, WebhookSubscription topics, staff permissions, Shop, Domain, OnlineStoreTheme, AbandonedCheckout, Storefront Cart, DeliveryMethodType, DiscountApplication enums, inventory adjustment reasons) was checked against the fetched pages.

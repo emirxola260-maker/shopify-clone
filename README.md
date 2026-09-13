@@ -1,36 +1,50 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# Shopify clone (multi-store, personal use)
 
-## Getting Started
+A personal Shopify-style platform: one login, many stores, each with its own admin and storefront.
 
-First, run the development server:
+- **App:** Next.js 16 (App Router, `proxy.ts`, Cache Components), React 19, TypeScript
+- **Data:** Postgres on Supabase, Prisma 7 (pinned 7.10), Supabase Storage (S3 protocol)
+- **Auth:** Better Auth (organization = store, staff roles, email OTP for customers)
+- **UI:** Tailwind v4 + shadcn/ui, Polaris-style admin, Dawn-style storefront
+- **Payments:** Stripe Payment Intents + manual payment methods (Phase 2)
+
+## Local development
+
+Requirements: Node 24, pnpm, Docker Desktop.
 
 ```bash
-npm run dev
-# or
-yarn dev
-# or
+pnpm install
+npx supabase start                 # Postgres :54322, API :54321, Studio :54323, Mailpit :54324
+cp .env.example .env.local         # then fill S3 keys from `npx supabase status -o json`
+pnpm db:migrate                    # apply migrations to the local database
+pnpm db:seed                       # demo user + demo store
 pnpm dev
-# or
-bun dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+| What | URL |
+|---|---|
+| Platform (login, store picker, admin) | http://localhost:3000 |
+| Storefront of store `demo` | http://demo.localhost:3000 (or http://localhost:3000/s/demo) |
+| Mailpit inbox (all outgoing email) | http://127.0.0.1:54324 |
+| Supabase Studio | http://127.0.0.1:54323 |
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+Seed login: `owner@example.com` / `password123`.
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+## Scripts
 
-## Learn More
+`pnpm dev` · `pnpm build` · `pnpm typecheck` · `pnpm test` (Vitest) · `pnpm test:e2e` (Playwright) · `pnpm db:migrate` · `pnpm db:seed` · `pnpm db:reset` · `pnpm db:studio`
 
-To learn more about Next.js, take a look at the following resources:
+## Structure
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+```
+src/proxy.ts                  host → /s/{handle} rewrite
+src/app/(platform)            login, signup, /stores, /store/{handle}/… (admin)
+src/app/(storefront)/s/[store] storefront
+src/app/api                   auth, upload, stripe webhook, cron
+src/server                    db, auth, session/permissions, email, storage, modules/<domain>
+src/components/{ui,admin,storefront}
+prisma/                       schema + migrations + seed
+supabase/config.toml          local stack (auth disabled; media bucket declared)
+```
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
-
-## Deploy on Vercel
-
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
-
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+Design reference (data model, state machines, phases): see the plan in `docs/PLAN.md`.
