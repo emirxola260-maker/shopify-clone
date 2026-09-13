@@ -1,10 +1,9 @@
 import type { Metadata } from "next";
 import { Suspense } from "react";
 import { resolveStorefront } from "@/server/storefront/context";
-import { buildRenderContext, RenderSections } from "@/storefront/render";
-import { ThemeStyle } from "@/storefront/theme-style";
+import { getTheme } from "@/server/storefront/queries";
+import { ThemeStyle, resolveThemeSettings } from "@/storefront/theme-style";
 import { StorefrontProvider } from "@/storefront/context";
-import { CartDrawer } from "@/storefront/components/cart-drawer";
 import { FONT_VARIABLES } from "@/storefront/fonts";
 
 export async function generateMetadata({ params }: LayoutProps<"/sf/[mode]/[key]">): Promise<Metadata> {
@@ -15,28 +14,24 @@ export async function generateMetadata({ params }: LayoutProps<"/sf/[mode]/[key]
   };
 }
 
+/** Store root: theme variables + storefront context. Chrome lives in the (shop) and (checkout) groups. */
 export default function StoreLayout({ children, params }: LayoutProps<"/sf/[mode]/[key]">) {
   return (
     <Suspense fallback={<div className="min-h-screen" />}>
-      <StoreShell params={params}>{children}</StoreShell>
+      <StoreRoot params={params}>{children}</StoreRoot>
     </Suspense>
   );
 }
 
-async function StoreShell({ params, children }: Pick<LayoutProps<"/sf/[mode]/[key]">, "params" | "children">) {
+async function StoreRoot({ params, children }: Pick<LayoutProps<"/sf/[mode]/[key]">, "params" | "children">) {
   const sf = await resolveStorefront(params);
-  const ctx = await buildRenderContext(sf);
-  const cartType = ctx.settings.cart_type === "page" ? "page" : "drawer";
+  const theme = await getTheme(sf.store.id);
+  const settings = resolveThemeSettings(theme.settings);
   return (
     <div className={`sf-root ${FONT_VARIABLES}`}>
-      <ThemeStyle settings={ctx.theme.settings} />
-      <StorefrontProvider storeId={sf.store.id} base={sf.base} currencyCode={sf.store.currencyCode} cartType={cartType}>
-        <RenderSections template={ctx.theme.groups.header} ctx={ctx} />
-        <main id="main" className="flex-1">
-          {children}
-        </main>
-        <RenderSections template={ctx.theme.groups.footer} ctx={ctx} />
-        <CartDrawer />
+      <ThemeStyle settings={theme.settings} />
+      <StorefrontProvider storeId={sf.store.id} base={sf.base} currencyCode={sf.store.currencyCode} cartType={settings.cart_type === "page" ? "page" : "drawer"}>
+        {children}
       </StorefrontProvider>
     </div>
   );

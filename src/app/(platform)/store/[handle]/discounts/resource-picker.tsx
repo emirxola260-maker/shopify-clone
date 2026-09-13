@@ -1,0 +1,153 @@
+"use client";
+
+import { useEffect, useMemo, useState } from "react";
+import { ImageIcon, Search } from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { searchProductsAction } from "../products/actions";
+import { searchCollectionsAction, searchCustomersAction } from "./actions";
+import { COUNTRIES } from "./countries";
+
+export type PickerItem = { id: string; title: string; subtitle?: string | null; imageUrl?: string | null };
+export type PickerResource = "products" | "collections" | "customers";
+
+const COPY: Record<PickerResource, { title: string; search: string; empty: string }> = {
+  products: { title: "Add products", search: "Search products", empty: "No products found" },
+  collections: { title: "Add collections", search: "Search collections", empty: "No collections found" },
+  customers: { title: "Add customers", search: "Search customers", empty: "No customers found" },
+};
+
+async function searchResource(handle: string, resource: PickerResource, q: string): Promise<PickerItem[]> {
+  if (resource === "collections") return searchCollectionsAction(handle, q);
+  if (resource === "customers") return searchCustomersAction(handle, q);
+  const rows = await searchProductsAction(handle, q);
+  return rows.map((p) => ({ id: p.id, title: p.title, subtitle: p.status === "ACTIVE" ? null : p.status === "DRAFT" ? "Draft" : "Archived", imageUrl: p.imageUrl }));
+}
+
+/** Resource picker dialog: search the store and tick the items to include. */
+export function ResourcePicker({
+  handle,
+  resource,
+  initialQuery = "",
+  selected,
+  onClose,
+  onDone,
+}: {
+  handle: string;
+  resource: PickerResource;
+  initialQuery?: string;
+  selected: PickerItem[];
+  onClose: () => void;
+  onDone: (list: PickerItem[]) => void;
+}) {
+  const copy = COPY[resource];
+  const [q, setQ] = useState(initialQuery);
+  const [results, setResults] = useState<PickerItem[] | null>(null);
+  const [picked, setPicked] = useState<PickerItem[]>(selected);
+
+  useEffect(() => {
+    let cancelled = false;
+    const t = setTimeout(() => {
+      searchResource(handle, resource, q)
+        .then((rows) => !cancelled && setResults(rows))
+        .catch(() => !cancelled && setResults([]));
+    }, 150);
+    return () => {
+      cancelled = true;
+      clearTimeout(t);
+    };
+  }, [handle, resource, q]);
+
+  const has = (id: string) => picked.some((p) => p.id === id);
+  return (
+    <Dialog open onOpenChange={(o) => !o && onClose()}>
+      <DialogContent className="sm:max-w-lg">
+        <DialogHeader>
+          <DialogTitle>{copy.title}</DialogTitle>
+          <DialogDescription className="sr-only">{copy.search} and select the ones this discount uses.</DialogDescription>
+        </DialogHeader>
+        <div className="relative">
+          <Search className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-[var(--p-text-subdued)]" />
+          <Input autoFocus aria-label={copy.search} placeholder={copy.search} value={q} onChange={(e) => setQ(e.target.value)} className="pl-8" />
+        </div>
+        <ul className="max-h-80 divide-y divide-[var(--p-border)] overflow-y-auto">
+          {results?.map((item) => (
+            <li key={item.id}>
+              <label className="flex items-center gap-3 px-2 py-2 text-[13px] hover:bg-[var(--p-surface-hover)]">
+                <Checkbox checked={has(item.id)} onCheckedChange={(c) => setPicked((list) => (c === true ? [...list, item] : list.filter((x) => x.id !== item.id)))} />
+                {resource !== "customers" && (
+                  <span className="grid size-9 shrink-0 place-items-center overflow-hidden rounded-md border border-[var(--p-border)] bg-[var(--p-surface-secondary)]">
+                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                    {item.imageUrl ? <img src={item.imageUrl} alt="" className="h-full w-full object-cover" /> : <ImageIcon className="size-4 text-[var(--p-text-subdued)]" />}
+                  </span>
+                )}
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate">{item.title}</span>
+                  {item.subtitle && <span className="block truncate text-xs text-[var(--p-text-subdued)]">{item.subtitle}</span>}
+                </span>
+              </label>
+            </li>
+          ))}
+          {results === null && <li className="px-2 py-6 text-center text-[13px] text-[var(--p-text-subdued)]">Loading…</li>}
+          {results?.length === 0 && <li className="px-2 py-6 text-center text-[13px] text-[var(--p-text-subdued)]">{copy.empty}</li>}
+        </ul>
+        <DialogFooter>
+          <span className="mr-auto self-center text-xs text-[var(--p-text-subdued)]">{picked.length} selected</span>
+          <Button type="button" variant="outline" onClick={onClose}>
+            Cancel
+          </Button>
+          <Button type="button" onClick={() => onDone(picked)}>
+            Add
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+/** Country picker for free shipping destinations (static list, filtered locally). */
+export function CountryPicker({ selected, onClose, onDone }: { selected: string[]; onClose: () => void; onDone: (codes: string[]) => void }) {
+  const [q, setQ] = useState("");
+  const [picked, setPicked] = useState<string[]>(selected);
+  const visible = useMemo(() => {
+    const term = q.trim().toLowerCase();
+    return term ? COUNTRIES.filter((c) => c.name.toLowerCase().includes(term) || c.code.toLowerCase() === term) : COUNTRIES;
+  }, [q]);
+  return (
+    <Dialog open onOpenChange={(o) => !o && onClose()}>
+      <DialogContent className="sm:max-w-lg">
+        <DialogHeader>
+          <DialogTitle>Select countries</DialogTitle>
+          <DialogDescription className="sr-only">Choose the countries where free shipping applies.</DialogDescription>
+        </DialogHeader>
+        <div className="relative">
+          <Search className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-[var(--p-text-subdued)]" />
+          <Input autoFocus aria-label="Search countries" placeholder="Search countries" value={q} onChange={(e) => setQ(e.target.value)} className="pl-8" />
+        </div>
+        <ul className="max-h-80 divide-y divide-[var(--p-border)] overflow-y-auto">
+          {visible.map((c) => (
+            <li key={c.code}>
+              <label className="flex items-center gap-3 px-2 py-2 text-[13px] hover:bg-[var(--p-surface-hover)]">
+                <Checkbox checked={picked.includes(c.code)} onCheckedChange={(v) => setPicked((list) => (v === true ? [...list, c.code] : list.filter((x) => x !== c.code)))} />
+                <span className="flex-1 truncate">{c.name}</span>
+                <span className="text-xs text-[var(--p-text-subdued)]">{c.code}</span>
+              </label>
+            </li>
+          ))}
+          {visible.length === 0 && <li className="px-2 py-6 text-center text-[13px] text-[var(--p-text-subdued)]">No countries found</li>}
+        </ul>
+        <DialogFooter>
+          <span className="mr-auto self-center text-xs text-[var(--p-text-subdued)]">{picked.length} selected</span>
+          <Button type="button" variant="outline" onClick={onClose}>
+            Cancel
+          </Button>
+          <Button type="button" onClick={() => onDone(picked)}>
+            Done
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}

@@ -1,0 +1,62 @@
+import type { SuggestedRefund } from "@/lib/commerce/refunds";
+
+/** One order line as the refund screen shows it (plain data, safe to pass to the client). */
+export type RefundLineView = {
+  id: string;
+  name: string;
+  title: string;
+  variantTitle: string | null;
+  sku: string | null;
+  imageUrl: string | null;
+  /** Units still refundable (the engine's limit). */
+  refundable: number;
+  /** Units refunded by earlier refunds. */
+  refundedQuantity: number;
+  /** Of the refundable units, how many have not shipped yet (refunded first, restocked as CANCEL). */
+  unfulfilled: number;
+  /** Unit price after product-level discounts. */
+  unitPrice: number;
+  originalUnitPrice: number;
+  /** A tracked inventory item exists, so restocking moves stock. */
+  canRestock: boolean;
+  /** Where refunded units go back into stock by default (the line's fulfillment order location). */
+  locationId: string | null;
+  locationName: string | null;
+};
+
+/** A captured payment the refund can be sent back to. */
+export type RefundGatewayView = {
+  id: string;
+  gateway: string;
+  name: string;
+  /** Captured amount minus what earlier refunds already sent back. */
+  refundable: number;
+  processedAt: string;
+};
+
+export type RefundPageData = {
+  orderId: string;
+  orderName: string;
+  currency: string;
+  financialStatus: string;
+  financialStatusLabel: string;
+  email: string | null;
+  taxesIncluded: boolean;
+  totalRefunded: number;
+  lines: RefundLineView[];
+  shippingTitle: string | null;
+  hasShipping: boolean;
+  gateways: RefundGatewayView[];
+  locations: { id: string; name: string }[];
+  /** Engine suggestion for an empty request (max refundable, shipping left). */
+  initialSuggestion: SuggestedRefund;
+};
+
+/** The request the screen sends to preview/create (mirrors refundInputSchema). */
+export type RefundDraftInput = {
+  lines: { lineItemId: string; quantity: number; restockType?: "CANCEL" | "RETURN" | "NO_RESTOCK"; locationId?: string | null }[];
+  shipping: { amount: number } | null;
+  amount?: number | null;
+  reason?: string | null;
+  notifyCustomer?: boolean;
+};

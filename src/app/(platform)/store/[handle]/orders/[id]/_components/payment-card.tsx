@@ -1,0 +1,172 @@
+"use client";
+
+import { useId, useState } from "react";
+import { ChevronDown } from "lucide-react";
+import { StatusBadge } from "@/components/admin/fields";
+import { Button } from "@/components/ui/button";
+import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
+import { formatMoney } from "@/lib/money";
+import { cn } from "@/lib/utils";
+import { capturePaymentAction, markAsPaidAction } from "../actions";
+import { FinancialBadge } from "./status-badges";
+import { useOrderAction } from "./use-order-action";
+import type { PaymentView, SummaryRow } from "./types";
+
+type Confirm = "paid" | "capture";
+
+/** Payment card: status, the money summary, what was paid/refunded, and Mark as paid / Capture. */
+export function PaymentCard({ handle, orderId, orderName, payment, canWrite }: { handle: string; orderId: string; orderName: string; payment: PaymentView; canWrite: boolean }) {
+  const { pending, run } = useOrderAction();
+  const [confirm, setConfirm] = useState<Confirm | null>(null);
+  const [showTransactions, setShowTransactions] = useState(false);
+  const txId = useId();
+  const m = (n: number) => formatMoney(n, payment.currency);
+  const items = `${payment.itemCount} item${payment.itemCount === 1 ? "" : "s"}`;
+
+  const act = () => {
+    if (confirm === "paid") run(() => markAsPaidAction(handle, orderId), { success: "Order marked as paid", onSuccess: () => setConfirm(null) });
+    else if (confirm === "capture") run(() => capturePaymentAction(handle, orderId), { success: "Payment captured", onSuccess: () => setConfirm(null) });
+  };
+
+  return (
+    <section className="p-card" aria-label="Payment">
+      <header className="flex items-center gap-2 px-4 pt-4 pb-2">
+        <h2 className="text-sm font-semibold">
+          <FinancialBadge status={payment.financialStatus} label={payment.statusLabel} />
+        </h2>
+      </header>
+
+      <div className="px-4 pb-4">
+        <div className="rounded-lg border border-[var(--p-border)] p-3">
+          <table className="w-full text-[13px]" aria-label="Payment summary">
+            <tbody>
+              <Row label="Subtotal" detail={items} amount={m(payment.subtotal)} />
+              {payment.discounts.map((d) => (
+                <Row key={d.key} label={d.label} detail={d.detail} amount={m(d.amount)} />
+              ))}
+              {payment.shipping.map((s) => (
+                <Row key={s.key} label={s.label} detail={s.detail} amount={m(s.amount)} />
+              ))}
+              {payment.taxes.length ? (
+                payment.taxes.map((t: SummaryRow) => <Row key={t.key} label={t.label} detail={t.detail} amount={m(t.amount)} />)
+              ) : (
+                <Row label="Taxes" detail="" amount={m(0)} />
+              )}
+              <Row label="Total" detail="" amount={m(payment.total)} strong />
+            </tbody>
+          </table>
+
+          <div className="my-2 border-t border-[var(--p-border)]" />
+
+          <table className="w-full text-[13px]" aria-label="Payment totals">
+            <tbody>
+              <Row label="Paid by customer" detail="" amount={m(payment.paid)} />
+              {payment.refunded > 0 && <Row label="Refunded" detail="" amount={m(-payment.refunded)} />}
+              <Row label="Net payment" detail="" amount={m(payment.net)} />
+              {!payment.cancelled && <Row label="Balance" detail={payment.outstanding > 0 ? "Customer owes" : ""} amount={m(payment.outstanding)} strong={payment.outstanding > 0} />}
+              {payment.capturable > 0 && <Row label="Authorized" detail="Ready to capture" amount={m(payment.capturable)} />}
+            </tbody>
+          </table>
+        </div>
+
+        <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+          {payment.transactions.length > 0 ? (
+            <button
+              type="button"
+              aria-expanded={showTransactions}
+              aria-controls={txId}
+              className="inline-flex items-center gap-1 text-[13px] text-[var(--p-link)] hover:underline"
+              onClick={() => setShowTransactions((v) => !v)}
+            >
+              {showTransactions ? "Hide transactions" : `Show transactions (${payment.transactions.length})`}
+              <ChevronDown className={cn("size-3.5 transition-transform", showTransactions && "rotate-180")} aria-hidden />
+            </button>
+          ) : (
+            <span />
+          )}
+          {canWrite && (payment.canMarkAsPaid || payment.canCapture) && (
+            <div className="flex gap-2">
+              {payment.canCapture && (
+                <Button type="button" disabled={pending} onClick={() => setConfirm("capture")}>
+                  Capture payment
+                </Button>
+              )}
+              {payment.canMarkAsPaid && (
+                <Button type="button" disabled={pending} onClick={() => setConfirm("paid")}>
+                  Mark as paid
+                </Button>
+              )}
+            </div>
+          )}
+        </div>
+
+        {showTransactions && (
+          <div id={txId} className="mt-3 overflow-x-auto rounded-lg border border-[var(--p-border)]">
+            <table className="w-full text-[13px]" aria-label="Transactions">
+              <thead className="bg-[var(--p-surface-secondary)] text-left text-xs text-[var(--p-text-subdued)]">
+                <tr>
+                  <th className="px-3 py-2 font-medium">Type</th>
+                  <th className="px-3 py-2 font-medium">Gateway</th>
+                  <th className="px-3 py-2 text-right font-medium">Amount</th>
+                  <th className="px-3 py-2 font-medium">Status</th>
+                  <th className="px-3 py-2 font-medium">Date</th>
+                </tr>
+              </thead>
+              <tbody>
+                {payment.transactions.map((t) => (
+                  <tr key={t.id} className="border-t border-[var(--p-border)] align-top">
+                    <td className="px-3 py-2">{t.kind}</td>
+                    <td className="px-3 py-2">{t.gateway}</td>
+                    <td className="px-3 py-2 text-right whitespace-nowrap">{m(t.kind === "Refund" ? -t.amount : t.amount)}</td>
+                    <td className="px-3 py-2">
+                      <StatusBadge tone={t.tone}>{t.status}</StatusBadge>
+                      {t.message && <div className="mt-1 text-xs text-[var(--p-critical)]">{t.message}</div>}
+                    </td>
+                    <td className="px-3 py-2 whitespace-nowrap text-[var(--p-text-subdued)]">{t.dateLabel}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
+      <AlertDialog open={confirm !== null} onOpenChange={(o) => !o && !pending && setConfirm(null)}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>{confirm === "capture" ? "Capture payment?" : "Mark as paid?"}</AlertDialogTitle>
+            <AlertDialogDescription>
+              {confirm === "capture"
+                ? `Capture ${m(payment.capturable)} from the customer's authorized card for order ${orderName}.`
+                : `This records a ${m(payment.outstanding)} payment${payment.gatewayName ? ` received through ${payment.gatewayName}` : ""} for order ${orderName}. Only do this once the money has arrived.`}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={pending}>Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              disabled={pending}
+              onClick={(e) => {
+                e.preventDefault();
+                act();
+              }}
+            >
+              {confirm === "capture" ? "Capture payment" : "Mark as paid"}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+    </section>
+  );
+}
+
+function Row({ label, detail, amount, strong }: { label: string; detail: string; amount: string; strong?: boolean }) {
+  return (
+    <tr className={cn(strong && "font-semibold")}>
+      <th scope="row" className={cn("py-1 pr-3 text-left align-top", strong ? "font-semibold" : "font-normal")}>
+        {label}
+      </th>
+      <td className="py-1 pr-3 align-top text-[var(--p-text-subdued)]">{detail}</td>
+      <td className="py-1 text-right align-top whitespace-nowrap">{amount}</td>
+    </tr>
+  );
+}

@@ -1,0 +1,115 @@
+import "server-only";
+import { randomUUID } from "node:crypto";
+import type { Prisma } from "@/generated/prisma/client";
+import { db } from "@/server/db";
+
+export type JobType =
+  | "SEND_EMAIL"
+  | "WEBHOOK_DELIVERY"
+  | "COLLECTION_RECOMPUTE"
+  | "ABANDONED_CHECKOUT_SCAN"
+  | "ABANDONED_CHECKOUT_EMAIL"
+  | "GIFT_CARD_ISSUE"
+  | "RESERVATION_EXPIRY"
+  | "CART_CLEANUP"
+  | "METAFIELD_CLEANUP"
+  | "BEST_SELLING_RECOMPUTE"
+  | "STRIPE_EVENT_REPROCESS"
+  | "EXPORT_CSV";
+
+type Client = Prisma.TransactionClient | typeof db;
+
+export type EnqueueOptions = { storeId?: string | null; runAt?: Date; priority?: number; uniqueKey?: string; maxAttempts?: number };
+
+/**
+ * Enqueue a job. Pass a transaction client to make the hand-off atomic with the write
+ * that caused it (e.g. order placed → confirmation email). A uniqueKey dedupes pending jobs.
+ */
+export async function enqueue(client: Client, type: JobType, payload: Record<string, unknown>, opts: EnqueueOptions = {}) {
+  const data = {
+    type,
+    payload: payload as Prisma.InputJsonValue,
+    storeId: opts.storeId ?? null,
+    runAt: opts.runAt ?? new Date(),
+    priority: opts.priority ?? 100,
+    maxAttempts: opts.maxAttempts ?? 8,
+    uniqueKey: opts.uniqueKey ?? null,
+  };
+  if (!opts.uniqueKey) return client.job.create({ data });
+  // re-arm a finished job with the same key, keep a pending one as is
+  return client.job.upsert({
+    where: { uniqueKey: opts.uniqueKey },
+    create: data,
+    update: { status: "PENDING", payload: data.payload, runAt: data.runAt, attempts: 0, lastError: null, finishedAt: null, lockedAt: null, lockedBy: null },
+  });
+}
+
+export type JobRow = { id: string; type: JobType; payload: Record<string, unknown>; storeId: string | null; attempts: number; maxAttempts: number };
+type Handler = (job: JobRow) => Promise<void>;
+
+const handlers = new Map<JobType, Handler>();
+
+/** Register the function that processes one job type (see src/server/jobs/handlers.ts). */
+export function registerJobHandler(type: JobType, handler: Handler) {
+  handlers.set(type, handler);
+}
+
+/** Claim the next due job with SKIP LOCKED so concurrent runners never process the same job. */
+async function claim(worker: string): Promise<JobRow | null> {
+  const rows = await db.$queryRaw<JobRow[]>`
+    UPDATE "Job" SET "status" = 'RUNNING', "lockedAt" = now(), "lockedBy" = ${worker}, "attempts" = "attempts" + 1, "updatedAt" = now()
+    WHERE "id" = (
+      SELECT "id" FROM "Job"
+      WHERE "status" = 'PENDING' AND "runAt" <= now()
+      ORDER BY "priority", "runAt"
+      LIMIT 1
+      FOR UPDATE SKIP LOCKED
+    )
+    RETURNING "id", "type", "payload", "storeId", "attempts", "maxAttempts"`;
+  return rows[0] ?? null;
+}
+
+/** Jobs stuck in RUNNING longer than this are assumed crashed and retried. */
+const STALE_MS = 10 * 60_000;
+
+async function recoverStale() {
+  await db.$executeRaw`UPDATE "Job" SET "status" = 'PENDING', "lockedAt" = NULL, "lockedBy" = NULL WHERE "status" = 'RUNNING' AND "lockedAt" < now() - (${STALE_MS} * interval '1 millisecond')`;
+}
+
+/** Process due jobs until none are left or the time budget runs out. */
+export async function runJobs({ maxJobs = 50, budgetMs = 20_000 } = {}) {
+  const worker = `w-${randomUUID().slice(0, 8)}`;
+  const started = Date.now();
+  await recoverStale();
+  let processed = 0;
+  let failed = 0;
+  while (processed < maxJobs && Date.now() - started < budgetMs) {
+    const job = await claim(worker);
+    if (!job) break;
+    processed++;
+    const handler = handlers.get(job.type);
+    try {
+      if (!handler) throw new Error(`No handler registered for ${job.type}`);
+      await handler(job);
+      await db.job.update({ where: { id: job.id }, data: { status: "SUCCEEDED", finishedAt: new Date(), lockedAt: null, lockedBy: null } });
+    } catch (e) {
+      failed++;
+      const message = e instanceof Error ? e.message : String(e);
+      const exhausted = job.attempts >= job.maxAttempts;
+      const backoffMs = Math.min(30_000 * 2 ** (job.attempts - 1), 6 * 3600_000);
+      await db.job.update({
+        where: { id: job.id },
+        data: {
+          status: exhausted ? "FAILED" : "PENDING",
+          lastError: message.slice(0, 2000),
+          runAt: exhausted ? undefined : new Date(Date.now() + backoffMs),
+          finishedAt: exhausted ? new Date() : null,
+          lockedAt: null,
+          lockedBy: null,
+        },
+      });
+      console.error(`[jobs] ${job.type} ${job.id} failed (attempt ${job.attempts}/${job.maxAttempts}): ${message}`);
+    }
+  }
+  return { processed, failed };
+}

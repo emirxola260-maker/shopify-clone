@@ -53,6 +53,12 @@ async function main() {
   const { seedStoreDefaults } = await import("../src/server/modules/stores");
   await db.$transaction((tx) => seedStoreDefaults(tx, store), { timeout: 30_000 });
 
+  if (!(await db.paymentProvider.findFirst({ where: { storeId: store.id } }))) {
+    await db.paymentProvider.create({
+      data: { storeId: store.id, kind: "MANUAL", handle: "cash-on-delivery", name: "Cash on Delivery (COD)", instructions: "Pay with cash when your order is delivered.", additionalDetails: "Please have the exact amount ready for the courier." },
+    });
+  }
+
   const { seedSampleCatalog } = await import("./sample-catalog");
   if (await seedSampleCatalog(db, store.id)) console.log("Seeded sample catalog (8 products, 4 collections)");
 

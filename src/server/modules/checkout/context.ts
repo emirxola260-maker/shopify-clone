@@ -1,0 +1,311 @@
+import "server-only";
+import type { Prisma } from "@/generated/prisma/client";
+import { db } from "@/server/db";
+import { normalizeDiscountCode, type DiscountDefinition } from "@/lib/commerce/discounts";
+import type { DeliveryProfileInput } from "@/lib/commerce/shipping";
+import type { TaxOverrideInput, TaxRateInput } from "@/lib/commerce/tax";
+import type { RoutingLocation, StockLevel } from "@/lib/commerce/routing";
+import type { AddressInput } from "@/server/modules/orders/core";
+import { readCheckoutSettings } from "@/app/(platform)/store/[handle]/settings/checkout/settings-schema";
+
+type Client = Prisma.TransactionClient | typeof db;
+
+/**
+ * Everything checkout pricing needs, loaded from the database and shaped for the pure
+ * engines in src/lib/commerce. Loading is separate from pricing so the same snapshot of data
+ * can be priced inside a transaction (manual path) or outside (checkout page).
+ */
+
+export type CheckoutCartLine = {
+  id: string;
+  variantId: string;
+  productId: string;
+  title: string;
+  variantTitle: string | null;
+  sku: string | null;
+  vendor: string | null;
+  imageUrl: string | null;
+  quantity: number;
+  unitPrice: number;
+  taxable: boolean;
+  requiresShipping: boolean;
+  weightGrams: number;
+  inventoryItemId: string;
+  tracked: boolean;
+  inventoryPolicy: "DENY" | "CONTINUE";
+  deliveryProfileId: string | null;
+  collectionIds: string[];
+  /** product is active and published */
+  purchasable: boolean;
+};
+
+export type CheckoutPickupLocation = {
+  id: string;
+  name: string;
+  isActive: boolean;
+  localPickupEnabled: boolean;
+  pickupTime: string;
+  instructions: string | null;
+  address: { address1: string | null; address2: string | null; city: string | null; provinceCode: string | null; zip: string | null; countryCode: string; phone: string | null };
+};
+
+export type CheckoutContext = NonNullable<Awaited<ReturnType<typeof loadCheckoutContext>>>;
+
+function toAddressInput(a: { firstName: string | null; lastName: string | null; company: string | null; address1: string | null; address2: string | null; city: string | null; province: string | null; provinceCode: string | null; country: string | null; countryCode: string | null; zip: string | null; phone: string | null } | null): AddressInput | null {
+  if (!a || !a.countryCode || !a.address1 || !a.city || !a.lastName) return null;
+  return {
+    firstName: a.firstName,
+    lastName: a.lastName,
+    company: a.company,
+    address1: a.address1,
+    address2: a.address2,
+    city: a.city,
+    province: a.province,
+    provinceCode: a.provinceCode,
+    country: a.country,
+    countryCode: a.countryCode,
+    zip: a.zip,
+    phone: a.phone,
+  };
+}
+
+const discountInclude = { items: true, customers: { select: { customerId: true } } } satisfies Prisma.DiscountInclude;
+type DiscountRow = Prisma.DiscountGetPayload<{ include: typeof discountInclude }>;
+
+export function toDiscountDefinition(d: DiscountRow): DiscountDefinition {
+  return {
+    id: d.id,
+    title: d.title,
+    method: d.method,
+    type: d.type,
+    discountClass: d.discountClass,
+    startsAt: d.startsAt,
+    endsAt: d.endsAt,
+    usageLimit: d.usageLimit,
+    usageCount: d.usageCount,
+    appliesOncePerCustomer: d.appliesOncePerCustomer,
+    usesPerOrderLimit: d.usesPerOrderLimit,
+    combinesWithOrderDiscounts: d.combinesWithOrderDiscounts,
+    combinesWithProductDiscounts: d.combinesWithProductDiscounts,
+    combinesWithShippingDiscounts: d.combinesWithShippingDiscounts,
+    customerSelectionType: d.customerSelectionType,
+    minimumRequirementType: d.minimumRequirementType,
+    minimumSubtotal: d.minimumSubtotal,
+    minimumQuantity: d.minimumQuantity,
+    customerGetsItemsType: d.customerGetsItemsType,
+    valueType: d.valueType,
+    percentageBps: d.percentageBps,
+    amount: d.amount,
+    appliesOnEachItem: d.appliesOnEachItem,
+    customerGetsQuantity: d.customerGetsQuantity,
+    customerBuysItemsType: d.customerBuysItemsType,
+    customerBuysValueType: d.customerBuysValueType,
+    customerBuysQuantity: d.customerBuysQuantity,
+    customerBuysAmount: d.customerBuysAmount,
+    maximumShippingPrice: d.maximumShippingPrice,
+    destinationSelectionType: d.destinationSelectionType,
+    destinationCountryCodes: d.destinationCountryCodes,
+    items: d.items.map((i) => ({ role: i.role, productId: i.productId, variantId: i.variantId, collectionId: i.collectionId })),
+    customerIds: d.customers.map((c) => c.customerId),
+  };
+}
+
+/** Resolve codes the buyer entered to discount definitions (null = no such code). */
+export async function resolveDiscountCodes(client: Client, storeId: string, codes: string[]) {
+  const normalized = codes.map(normalizeDiscountCode);
+  const rows = normalized.length
+    ? await client.discountRedeemCode.findMany({ where: { storeId, codeNormalized: { in: normalized } }, include: { discount: { include: discountInclude } } })
+    : [];
+  return normalized.map((code) => {
+    const hit = rows.find((r) => r.codeNormalized === code && r.discount.method === "CODE");
+    return { code, redeemCodeId: hit?.id ?? null, discount: hit ? toDiscountDefinition(hit.discount) : null };
+  });
+}
+
+export async function loadCheckoutContext(client: Client, storeId: string, cartId: string, now: Date) {
+  const cart = await client.cart.findFirst({
+    where: { id: cartId, storeId },
+    include: {
+      lines: {
+        orderBy: { createdAt: "asc" },
+        include: {
+          variant: {
+            include: {
+              product: {
+                select: {
+                  id: true,
+                  title: true,
+                  status: true,
+                  publishedAt: true,
+                  vendor: true,
+                  collections: { select: { collectionId: true } },
+                  media: { take: 1, orderBy: { position: "asc" }, include: { mediaFile: { select: { url: true } } } },
+                },
+              },
+              media: { include: { mediaFile: { select: { url: true } } } },
+              inventoryItem: { select: { tracked: true, requiresShipping: true, weightGrams: true } },
+            },
+          },
+        },
+      },
+      discountCodes: { orderBy: { position: "asc" } },
+      shippingAddress: true,
+      billingAddress: true,
+      customer: { select: { id: true, taxExempt: true, email: true } },
+      order: { select: { id: true, statusPageToken: true } },
+    },
+  });
+  if (!cart) return null;
+
+  const store = await client.store.findUniqueOrThrow({
+    where: { id: storeId },
+    select: { id: true, name: true, currencyCode: true, taxesIncluded: true, taxShipping: true, countryCode: true, provinceCode: true, checkoutSettings: true, customerAccounts: true },
+  });
+
+  const lines: CheckoutCartLine[] = cart.lines.map((l) => {
+    const v = l.variant;
+    return {
+      id: l.id,
+      variantId: v.id,
+      productId: v.product.id,
+      title: v.product.title,
+      variantTitle: v.title === "Default Title" ? null : v.title,
+      sku: v.sku,
+      vendor: v.product.vendor,
+      imageUrl: v.media?.mediaFile.url ?? v.product.media[0]?.mediaFile.url ?? null,
+      quantity: l.quantity,
+      unitPrice: v.price,
+      taxable: v.taxable,
+      requiresShipping: v.inventoryItem.requiresShipping,
+      weightGrams: v.inventoryItem.weightGrams,
+      inventoryItemId: v.inventoryItemId,
+      tracked: v.inventoryItem.tracked,
+      inventoryPolicy: v.inventoryPolicy,
+      deliveryProfileId: v.deliveryProfileId,
+      collectionIds: v.product.collections.map((c) => c.collectionId),
+      purchasable: v.product.status === "ACTIVE" && Boolean(v.product.publishedAt),
+    };
+  });
+
+  // stock: available everywhere, plus what this cart already holds in reservations
+  const trackedItemIds = [...new Set(lines.filter((l) => l.tracked).map((l) => l.inventoryItemId))];
+  const [levels, ownReservations] = trackedItemIds.length
+    ? await Promise.all([
+        client.inventoryLevel.findMany({ where: { storeId, inventoryItemId: { in: trackedItemIds } }, select: { inventoryItemId: true, locationId: true, available: true } }),
+        client.inventoryReservation.findMany({ where: { storeId, cartId, consumedAt: null, releasedAt: null }, select: { inventoryItemId: true, locationId: true, quantity: true } }),
+      ])
+    : [[], []];
+  const stockLevels: StockLevel[] = [...levels, ...ownReservations.map((r) => ({ inventoryItemId: r.inventoryItemId, locationId: r.locationId, available: r.quantity }))];
+
+  const [locationRows, profileRows, taxRateRows, overrideRows, automaticRows, codes] = await Promise.all([
+    client.location.findMany({ where: { storeId }, orderBy: [{ fulfillmentPriority: "asc" }, { createdAt: "asc" }] }),
+    client.deliveryProfile.findMany({
+      where: { storeId },
+      include: {
+        locationGroups: {
+          include: {
+            locations: { select: { locationId: true } },
+            zones: { orderBy: { position: "asc" }, include: { countries: true, methodDefinitions: { orderBy: { position: "asc" }, include: { conditions: true } } } },
+          },
+        },
+      },
+    }),
+    client.taxRate.findMany({ where: { storeId }, orderBy: [{ position: "asc" }, { createdAt: "asc" }] }),
+    client.taxOverride.findMany({ where: { storeId } }),
+    client.discount.findMany({ where: { storeId, method: "AUTOMATIC", startsAt: { lte: now }, OR: [{ endsAt: null }, { endsAt: { gt: now } }] }, include: discountInclude }),
+    resolveDiscountCodes(client, storeId, cart.discountCodes.map((c) => c.code)),
+  ]);
+
+  const locations: RoutingLocation[] = locationRows.map((l) => ({ id: l.id, isActive: l.isActive, fulfillsOnlineOrders: l.fulfillsOnlineOrders, fulfillmentPriority: l.fulfillmentPriority, isDefault: l.isDefault }));
+  const pickupLocations: CheckoutPickupLocation[] = locationRows
+    .filter((l) => l.isActive && l.localPickupEnabled)
+    .map((l) => ({
+      id: l.id,
+      name: l.name,
+      isActive: l.isActive,
+      localPickupEnabled: l.localPickupEnabled,
+      pickupTime: l.localPickupTime,
+      instructions: l.localPickupInstructions,
+      address: { address1: l.address1, address2: l.address2, city: l.city, provinceCode: l.provinceCode, zip: l.zip, countryCode: l.countryCode, phone: l.phone },
+    }));
+  const profiles: DeliveryProfileInput[] = profileRows.map((p) => ({
+    id: p.id,
+    isDefault: p.isDefault,
+    locationGroups: p.locationGroups.map((g) => ({
+      id: g.id,
+      locationIds: g.locations.map((x) => x.locationId),
+      zones: g.zones.map((z) => ({
+        id: z.id,
+        name: z.name,
+        position: z.position,
+        countries: z.countries.map((c) => ({ countryCode: c.countryCode, restOfWorld: c.restOfWorld, provinceCodes: c.provinceCodes })),
+        methodDefinitions: z.methodDefinitions.map((m) => ({
+          id: m.id,
+          name: m.name,
+          description: m.description,
+          active: m.active,
+          price: m.price,
+          position: m.position,
+          conditions: m.conditions.map((c) => ({ field: c.field, operator: c.operator, criteriaAmount: c.criteriaAmount, criteriaWeightGrams: c.criteriaWeightGrams })),
+        })),
+      })),
+    })),
+  }));
+  const taxRates: TaxRateInput[] = taxRateRows.map((r) => ({ id: r.id, countryCode: r.countryCode, provinceCode: r.provinceCode, title: r.title, ratePpm: r.ratePpm }));
+  const taxOverrides: TaxOverrideInput[] = overrideRows.map((o) => ({ collectionId: o.collectionId, isShipping: o.isShipping, countryCode: o.countryCode, provinceCode: o.provinceCode, ratePpm: o.ratePpm }));
+  const automatic = automaticRows.map(toDiscountDefinition);
+
+  // discounts this buyer already used (appliesOncePerCustomer)
+  const candidateIds = [...automatic.map((d) => d.id), ...codes.flatMap((c) => (c.discount ? [c.discount.id] : []))];
+  const email = cart.email?.toLowerCase() ?? null;
+  const customerId = cart.customerId;
+  const used =
+    candidateIds.length && (email || customerId)
+      ? await client.discountUsage.findMany({
+          where: { storeId, discountId: { in: candidateIds }, OR: [...(customerId ? [{ customerId }] : []), ...(email ? [{ email: { equals: email, mode: "insensitive" as const } }] : [])] },
+          select: { discountId: true },
+        })
+      : [];
+
+  const settings = readCheckoutSettings(store.checkoutSettings);
+
+  return {
+    now,
+    store,
+    settings,
+    cart: {
+      id: cart.id,
+      status: cart.status,
+      email: cart.email,
+      phone: cart.phone,
+      acceptsMarketing: cart.acceptsMarketing,
+      note: cart.note,
+      customerId: cart.customerId,
+      taxExempt: cart.customer?.taxExempt ?? false,
+      shippingAddress: toAddressInput(cart.shippingAddress),
+      billingAddress: toAddressInput(cart.billingAddress),
+      selectedDeliveryHandle: cart.selectedDeliveryHandle,
+      selectedDeliveryMethodType: cart.selectedDeliveryMethodType,
+      pickupLocationId: cart.pickupLocationId,
+      paymentProviderId: cart.paymentProviderId,
+      stripePaymentIntentId: cart.stripePaymentIntentId,
+      pricingHash: cart.pricingHash,
+      pricingSnapshot: cart.pricingSnapshot,
+      landingSite: cart.landingSite,
+      referringSite: cart.referringSite,
+      customerLocale: cart.customerLocale,
+      order: cart.order,
+      discountCodes: cart.discountCodes.map((c) => c.code),
+    },
+    lines,
+    stockLevels,
+    locations,
+    pickupLocations,
+    profiles,
+    taxRates,
+    taxOverrides,
+    automatic,
+    codes,
+    usedDiscountIds: [...new Set(used.map((u) => u.discountId))],
+  };
+}

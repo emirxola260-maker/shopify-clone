@@ -3,6 +3,7 @@ import * as z from "zod";
 import { db } from "@/server/db";
 import { UserError } from "@/lib/action";
 import { invalidate, tags } from "@/server/cache";
+import { syncDefaultProfileLocations } from "@/server/modules/shipping";
 
 export const locationInputSchema = z.object({
   name: z.string().trim().min(1, "Name can't be blank").max(100),
@@ -32,6 +33,7 @@ export async function saveLocation(storeId: string, locationId: string | null, r
     if (items.length) await tx.inventoryLevel.createMany({ data: items.map((i) => ({ storeId, inventoryItemId: i.id, locationId: location.id })), skipDuplicates: true });
     return location;
   });
+  if (!locationId) await syncDefaultProfileLocations(storeId);
   invalidate(tags.products(storeId));
   return location;
 }
