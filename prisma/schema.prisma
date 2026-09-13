@@ -99,6 +99,48 @@ model Store {
   themeSectionGroups         ThemeSectionGroup[]
   carts                      Cart[]
   cartLines                  CartLine[]
+
+  customers                      Customer[]
+  customerAddresses              CustomerAddress[]
+  mailingAddresses               MailingAddress[]
+  paymentProviders               PaymentProvider[]
+  stripeWebhookEvents            StripeWebhookEvent[]
+  cartDiscountCodes              CartDiscountCode[]
+  inventoryReservations          InventoryReservation[]
+  orders                         Order[]
+  lineItems                      LineItem[]
+  taxLines                       TaxLine[]
+  shippingLines                  ShippingLine[]
+  discountApplications           DiscountApplication[]
+  discountAllocations            DiscountAllocation[]
+  orderTransactions              OrderTransaction[]
+  fulfillmentOrders              FulfillmentOrder[]
+  fulfillmentOrderLineItems      FulfillmentOrderLineItem[]
+  fulfillmentHolds               FulfillmentHold[]
+  fulfillments                   Fulfillment[]
+  fulfillmentLineItems           FulfillmentLineItem[]
+  fulfillmentTrackingInfos       FulfillmentTrackingInfo[]
+  fulfillmentEvents              FulfillmentEvent[]
+  refunds                        Refund[]
+  refundLineItems                RefundLineItem[]
+  refundShippingLines            RefundShippingLine[]
+  orderAdjustments               OrderAdjustment[]
+  draftOrders                    DraftOrder[]
+  draftOrderLineItems            DraftOrderLineItem[]
+  discounts                      Discount[]
+  discountRedeemCodes            DiscountRedeemCode[]
+  discountItems                  DiscountItem[]
+  discountCustomers              DiscountCustomer[]
+  discountUsages                 DiscountUsage[]
+  deliveryProfiles               DeliveryProfile[]
+  deliveryLocationGroups         DeliveryLocationGroup[]
+  deliveryLocationGroupLocations DeliveryLocationGroupLocation[]
+  deliveryZones                  DeliveryZone[]
+  deliveryZoneCountries          DeliveryZoneCountry[]
+  deliveryMethodDefinitions      DeliveryMethodDefinition[]
+  deliveryConditions             DeliveryCondition[]
+  taxRates                       TaxRate[]
+  taxOverrides                   TaxOverride[]
 }
 
 model StaffMemberProfile {
@@ -182,6 +224,14 @@ model Location {
 
   inventoryLevels      InventoryLevel[]
   inventoryAdjustments InventoryAdjustment[]
+
+  reservations        InventoryReservation[]
+  fulfillmentOrders   FulfillmentOrder[]
+  fulfillments        Fulfillment[]
+  refundLineItems     RefundLineItem[]
+  shippingLinesPickup ShippingLine[]
+  cartsPickup         Cart[]
+  deliveryGroups      DeliveryLocationGroupLocation[]
 
   @@unique([storeId, name])
   @@index([storeId, isActive, fulfillmentPriority])
@@ -408,6 +458,9 @@ model Product {
   media       ProductMedia[]      @relation("ProductMediaItems")
   collections CollectionProduct[]
 
+  lineItems     LineItem[]
+  discountItems DiscountItem[]
+
   @@unique([storeId, handle])
   @@index([storeId, status, updatedAt(sort: Desc)])
   @@index([storeId, vendor])
@@ -484,6 +537,12 @@ model ProductVariant {
   optionValues ProductVariantOptionValue[]
   cartLines    CartLine[]
 
+  deliveryProfileId   String?
+  deliveryProfile     DeliveryProfile?     @relation(fields: [deliveryProfileId], references: [id], onDelete: SetNull)
+  lineItems           LineItem[]
+  draftOrderLineItems DraftOrderLineItem[]
+  discountItems       DiscountItem[]
+
   @@unique([productId, optionValuesKey])
   @@unique([productId, position])
   @@index([storeId, sku])
@@ -548,6 +607,9 @@ model Collection {
 
   rules    CollectionRule[]
   products CollectionProduct[]
+
+  discountItems DiscountItem[]
+  taxOverrides  TaxOverride[]
 
   @@unique([storeId, handle])
   @@index([storeId, type])
@@ -644,6 +706,9 @@ model InventoryItem {
   variant         ProductVariant?
   inventoryLevels InventoryLevel[]
   adjustments     InventoryAdjustment[]
+
+  reservations              InventoryReservation[]
+  fulfillmentOrderLineItems FulfillmentOrderLineItem[]
 
   @@index([storeId])
 }
@@ -878,7 +943,50 @@ model Cart {
 
   lines CartLine[]
 
+  customerId                 String?
+  customer                   Customer?              @relation(fields: [customerId], references: [id], onDelete: SetNull)
+  phone                      String?
+  countryCode                String?                @db.Char(2)
+  customerLocale             String?
+  acceptsMarketing           Boolean                @default(false)
+  billingAddressId           String?
+  billingAddress             MailingAddress?        @relation("CartBillingAddress", fields: [billingAddressId], references: [id], onDelete: SetNull)
+  shippingAddressId          String?
+  shippingAddress            MailingAddress?        @relation("CartShippingAddress", fields: [shippingAddressId], references: [id], onDelete: SetNull)
+  billingSameAsShipping      Boolean                @default(true)
+  selectedDeliveryHandle     String?
+  selectedDeliveryMethodType DeliveryMethodType?
+  selectedDeliveryTitle      String?
+  selectedDeliveryPrice      Int?
+  pickupLocationId           String?
+  pickupLocation             Location?              @relation(fields: [pickupLocationId], references: [id], onDelete: SetNull)
+  paymentProviderId          String?
+  paymentProvider            PaymentProvider?       @relation(fields: [paymentProviderId], references: [id], onDelete: SetNull)
+  stripePaymentIntentId      String?                @unique
+  stripePaymentIntentStatus  String?
+  paymentStartedAt           DateTime?
+  pricingSnapshot            Json?
+  pricingHash                String?
+  subtotalAmount             Int                    @default(0)
+  totalDiscountAmount        Int                    @default(0)
+  totalShippingAmount        Int                    @default(0)
+  totalTaxAmount             Int                    @default(0)
+  totalAmount                Int                    @default(0)
+  checkoutStartedAt          DateTime?
+  draftOrderId               String?
+  draftOrder                 DraftOrder?            @relation(fields: [draftOrderId], references: [id], onDelete: SetNull)
+  recoveryToken              String?                @unique @default(uuid(7))
+  recoveryEmailState         RecoveryEmailState     @default(NOT_SENT)
+  recoveryEmailSentAt        DateTime?
+  recoveredAt                DateTime?
+  landingSite                String?
+  referringSite              String?
+  discountCodes              CartDiscountCode[]
+  reservations               InventoryReservation[]
+  order                      Order?
+
   @@index([storeId, status, lastActivityAt])
+  @@index([storeId, status, checkoutStartedAt])
 }
 
 model CartLine {
@@ -900,6 +1008,1248 @@ model CartLine {
   @@index([storeId])
 }
 
+// ═════════════════════════ PHASE 2: customers, checkout, orders ═════════════════════════
+
+// ───────────────────────── Customers & addresses ─────────────────────────
+
+enum CustomerState {
+  ENABLED
+  INVITED
+  DISABLED
+  DECLINED
+}
+
+enum CustomerEmailMarketingState {
+  NOT_SUBSCRIBED
+  PENDING
+  SUBSCRIBED
+  UNSUBSCRIBED
+  REDACTED
+  INVALID
+}
+
+enum CustomerMarketingOptInLevel {
+  SINGLE_OPT_IN
+  CONFIRMED_OPT_IN
+  UNKNOWN
+}
+
+model Customer {
+  id                       String                      @id @default(uuid(7))
+  storeId                  String
+  store                    Store                       @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  userId                   String?
+  user                     User?                       @relation(fields: [userId], references: [id], onDelete: SetNull)
+  email                    String?
+  phone                    String?
+  firstName                String?
+  lastName                 String?
+  state                    CustomerState               @default(ENABLED)
+  verifiedEmail            Boolean                     @default(false)
+  locale                   String?
+  note                     String?
+  tags                     String[]                    @default([])
+  taxExempt                Boolean                     @default(false)
+  emailMarketingState      CustomerEmailMarketingState @default(NOT_SUBSCRIBED)
+  emailMarketingOptInLevel CustomerMarketingOptInLevel @default(UNKNOWN)
+  emailMarketingUpdatedAt  DateTime?
+  defaultAddressId         String?                     @unique
+  defaultAddress           CustomerAddress?            @relation("CustomerDefaultAddress", fields: [defaultAddressId], references: [id], onDelete: SetNull)
+  numberOfOrders           Int                         @default(0)
+  amountSpent              Int                         @default(0)
+  lastOrderId              String?
+  lastOrderAt              DateTime?
+  createdAt                DateTime                    @default(now())
+  updatedAt                DateTime                    @updatedAt
+
+  addresses         CustomerAddress[]  @relation("CustomerAddresses")
+  orders            Order[]
+  draftOrders       DraftOrder[]
+  carts             Cart[]
+  discountCustomers DiscountCustomer[]
+  discountUsages    DiscountUsage[]
+
+  @@unique([storeId, email])
+  @@unique([storeId, phone])
+  @@unique([storeId, userId])
+  @@index([storeId, lastName, firstName])
+  @@index([storeId, createdAt(sort: Desc)])
+  @@index([tags], type: Gin)
+}
+
+model CustomerAddress {
+  id           String    @id @default(uuid(7))
+  storeId      String
+  store        Store     @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  customerId   String
+  customer     Customer  @relation("CustomerAddresses", fields: [customerId], references: [id], onDelete: Cascade)
+  firstName    String?
+  lastName     String?
+  company      String?
+  address1     String?
+  address2     String?
+  city         String?
+  province     String?
+  provinceCode String?
+  country      String?
+  countryCode  String?   @db.Char(2)
+  zip          String?
+  phone        String?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+  defaultOf    Customer? @relation("CustomerDefaultAddress")
+
+  @@index([customerId])
+  @@index([storeId])
+}
+
+/// Immutable address snapshot for orders, draft orders, carts and fulfillment destinations.
+model MailingAddress {
+  id           String   @id @default(uuid(7))
+  storeId      String
+  store        Store    @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  firstName    String?
+  lastName     String?
+  company      String?
+  address1     String?
+  address2     String?
+  city         String?
+  province     String?
+  provinceCode String?
+  country      String?
+  countryCode  String?  @db.Char(2)
+  zip          String?
+  phone        String?
+  createdAt    DateTime @default(now())
+
+  ordersBilling     Order[]            @relation("OrderBillingAddress")
+  ordersShipping    Order[]            @relation("OrderShippingAddress")
+  draftsBilling     DraftOrder[]       @relation("DraftOrderBillingAddress")
+  draftsShipping    DraftOrder[]       @relation("DraftOrderShippingAddress")
+  cartsBilling      Cart[]             @relation("CartBillingAddress")
+  cartsShipping     Cart[]             @relation("CartShippingAddress")
+  fulfillmentOrders FulfillmentOrder[]
+
+  @@index([storeId])
+}
+
+// ───────────────────────── Payments ─────────────────────────
+
+enum PaymentProviderKind {
+  STRIPE
+  MANUAL
+}
+
+enum CaptureMethod {
+  AUTOMATIC
+  MANUAL
+}
+
+model PaymentProvider {
+  id                String              @id @default(uuid(7))
+  storeId           String
+  store             Store               @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  kind              PaymentProviderKind
+  handle            String
+  name              String
+  enabled           Boolean             @default(true)
+  position          Int                 @default(0)
+  instructions      String?
+  additionalDetails String?
+  captureMethod     CaptureMethod       @default(AUTOMATIC)
+  stripeAccountId   String?
+  stripeLivemode    Boolean             @default(false)
+  createdAt         DateTime            @default(now())
+  updatedAt         DateTime            @updatedAt
+  carts             Cart[]
+
+  @@unique([storeId, handle])
+  @@index([storeId, enabled, position])
+}
+
+enum StripeWebhookEventStatus {
+  RECEIVED
+  PROCESSED
+  FAILED
+  IGNORED
+}
+
+/// Stripe event log; the primary key is Stripe's event id, which makes webhook processing idempotent.
+model StripeWebhookEvent {
+  id              String                   @id
+  storeId         String?
+  store           Store?                   @relation(fields: [storeId], references: [id], onDelete: SetNull)
+  stripeAccountId String?
+  type            String
+  livemode        Boolean
+  apiVersion      String?
+  payload         Json
+  status          StripeWebhookEventStatus @default(RECEIVED)
+  attempts        Int                      @default(0)
+  error           String?
+  orderId         String?
+  receivedAt      DateTime                 @default(now())
+  processedAt     DateTime?
+
+  @@index([status, receivedAt])
+  @@index([type, receivedAt])
+  @@index([storeId])
+}
+
+// ───────────────────────── Checkout extras on the cart ─────────────────────────
+
+enum RecoveryEmailState {
+  NOT_SENT
+  SCHEDULED
+  SENT
+  SUPPRESSED
+}
+
+enum DeliveryMethodType {
+  SHIPPING
+  PICK_UP
+  LOCAL
+  NONE
+}
+
+model CartDiscountCode {
+  id         String   @id @default(uuid(7))
+  storeId    String
+  store      Store    @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  cartId     String
+  cart       Cart     @relation(fields: [cartId], references: [id], onDelete: Cascade)
+  code       String
+  applicable Boolean  @default(false)
+  discountId String?
+  position   Int      @default(0)
+  createdAt  DateTime @default(now())
+
+  @@unique([cartId, code])
+  @@index([storeId])
+}
+
+model InventoryReservation {
+  id              String        @id @default(uuid(7))
+  storeId         String
+  store           Store         @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  inventoryItemId String
+  inventoryItem   InventoryItem @relation(fields: [inventoryItemId], references: [id], onDelete: Cascade)
+  locationId      String
+  location        Location      @relation(fields: [locationId], references: [id], onDelete: Cascade)
+  quantity        Int
+  cartId          String?
+  cart            Cart?         @relation(fields: [cartId], references: [id], onDelete: Cascade)
+  draftOrderId    String?
+  draftOrder      DraftOrder?   @relation(fields: [draftOrderId], references: [id], onDelete: Cascade)
+  expiresAt       DateTime
+  consumedAt      DateTime?
+  releasedAt      DateTime?
+  createdAt       DateTime      @default(now())
+
+  @@index([storeId, expiresAt])
+  @@index([cartId])
+  @@index([inventoryItemId, locationId])
+}
+
+// ───────────────────────── Orders ─────────────────────────
+
+enum OrderFinancialStatus {
+  PENDING
+  AUTHORIZED
+  PARTIALLY_PAID
+  PAID
+  PARTIALLY_REFUNDED
+  REFUNDED
+  VOIDED
+}
+
+enum OrderFulfillmentStatus {
+  UNFULFILLED
+  PARTIALLY_FULFILLED
+  FULFILLED
+  ON_HOLD
+  SCHEDULED
+}
+
+enum OrderCancelReason {
+  CUSTOMER
+  DECLINED
+  FRAUD
+  INVENTORY
+  OTHER
+  STAFF
+}
+
+enum DiscountApplicationType {
+  AUTOMATIC
+  DISCOUNT_CODE
+  MANUAL
+}
+
+enum DiscountClass {
+  PRODUCT
+  ORDER
+  SHIPPING
+}
+
+enum DiscountApplicationAllocationMethod {
+  ACROSS
+  EACH
+}
+
+enum DiscountApplicationTargetSelection {
+  ALL
+  ENTITLED
+  EXPLICIT
+}
+
+enum DiscountApplicationTargetType {
+  LINE_ITEM
+  SHIPPING_LINE
+}
+
+enum PricingValueType {
+  PERCENTAGE
+  FIXED_AMOUNT
+}
+
+enum OrderTransactionKind {
+  AUTHORIZATION
+  CAPTURE
+  SALE
+  VOID
+  REFUND
+}
+
+enum OrderTransactionStatus {
+  PENDING
+  SUCCESS
+  FAILURE
+  ERROR
+  AWAITING_RESPONSE
+  UNKNOWN
+}
+
+model Order {
+  id                       String                 @id @default(uuid(7))
+  storeId                  String
+  store                    Store                  @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  number                   Int
+  name                     String
+  confirmationNumber       String?
+  statusPageToken          String                 @unique @default(uuid(7))
+  customerId               String?
+  customer                 Customer?              @relation(fields: [customerId], references: [id], onDelete: SetNull)
+  email                    String?
+  phone                    String?
+  customerLocale           String?
+  customerAcceptsMarketing Boolean                @default(false)
+  billingAddressId         String?
+  billingAddress           MailingAddress?        @relation("OrderBillingAddress", fields: [billingAddressId], references: [id], onDelete: SetNull)
+  shippingAddressId        String?
+  shippingAddress          MailingAddress?        @relation("OrderShippingAddress", fields: [shippingAddressId], references: [id], onDelete: SetNull)
+  currencyCode             String                 @db.Char(3)
+  financialStatus          OrderFinancialStatus
+  fulfillmentStatus        OrderFulfillmentStatus @default(UNFULFILLED)
+  test                     Boolean                @default(false)
+  taxesIncluded            Boolean
+  taxExempt                Boolean                @default(false)
+  requiresShipping         Boolean
+  totalLineItemsPrice      Int
+  subtotalPrice            Int
+  totalDiscounts           Int
+  cartDiscountAmount       Int
+  totalShippingPrice       Int
+  totalTax                 Int
+  totalPrice               Int
+  totalWeightGrams         Int                    @default(0)
+  currentSubtotalPrice     Int
+  currentTotalDiscounts    Int
+  currentShippingPrice     Int
+  currentTotalTax          Int
+  currentTotalPrice        Int
+  totalReceived            Int                    @default(0)
+  totalRefunded            Int                    @default(0)
+  totalRefundedShipping    Int                    @default(0)
+  totalCapturable          Int                    @default(0)
+  totalOutstanding         Int
+  netPayment               Int                    @default(0)
+  processedAt              DateTime               @default(now())
+  cancelledAt              DateTime?
+  cancelReason             OrderCancelReason?
+  cancellationStaffNote    String?
+  closedAt                 DateTime?
+  archivedAt               DateTime?
+  note                     String?
+  customAttributes         Json                   @default("[]")
+  tags                     String[]               @default([])
+  sourceName               String                 @default("web")
+  landingSite              String?
+  referringSite            String?
+  clientIp                 String?
+  paymentGatewayNames      String[]               @default([])
+  cartId                   String?                @unique
+  cart                     Cart?                  @relation(fields: [cartId], references: [id], onDelete: SetNull)
+  draftOrderId             String?                @unique
+  draftOrder               DraftOrder?            @relation(fields: [draftOrderId], references: [id], onDelete: SetNull)
+  createdByUserId          String?
+  createdAt                DateTime               @default(now())
+  updatedAt                DateTime               @updatedAt
+
+  lineItems            LineItem[]
+  shippingLines        ShippingLine[]
+  taxLines             TaxLine[]
+  discountApplications DiscountApplication[]
+  discountAllocations  DiscountAllocation[]
+  transactions         OrderTransaction[]
+  fulfillmentOrders    FulfillmentOrder[]
+  fulfillments         Fulfillment[]
+  refunds              Refund[]
+  discountUsages       DiscountUsage[]
+
+  @@unique([storeId, number])
+  @@index([storeId, createdAt(sort: Desc)])
+  @@index([storeId, customerId, createdAt(sort: Desc)])
+  @@index([storeId, financialStatus])
+  @@index([storeId, fulfillmentStatus])
+  @@index([storeId, email])
+  @@index([tags], type: Gin)
+}
+
+model LineItem {
+  id                String          @id @default(uuid(7))
+  storeId           String
+  store             Store           @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  orderId           String
+  order             Order           @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  variantId         String?
+  variant           ProductVariant? @relation(fields: [variantId], references: [id], onDelete: SetNull)
+  productId         String?
+  product           Product?        @relation(fields: [productId], references: [id], onDelete: SetNull)
+  title             String
+  variantTitle      String?
+  name              String
+  sku               String?
+  vendor            String?
+  imageUrl          String?
+  quantity          Int
+  currentQuantity   Int
+  refundedQuantity  Int             @default(0)
+  fulfilledQuantity Int             @default(0)
+  originalUnitPrice Int
+  originalTotal     Int
+  totalDiscount     Int             @default(0)
+  discountedTotal   Int
+  taxable           Boolean         @default(true)
+  requiresShipping  Boolean         @default(true)
+  weightGrams       Int             @default(0)
+  customAttributes  Json            @default("[]")
+  createdAt         DateTime        @default(now())
+
+  taxLines                  TaxLine[]
+  discountAllocations       DiscountAllocation[]
+  fulfillmentLineItems      FulfillmentLineItem[]
+  fulfillmentOrderLineItems FulfillmentOrderLineItem[]
+  refundLineItems           RefundLineItem[]
+
+  @@index([orderId])
+  @@index([storeId, variantId])
+  @@index([storeId, productId])
+}
+
+model TaxLine {
+  id             String        @id @default(uuid(7))
+  storeId        String
+  store          Store         @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  orderId        String
+  order          Order         @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  lineItemId     String?
+  lineItem       LineItem?     @relation(fields: [lineItemId], references: [id], onDelete: Cascade)
+  shippingLineId String?
+  shippingLine   ShippingLine? @relation(fields: [shippingLineId], references: [id], onDelete: Cascade)
+  title          String
+  ratePpm        Int
+  price          Int
+  taxRateId      String?
+
+  @@index([orderId])
+  @@index([lineItemId])
+  @@index([shippingLineId])
+  @@index([storeId])
+}
+
+model ShippingLine {
+  id                     String             @id @default(uuid(7))
+  storeId                String
+  store                  Store              @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  orderId                String
+  order                  Order              @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  title                  String
+  code                   String?
+  source                 String             @default("platform")
+  custom                 Boolean            @default(false)
+  shippingRateHandle     String?
+  deliveryMethodType     DeliveryMethodType @default(SHIPPING)
+  pickupLocationId       String?
+  pickupLocation         Location?          @relation(fields: [pickupLocationId], references: [id], onDelete: SetNull)
+  originalPrice          Int
+  discountedPrice        Int
+  currentDiscountedPrice Int
+
+  taxLines            TaxLine[]
+  discountAllocations DiscountAllocation[]
+  refundShippingLines RefundShippingLine[]
+
+  @@index([orderId])
+  @@index([storeId])
+}
+
+model DiscountApplication {
+  id               String                              @id @default(uuid(7))
+  storeId          String
+  store            Store                               @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  orderId          String
+  order            Order                               @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  index            Int
+  type             DiscountApplicationType
+  discountId       String?
+  discount         Discount?                           @relation(fields: [discountId], references: [id], onDelete: SetNull)
+  title            String?
+  code             String?
+  description      String?
+  discountClass    DiscountClass
+  allocationMethod DiscountApplicationAllocationMethod
+  targetSelection  DiscountApplicationTargetSelection
+  targetType       DiscountApplicationTargetType
+  valueType        PricingValueType
+  percentageBps    Int?
+  amount           Int?
+  totalAllocated   Int
+
+  allocations DiscountAllocation[]
+
+  @@unique([orderId, index])
+  @@index([storeId, discountId])
+}
+
+model DiscountAllocation {
+  id                    String              @id @default(uuid(7))
+  storeId               String
+  store                 Store               @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  orderId               String
+  order                 Order               @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  discountApplicationId String
+  discountApplication   DiscountApplication @relation(fields: [discountApplicationId], references: [id], onDelete: Cascade)
+  lineItemId            String?
+  lineItem              LineItem?           @relation(fields: [lineItemId], references: [id], onDelete: Cascade)
+  shippingLineId        String?
+  shippingLine          ShippingLine?       @relation(fields: [shippingLineId], references: [id], onDelete: Cascade)
+  allocatedAmount       Int
+  refundedAmount        Int                 @default(0)
+
+  @@unique([discountApplicationId, lineItemId])
+  @@unique([discountApplicationId, shippingLineId])
+  @@index([lineItemId])
+  @@index([storeId])
+}
+
+model OrderTransaction {
+  id                         String                 @id @default(uuid(7))
+  storeId                    String
+  store                      Store                  @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  orderId                    String
+  order                      Order                  @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  parentTransactionId        String?
+  parent                     OrderTransaction?      @relation("TransactionChildren", fields: [parentTransactionId], references: [id], onDelete: SetNull)
+  children                   OrderTransaction[]     @relation("TransactionChildren")
+  kind                       OrderTransactionKind
+  status                     OrderTransactionStatus
+  amount                     Int
+  currencyCode               String                 @db.Char(3)
+  gateway                    String
+  formattedGateway           String
+  manualPaymentGateway       Boolean                @default(false)
+  paymentProviderId          String?
+  refundId                   String?
+  refund                     Refund?                @relation(fields: [refundId], references: [id], onDelete: SetNull)
+  stripePaymentIntentId      String?
+  stripeChargeId             String?
+  stripeBalanceTransactionId String?
+  stripeRefundId             String?                @unique
+  paymentDetails             Json?
+  accountNumber              String?
+  authorizationExpiresAt     DateTime?
+  errorCode                  String?
+  message                    String?
+  test                       Boolean                @default(false)
+  processedAt                DateTime               @default(now())
+  createdByUserId            String?
+  createdAt                  DateTime               @default(now())
+
+  @@index([orderId, createdAt])
+  @@index([storeId, kind, status])
+  @@index([stripePaymentIntentId])
+}
+
+// ───────────────────────── Fulfillment ─────────────────────────
+
+enum FulfillmentOrderStatus {
+  OPEN
+  IN_PROGRESS
+  SCHEDULED
+  ON_HOLD
+  INCOMPLETE
+  CLOSED
+  CANCELLED
+}
+
+enum FulfillmentHoldReason {
+  AWAITING_PAYMENT
+  INVENTORY_OUT_OF_STOCK
+  INCORRECT_ADDRESS
+  HIGH_RISK_OF_FRAUD
+  OTHER
+}
+
+enum FulfillmentStatus {
+  SUCCESS
+  CANCELLED
+  ERROR
+  FAILURE
+}
+
+enum FulfillmentDisplayStatus {
+  FULFILLED
+  IN_TRANSIT
+  OUT_FOR_DELIVERY
+  ATTEMPTED_DELIVERY
+  DELIVERED
+  READY_FOR_PICKUP
+  PICKED_UP
+  FAILURE
+  CANCELED
+}
+
+enum FulfillmentEventStatus {
+  CONFIRMED
+  IN_TRANSIT
+  OUT_FOR_DELIVERY
+  ATTEMPTED_DELIVERY
+  DELIVERED
+  READY_FOR_PICKUP
+  PICKED_UP
+  FAILURE
+}
+
+model FulfillmentOrder {
+  id                 String                 @id @default(uuid(7))
+  storeId            String
+  store              Store                  @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  orderId            String
+  order              Order                  @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  status             FulfillmentOrderStatus @default(OPEN)
+  assignedLocationId String
+  assignedLocation   Location               @relation(fields: [assignedLocationId], references: [id])
+  destinationId      String?
+  destination        MailingAddress?        @relation(fields: [destinationId], references: [id], onDelete: SetNull)
+  deliveryMethodType DeliveryMethodType     @default(SHIPPING)
+  deliveryMethodName String?
+  fulfillAt          DateTime?
+  createdAt          DateTime               @default(now())
+  updatedAt          DateTime               @updatedAt
+
+  lineItems    FulfillmentOrderLineItem[]
+  holds        FulfillmentHold[]
+  fulfillments Fulfillment[]
+
+  @@index([orderId])
+  @@index([storeId, status])
+}
+
+model FulfillmentOrderLineItem {
+  id                 String           @id @default(uuid(7))
+  storeId            String
+  store              Store            @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  fulfillmentOrderId String
+  fulfillmentOrder   FulfillmentOrder @relation(fields: [fulfillmentOrderId], references: [id], onDelete: Cascade)
+  lineItemId         String
+  lineItem           LineItem         @relation(fields: [lineItemId], references: [id], onDelete: Cascade)
+  inventoryItemId    String?
+  inventoryItem      InventoryItem?   @relation(fields: [inventoryItemId], references: [id], onDelete: SetNull)
+  totalQuantity      Int
+  remainingQuantity  Int
+
+  @@unique([fulfillmentOrderId, lineItemId])
+  @@index([storeId])
+}
+
+model FulfillmentHold {
+  id                 String                @id @default(uuid(7))
+  storeId            String
+  store              Store                 @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  fulfillmentOrderId String
+  fulfillmentOrder   FulfillmentOrder      @relation(fields: [fulfillmentOrderId], references: [id], onDelete: Cascade)
+  reason             FulfillmentHoldReason
+  reasonNotes        String?
+  releasedAt         DateTime?
+  createdAt          DateTime              @default(now())
+
+  @@index([fulfillmentOrderId, releasedAt])
+  @@index([storeId])
+}
+
+model Fulfillment {
+  id                 String                   @id @default(uuid(7))
+  storeId            String
+  store              Store                    @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  orderId            String
+  order              Order                    @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  fulfillmentOrderId String
+  fulfillmentOrder   FulfillmentOrder         @relation(fields: [fulfillmentOrderId], references: [id], onDelete: Cascade)
+  locationId         String
+  location           Location                 @relation(fields: [locationId], references: [id])
+  name               String
+  status             FulfillmentStatus        @default(SUCCESS)
+  displayStatus      FulfillmentDisplayStatus @default(FULFILLED)
+  notifyCustomer     Boolean                  @default(true)
+  totalQuantity      Int
+  deliveredAt        DateTime?
+  createdByUserId    String?
+  createdAt          DateTime                 @default(now())
+  updatedAt          DateTime                 @updatedAt
+
+  lineItems    FulfillmentLineItem[]
+  trackingInfo FulfillmentTrackingInfo[]
+  events       FulfillmentEvent[]
+
+  @@index([orderId])
+  @@index([storeId, createdAt(sort: Desc)])
+}
+
+model FulfillmentLineItem {
+  id            String      @id @default(uuid(7))
+  storeId       String
+  store         Store       @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  fulfillmentId String
+  fulfillment   Fulfillment @relation(fields: [fulfillmentId], references: [id], onDelete: Cascade)
+  lineItemId    String
+  lineItem      LineItem    @relation(fields: [lineItemId], references: [id], onDelete: Cascade)
+  quantity      Int
+
+  @@unique([fulfillmentId, lineItemId])
+  @@index([storeId])
+}
+
+model FulfillmentTrackingInfo {
+  id            String      @id @default(uuid(7))
+  storeId       String
+  store         Store       @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  fulfillmentId String
+  fulfillment   Fulfillment @relation(fields: [fulfillmentId], references: [id], onDelete: Cascade)
+  company       String?
+  number        String?
+  url           String?
+
+  @@index([fulfillmentId])
+  @@index([storeId])
+}
+
+model FulfillmentEvent {
+  id            String                 @id @default(uuid(7))
+  storeId       String
+  store         Store                  @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  fulfillmentId String
+  fulfillment   Fulfillment            @relation(fields: [fulfillmentId], references: [id], onDelete: Cascade)
+  status        FulfillmentEventStatus
+  happenedAt    DateTime               @default(now())
+  message       String?
+  city          String?
+  country       String?
+  createdAt     DateTime               @default(now())
+
+  @@index([fulfillmentId, happenedAt])
+  @@index([storeId])
+}
+
+// ───────────────────────── Refunds ─────────────────────────
+
+enum RefundLineItemRestockType {
+  CANCEL
+  RETURN
+  NO_RESTOCK
+}
+
+enum OrderAdjustmentKind {
+  REFUND_DISCREPANCY
+  SHIPPING_REFUND
+}
+
+model Refund {
+  id              String    @id @default(uuid(7))
+  storeId         String
+  store           Store     @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  orderId         String
+  order           Order     @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  note            String?
+  notifyCustomer  Boolean   @default(true)
+  totalRefunded   Int       @default(0)
+  processedAt     DateTime?
+  createdByUserId String?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  lineItems     RefundLineItem[]
+  shippingLines RefundShippingLine[]
+  adjustments   OrderAdjustment[]
+  transactions  OrderTransaction[]
+
+  @@index([orderId])
+  @@index([storeId, createdAt(sort: Desc)])
+}
+
+model RefundLineItem {
+  id          String                    @id @default(uuid(7))
+  storeId     String
+  store       Store                     @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  refundId    String
+  refund      Refund                    @relation(fields: [refundId], references: [id], onDelete: Cascade)
+  lineItemId  String
+  lineItem    LineItem                  @relation(fields: [lineItemId], references: [id], onDelete: Cascade)
+  quantity    Int
+  restockType RefundLineItemRestockType
+  restocked   Boolean                   @default(false)
+  locationId  String?
+  location    Location?                 @relation(fields: [locationId], references: [id], onDelete: SetNull)
+  price       Int
+  subtotal    Int
+  totalTax    Int
+
+  @@unique([refundId, lineItemId])
+  @@index([storeId])
+}
+
+model RefundShippingLine {
+  id             String       @id @default(uuid(7))
+  storeId        String
+  store          Store        @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  refundId       String
+  refund         Refund       @relation(fields: [refundId], references: [id], onDelete: Cascade)
+  shippingLineId String
+  shippingLine   ShippingLine @relation(fields: [shippingLineId], references: [id], onDelete: Cascade)
+  subtotalAmount Int
+  taxAmount      Int
+
+  @@unique([refundId, shippingLineId])
+  @@index([storeId])
+}
+
+model OrderAdjustment {
+  id        String              @id @default(uuid(7))
+  storeId   String
+  store     Store               @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  refundId  String
+  refund    Refund              @relation(fields: [refundId], references: [id], onDelete: Cascade)
+  kind      OrderAdjustmentKind
+  amount    Int
+  taxAmount Int                 @default(0)
+  reason    String?
+  createdAt DateTime            @default(now())
+
+  @@index([refundId])
+  @@index([storeId])
+}
+
+// ───────────────────────── Draft orders ─────────────────────────
+
+enum DraftOrderStatus {
+  OPEN
+  INVOICE_SENT
+  COMPLETED
+}
+
+model DraftOrder {
+  id                       String            @id @default(uuid(7))
+  storeId                  String
+  store                    Store             @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  number                   Int
+  name                     String
+  status                   DraftOrderStatus  @default(OPEN)
+  customerId               String?
+  customer                 Customer?         @relation(fields: [customerId], references: [id], onDelete: SetNull)
+  email                    String?
+  phone                    String?
+  note                     String?
+  tags                     String[]          @default([])
+  billingAddressId         String?
+  billingAddress           MailingAddress?   @relation("DraftOrderBillingAddress", fields: [billingAddressId], references: [id], onDelete: SetNull)
+  shippingAddressId        String?
+  shippingAddress          MailingAddress?   @relation("DraftOrderShippingAddress", fields: [shippingAddressId], references: [id], onDelete: SetNull)
+  taxExempt                Boolean           @default(false)
+  appliedDiscountTitle     String?
+  appliedDiscountValueType PricingValueType?
+  appliedDiscountValue     Int?
+  shippingLineTitle        String?
+  shippingLinePrice        Int?
+  currencyCode             String            @db.Char(3)
+  invoiceToken             String            @unique @default(uuid(7))
+  invoiceSentAt            DateTime?
+  reserveInventoryUntil    DateTime?
+  completedAt              DateTime?
+  createdByUserId          String?
+  createdAt                DateTime          @default(now())
+  updatedAt                DateTime          @updatedAt
+
+  lineItems    DraftOrderLineItem[]
+  order        Order?
+  reservations InventoryReservation[]
+  carts        Cart[]
+
+  @@unique([storeId, number])
+  @@index([storeId, status, updatedAt(sort: Desc)])
+}
+
+model DraftOrderLineItem {
+  id                       String            @id @default(uuid(7))
+  storeId                  String
+  store                    Store             @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  draftOrderId             String
+  draftOrder               DraftOrder        @relation(fields: [draftOrderId], references: [id], onDelete: Cascade)
+  variantId                String?
+  variant                  ProductVariant?   @relation(fields: [variantId], references: [id], onDelete: SetNull)
+  custom                   Boolean           @default(false)
+  title                    String
+  variantTitle             String?
+  sku                      String?
+  quantity                 Int
+  originalUnitPrice        Int
+  appliedDiscountTitle     String?
+  appliedDiscountValueType PricingValueType?
+  appliedDiscountValue     Int?
+  taxable                  Boolean           @default(true)
+  requiresShipping         Boolean           @default(true)
+  weightGrams              Int               @default(0)
+  position                 Int               @default(0)
+
+  @@index([draftOrderId])
+  @@index([storeId])
+}
+
+// ───────────────────────── Discounts ─────────────────────────
+
+enum DiscountMethod {
+  CODE
+  AUTOMATIC
+}
+
+enum DiscountType {
+  BASIC
+  BXGY
+  FREE_SHIPPING
+}
+
+enum DiscountItemsType {
+  ALL
+  PRODUCTS
+  COLLECTIONS
+}
+
+enum DiscountCustomerSelectionType {
+  ALL
+  CUSTOMERS
+}
+
+enum DiscountMinimumRequirementType {
+  NONE
+  SUBTOTAL
+  QUANTITY
+}
+
+enum DiscountCustomerBuysValueType {
+  QUANTITY
+  PURCHASE_AMOUNT
+}
+
+enum DiscountDestinationSelectionType {
+  ALL
+  COUNTRIES
+}
+
+enum DiscountItemRole {
+  CUSTOMER_GETS
+  CUSTOMER_BUYS
+}
+
+model Discount {
+  id                            String                           @id @default(uuid(7))
+  storeId                       String
+  store                         Store                            @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  title                         String
+  method                        DiscountMethod
+  type                          DiscountType
+  discountClass                 DiscountClass
+  startsAt                      DateTime                         @default(now())
+  endsAt                        DateTime?
+  usageLimit                    Int?
+  usageCount                    Int                              @default(0)
+  appliesOncePerCustomer        Boolean                          @default(false)
+  usesPerOrderLimit             Int?
+  combinesWithOrderDiscounts    Boolean                          @default(false)
+  combinesWithProductDiscounts  Boolean                          @default(false)
+  combinesWithShippingDiscounts Boolean                          @default(false)
+  customerSelectionType         DiscountCustomerSelectionType    @default(ALL)
+  minimumRequirementType        DiscountMinimumRequirementType   @default(NONE)
+  minimumSubtotal               Int?
+  minimumQuantity               Int?
+  customerGetsItemsType         DiscountItemsType                @default(ALL)
+  valueType                     PricingValueType?
+  percentageBps                 Int?
+  amount                        Int?
+  appliesOnEachItem             Boolean                          @default(false)
+  customerGetsQuantity          Int?
+  customerBuysItemsType         DiscountItemsType?
+  customerBuysValueType         DiscountCustomerBuysValueType?
+  customerBuysQuantity          Int?
+  customerBuysAmount            Int?
+  maximumShippingPrice          Int?
+  destinationSelectionType      DiscountDestinationSelectionType @default(ALL)
+  destinationCountryCodes       String[]                         @default([])
+  totalSales                    Int                              @default(0)
+  createdAt                     DateTime                         @default(now())
+  updatedAt                     DateTime                         @updatedAt
+
+  codes        DiscountRedeemCode[]
+  items        DiscountItem[]
+  customers    DiscountCustomer[]
+  usages       DiscountUsage[]
+  applications DiscountApplication[]
+
+  @@index([storeId, method, startsAt, endsAt])
+  @@index([storeId, updatedAt(sort: Desc)])
+}
+
+model DiscountRedeemCode {
+  id             String          @id @default(uuid(7))
+  storeId        String
+  store          Store           @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  discountId     String
+  discount       Discount        @relation(fields: [discountId], references: [id], onDelete: Cascade)
+  code           String
+  codeNormalized String
+  usageCount     Int             @default(0)
+  createdAt      DateTime        @default(now())
+  usages         DiscountUsage[]
+
+  @@unique([storeId, codeNormalized])
+  @@index([discountId])
+}
+
+model DiscountItem {
+  id           String           @id @default(uuid(7))
+  storeId      String
+  store        Store            @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  discountId   String
+  discount     Discount         @relation(fields: [discountId], references: [id], onDelete: Cascade)
+  role         DiscountItemRole
+  productId    String?
+  product      Product?         @relation(fields: [productId], references: [id], onDelete: Cascade)
+  variantId    String?
+  variant      ProductVariant?  @relation(fields: [variantId], references: [id], onDelete: Cascade)
+  collectionId String?
+  collection   Collection?      @relation(fields: [collectionId], references: [id], onDelete: Cascade)
+
+  @@unique([discountId, role, productId])
+  @@unique([discountId, role, variantId])
+  @@unique([discountId, role, collectionId])
+  @@index([productId])
+  @@index([variantId])
+  @@index([collectionId])
+  @@index([storeId])
+}
+
+model DiscountCustomer {
+  storeId    String
+  store      Store    @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  discountId String
+  discount   Discount @relation(fields: [discountId], references: [id], onDelete: Cascade)
+  customerId String
+  customer   Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
+
+  @@id([discountId, customerId])
+  @@index([customerId])
+  @@index([storeId])
+}
+
+model DiscountUsage {
+  id           String              @id @default(uuid(7))
+  storeId      String
+  store        Store               @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  discountId   String
+  discount     Discount            @relation(fields: [discountId], references: [id], onDelete: Cascade)
+  redeemCodeId String?
+  redeemCode   DiscountRedeemCode? @relation(fields: [redeemCodeId], references: [id], onDelete: SetNull)
+  orderId      String
+  order        Order               @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  customerId   String?
+  customer     Customer?           @relation(fields: [customerId], references: [id], onDelete: SetNull)
+  email        String?
+  createdAt    DateTime            @default(now())
+
+  @@unique([discountId, orderId])
+  @@index([discountId, customerId])
+  @@index([discountId, email])
+  @@index([storeId])
+}
+
+// ───────────────────────── Shipping & delivery ─────────────────────────
+
+enum DeliveryConditionField {
+  TOTAL_PRICE
+  TOTAL_WEIGHT
+}
+
+enum DeliveryConditionOperator {
+  GREATER_THAN_OR_EQUAL_TO
+  LESS_THAN_OR_EQUAL_TO
+}
+
+model DeliveryProfile {
+  id             String                  @id @default(uuid(7))
+  storeId        String
+  store          Store                   @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  name           String
+  isDefault      Boolean                 @default(false)
+  createdAt      DateTime                @default(now())
+  updatedAt      DateTime                @updatedAt
+  locationGroups DeliveryLocationGroup[]
+  variants       ProductVariant[]
+
+  @@unique([storeId, name])
+}
+
+model DeliveryLocationGroup {
+  id        String                          @id @default(uuid(7))
+  storeId   String
+  store     Store                           @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  profileId String
+  profile   DeliveryProfile                 @relation(fields: [profileId], references: [id], onDelete: Cascade)
+  createdAt DateTime                        @default(now())
+  locations DeliveryLocationGroupLocation[]
+  zones     DeliveryZone[]
+
+  @@index([profileId])
+  @@index([storeId])
+}
+
+model DeliveryLocationGroupLocation {
+  storeId    String
+  store      Store                 @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  groupId    String
+  group      DeliveryLocationGroup @relation(fields: [groupId], references: [id], onDelete: Cascade)
+  locationId String
+  location   Location              @relation(fields: [locationId], references: [id], onDelete: Cascade)
+  profileId  String
+
+  @@id([groupId, locationId])
+  @@unique([profileId, locationId])
+  @@index([storeId])
+}
+
+model DeliveryZone {
+  id                String                     @id @default(uuid(7))
+  storeId           String
+  store             Store                      @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  locationGroupId   String
+  locationGroup     DeliveryLocationGroup      @relation(fields: [locationGroupId], references: [id], onDelete: Cascade)
+  name              String
+  position          Int                        @default(0)
+  countries         DeliveryZoneCountry[]
+  methodDefinitions DeliveryMethodDefinition[]
+
+  @@index([locationGroupId])
+  @@index([storeId])
+}
+
+model DeliveryZoneCountry {
+  id            String       @id @default(uuid(7))
+  storeId       String
+  store         Store        @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  zoneId        String
+  zone          DeliveryZone @relation(fields: [zoneId], references: [id], onDelete: Cascade)
+  countryCode   String?      @db.Char(2)
+  restOfWorld   Boolean      @default(false)
+  provinceCodes String[]     @default([])
+
+  @@unique([zoneId, countryCode])
+  @@index([storeId])
+}
+
+model DeliveryMethodDefinition {
+  id          String              @id @default(uuid(7))
+  storeId     String
+  store       Store               @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  zoneId      String
+  zone        DeliveryZone        @relation(fields: [zoneId], references: [id], onDelete: Cascade)
+  name        String
+  description String?
+  active      Boolean             @default(true)
+  price       Int
+  position    Int                 @default(0)
+  createdAt   DateTime            @default(now())
+  updatedAt   DateTime            @updatedAt
+  conditions  DeliveryCondition[]
+
+  @@index([zoneId, active, position])
+  @@index([storeId])
+}
+
+model DeliveryCondition {
+  id                  String                    @id @default(uuid(7))
+  storeId             String
+  store               Store                     @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  methodDefinitionId  String
+  methodDefinition    DeliveryMethodDefinition  @relation(fields: [methodDefinitionId], references: [id], onDelete: Cascade)
+  field               DeliveryConditionField
+  operator            DeliveryConditionOperator
+  criteriaAmount      Int?
+  criteriaWeightGrams Int?
+
+  @@index([methodDefinitionId])
+  @@index([storeId])
+}
+
+// ───────────────────────── Taxes ─────────────────────────
+
+model TaxRate {
+  id           String   @id @default(uuid(7))
+  storeId      String
+  store        Store    @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  countryCode  String   @db.Char(2)
+  provinceCode String?
+  title        String
+  ratePpm      Int
+  position     Int      @default(0)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  @@unique([storeId, countryCode, provinceCode, title])
+  @@index([storeId, countryCode, provinceCode])
+}
+
+model TaxOverride {
+  id           String      @id @default(uuid(7))
+  storeId      String
+  store        Store       @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  collectionId String?
+  collection   Collection? @relation(fields: [collectionId], references: [id], onDelete: Cascade)
+  isShipping   Boolean     @default(false)
+  countryCode  String      @db.Char(2)
+  provinceCode String?
+  ratePpm      Int
+
+  @@index([storeId, countryCode, provinceCode])
+  @@index([collectionId])
+}
+
 // ───────────────────────── BETTER AUTH (generated) ─────────────────────────
 
 model User {
@@ -919,6 +2269,8 @@ model User {
   accounts      Account[]
   members       Member[]
   invitations   Invitation[]
+
+  customers Customer[]
 
   @@unique([email])
   @@map("user")
