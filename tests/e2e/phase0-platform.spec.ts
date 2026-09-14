@@ -1,4 +1,5 @@
 import { expect, test } from "@playwright/test";
+import { storefrontUrl } from "./urls";
 
 /**
  * Phase 0 "done when": sign up, create two stores, switch between them in the admin,
@@ -54,7 +55,7 @@ test("sign up, create two stores, switch, open storefronts", async ({ page }) =>
 
   // Each subdomain renders its own storefront (public, no session needed)
   for (const store of [storeA, storeB]) {
-    await page.goto(`http://${store.handle}.localhost:3000/`);
+    await page.goto(`${storefrontUrl(store.handle)}/`);
     // new stores get the default theme; its header links the store name to the home page
     await expect(page.getByRole("banner").getByRole("link", { name: store.name })).toBeVisible();
   }

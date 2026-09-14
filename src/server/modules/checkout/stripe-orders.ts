@@ -6,7 +6,7 @@ import { getStripe } from "@/server/payments/stripe";
 import { releaseCartReservations } from "@/server/modules/inventory/reservations";
 import { afterOrderPlaced, placeOrder } from "@/server/modules/orders/place";
 import { logOrderEvent } from "@/server/modules/orders/core";
-import { recomputeOrder } from "@/server/modules/orders/operations";
+import { recomputeOrder, settleRefundTotal } from "@/server/modules/orders/operations";
 import { parseSnapshot, snapshotToOrder } from "./snapshot";
 
 /**
@@ -50,11 +50,19 @@ export async function convertStripePayment(pi: Stripe.PaymentIntent): Promise<Co
     const locked = await tx.$queryRaw<{ id: string }[]>`SELECT "id" FROM "Cart" WHERE "id" = ${cartId} AND "storeId" = ${storeId} FOR UPDATE`;
     if (!locked[0]) throw new Error(`Cart ${cartId} not found for PaymentIntent ${pi.id}`);
     const cart = await tx.cart.findUniqueOrThrow({ where: { id: cartId }, include: { order: { select: { id: true, statusPageToken: true } } } });
-    if (cart.stripePaymentIntentId !== pi.id) throw new Error(`PaymentIntent ${pi.id} does not match cart ${cartId}`);
+    // Money that Stripe took is never dropped. A payment on an intent the cart has since replaced still
+    // becomes the order (flagged below), and a payment for a checkout that already became an order is
+    // recorded on that order and flagged so the merchant can refund the duplicate.
+    const replacedIntent = cart.stripePaymentIntentId !== pi.id;
 
     if (cart.order) {
-      // replay: record a later capture of an authorization if we have not seen it yet
-      await recordCaptureIfNew(tx, storeId, cart.order.id, pi, charge);
+      const known = await tx.orderTransaction.findFirst({ where: { orderId: cart.order.id, stripePaymentIntentId: pi.id }, select: { id: true } });
+      if (known) {
+        // replay: record a later capture of an authorization if we have not seen it yet
+        await recordCaptureIfNew(tx, storeId, cart.order.id, pi, charge);
+      } else {
+        await recordExtraPayment(tx, storeId, cart.order.id, pi, charge, card);
+      }
       return { orderId: cart.order.id, statusPageToken: cart.order.statusPageToken, created: false };
     }
 
@@ -84,7 +92,7 @@ export async function convertStripePayment(pi: Stripe.PaymentIntent): Promise<Co
       landingSite: cart.landingSite,
       referringSite: cart.referringSite,
     });
-    if (cart.pricingHash !== pi.metadata.pricingHash) {
+    if (replacedIntent || cart.pricingHash !== pi.metadata.pricingHash) {
       await logOrderEvent(tx, storeId, placed.orderId, "attention", "The card payment was made for an earlier version of this checkout. Check the items and total against the payment.", { critical: true });
     }
     await tx.cart.update({ where: { id: cartId }, data: { stripePaymentIntentStatus: pi.status } });
@@ -97,8 +105,31 @@ export async function convertStripePayment(pi: Stripe.PaymentIntent): Promise<Co
 
 type Tx = Parameters<Parameters<typeof db.$transaction>[0]>[0];
 
+/** A second payment for a checkout that is already an order: keep the money on record and flag it. */
+async function recordExtraPayment(tx: Tx, storeId: string, orderId: string, pi: Stripe.PaymentIntent, charge: Stripe.Charge | null, card: ReturnType<typeof describeCard>) {
+  await lockOrderRow(tx, orderId);
+  const order = await tx.order.findUniqueOrThrow({ where: { id: orderId }, select: { currencyCode: true } });
+  const authorized = pi.status === "requires_capture";
+  const amount = authorized ? pi.amount_capturable || pi.amount : pi.amount_received || pi.amount;
+  await tx.orderTransaction.create({
+    data: {
+      storeId, orderId, kind: authorized ? "AUTHORIZATION" : "SALE", status: "SUCCESS", amount, currencyCode: order.currencyCode, gateway: "stripe", formattedGateway: card.formattedGateway,
+      stripePaymentIntentId: pi.id, stripeChargeId: charge?.id ?? null, paymentDetails: card.details ?? undefined, accountNumber: card.accountNumber, test: !pi.livemode,
+      authorizationExpiresAt: authorized ? new Date((pi.created + AUTHORIZATION_DAYS * 86_400) * 1000) : null,
+    },
+  });
+  await logOrderEvent(tx, storeId, orderId, "attention", `The buyer also paid ${formatMoney(amount, order.currencyCode)} by card (${card.formattedGateway}) for this order. Refund or void the duplicate payment.`, { critical: true });
+  await recomputeOrder(tx, orderId);
+}
+
+/** Lock order: Cart → Order everywhere, so the admin's capture (Order only) and this can't interleave. */
+async function lockOrderRow(tx: Tx, orderId: string) {
+  await tx.$queryRaw`SELECT "id" FROM "Order" WHERE "id" = ${orderId} FOR UPDATE`;
+}
+
 async function recordCaptureIfNew(tx: Tx, storeId: string, orderId: string, pi: Stripe.PaymentIntent, charge: Stripe.Charge | null) {
   if (pi.status !== "succeeded" || pi.capture_method !== "manual") return;
+  await lockOrderRow(tx, orderId);
   const txns = await tx.orderTransaction.findMany({ where: { orderId, stripePaymentIntentId: pi.id } });
   const auth = txns.find((t) => t.kind === "AUTHORIZATION" && t.status === "SUCCESS");
   if (!auth) return;
@@ -115,31 +146,59 @@ async function recordCaptureIfNew(tx: Tx, storeId: string, orderId: string, pi: 
 
 async function cartForIntent(pi: Stripe.PaymentIntent) {
   const cartId = pi.metadata?.cartId;
-  if (!cartId) return null;
-  return db.cart.findFirst({ where: { id: cartId, stripePaymentIntentId: pi.id }, include: { order: { select: { id: true } } } });
+  const storeId = pi.metadata?.storeId;
+  if (!cartId || !storeId) return null;
+  return db.cart.findFirst({ where: { id: cartId, storeId }, include: { order: { select: { id: true } } } });
 }
 
 /** A refund created or updated in Stripe: settle our pending refund transaction, or record one made in the Stripe dashboard. */
 async function syncRefund(refund: Stripe.Refund) {
   const status = refund.status === "succeeded" ? "SUCCESS" : refund.status === "failed" || refund.status === "canceled" ? "FAILURE" : "PENDING";
-  const known = await db.orderTransaction.findUnique({ where: { stripeRefundId: refund.id } });
+  const known = await db.orderTransaction.findUnique({ where: { stripeRefundId: refund.id }, select: { orderId: true } });
   if (known) {
-    if (known.status === status) return { orderId: known.orderId };
     await db.$transaction(async (tx) => {
-      await tx.orderTransaction.update({ where: { id: known.id }, data: { status } });
-      if (known.refundId && status === "SUCCESS" && known.status !== "SUCCESS") await tx.refund.update({ where: { id: known.refundId }, data: { totalRefunded: { increment: known.amount } } });
-      if (status === "FAILURE") await logOrderEvent(tx, known.storeId, known.orderId, "refund_failed", `A card refund of ${formatMoney(known.amount, known.currencyCode)} failed in Stripe`, { critical: true });
-      await recomputeOrder(tx, known.orderId);
+      await lockOrderRow(tx, known.orderId);
+      // re-read under the lock: refund.updated and charge.refunded can arrive together
+      const row = await tx.orderTransaction.findUniqueOrThrow({ where: { stripeRefundId: refund.id } });
+      if (row.status === status || row.status === "SUCCESS" || row.status === "FAILURE") return;
+      await tx.orderTransaction.update({ where: { id: row.id }, data: { status } });
+      if (row.refundId) await settleRefundTotal(tx, row.refundId);
+      if (status === "FAILURE") await logOrderEvent(tx, row.storeId, row.orderId, "refund_failed", `A card refund of ${formatMoney(row.amount, row.currencyCode)} failed in Stripe`, { critical: true });
+      await recomputeOrder(tx, row.orderId);
     }, TX_OPTIONS);
     return { orderId: known.orderId };
   }
-  // refunds created by our admin carry metadata.refundId and are recorded before Stripe answers
-  if (refund.metadata?.refundId) return { orderId: refund.metadata.orderId ?? null };
   const piId = typeof refund.payment_intent === "string" ? refund.payment_intent : refund.payment_intent?.id;
+  // refunds created by our admin carry metadata.refundId; the admin request may have died before it
+  // stored Stripe's refund id, so match the row it created and let Stripe settle it
+  const meta = refund.metadata ?? {};
+  if (meta.refundId) {
+    const refundId = meta.refundId;
+    const parentFilter = meta.parentTransactionId ? { parentTransactionId: meta.parentTransactionId } : {};
+    const row = await db.orderTransaction.findFirst({
+      where: { refundId, kind: "REFUND", stripeRefundId: null, stripePaymentIntentId: piId ?? undefined, ...parentFilter },
+      select: { orderId: true },
+    });
+    if (!row) return { orderId: meta.orderId ?? null };
+    await db.$transaction(async (tx) => {
+      await lockOrderRow(tx, row.orderId);
+      const pending = await tx.orderTransaction.findFirst({
+        where: { refundId, kind: "REFUND", stripeRefundId: null, stripePaymentIntentId: piId ?? undefined, ...parentFilter },
+      });
+      if (!pending) return;
+      await tx.orderTransaction.update({ where: { id: pending.id }, data: { stripeRefundId: refund.id, status, errorCode: status === "FAILURE" ? pending.errorCode : null, message: status === "FAILURE" ? pending.message : null } });
+      await settleRefundTotal(tx, refundId);
+      await recomputeOrder(tx, row.orderId);
+    }, TX_OPTIONS);
+    return { orderId: row.orderId };
+  }
   if (!piId || status !== "SUCCESS") return { orderId: null };
   const parent = await db.orderTransaction.findFirst({ where: { stripePaymentIntentId: piId, kind: { in: ["SALE", "CAPTURE"] }, status: "SUCCESS" }, orderBy: { createdAt: "asc" } });
   if (!parent) return { orderId: null };
   await db.$transaction(async (tx) => {
+    await lockOrderRow(tx, parent.orderId);
+    // a refund made in the Stripe dashboard: record it once (stripeRefundId is unique)
+    if (await tx.orderTransaction.findUnique({ where: { stripeRefundId: refund.id }, select: { id: true } })) return;
     await tx.orderTransaction.create({
       data: { storeId: parent.storeId, orderId: parent.orderId, kind: "REFUND", status: "SUCCESS", amount: refund.amount, currencyCode: parent.currencyCode, gateway: "stripe", formattedGateway: parent.formattedGateway, parentTransactionId: parent.id, stripePaymentIntentId: piId, stripeRefundId: refund.id, test: parent.test },
     });
@@ -167,8 +226,9 @@ export async function handleStripeEvent(event: Stripe.Event): Promise<WebhookOut
     case "payment_intent.payment_failed": {
       const pi = event.data.object;
       const cart = await cartForIntent(pi);
-      if (!cart || cart.order) return { status: "IGNORED" };
-      await db.$transaction((tx) => releaseCartReservations(tx, cart.storeId, cart.id), TX_OPTIONS);
+      if (!cart || cart.order || cart.stripePaymentIntentId !== pi.id) return { status: "IGNORED" };
+      // the intent returns to requires_payment_method and can still be paid with another card: the stock
+      // hold stays until it expires, the checkout changes or the intent is cancelled
       await db.cart.update({ where: { id: cart.id }, data: { stripePaymentIntentStatus: pi.status } });
       return { status: "PROCESSED", storeId: cart.storeId };
     }
@@ -177,12 +237,17 @@ export async function handleStripeEvent(event: Stripe.Event): Promise<WebhookOut
       const cart = await cartForIntent(pi);
       if (!cart) return { status: "IGNORED" };
       if (!cart.order) {
+        // an intent the checkout replaced (cancelled on a cart change) must not release the new intent's hold
+        if (cart.stripePaymentIntentId !== pi.id) return { status: "IGNORED", note: "a replaced intent" };
         await db.$transaction((tx) => releaseCartReservations(tx, cart.storeId, cart.id), TX_OPTIONS);
         await db.cart.update({ where: { id: cart.id }, data: { stripePaymentIntentStatus: pi.status } });
         return { status: "PROCESSED", storeId: cart.storeId };
       }
-      // an authorization that lapsed or was voided in Stripe
+      // an authorization that lapsed or was voided in Stripe; an intent that never paid this order
+      // (replaced by a newer one before payment) has nothing to record
       const orderId = cart.order.id;
+      const paidThisOrder = await db.orderTransaction.count({ where: { orderId, stripePaymentIntentId: pi.id } });
+      if (!paidThisOrder) return { status: "IGNORED", note: "the intent never paid this order" };
       await db.$transaction(async (tx) => {
         const txns = await tx.orderTransaction.findMany({ where: { orderId, stripePaymentIntentId: pi.id } });
         const auth = txns.find((t) => t.kind === "AUTHORIZATION" && t.status === "SUCCESS");

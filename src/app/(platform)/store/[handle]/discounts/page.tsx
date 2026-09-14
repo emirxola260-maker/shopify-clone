@@ -94,7 +94,8 @@ export default suspended(async function DiscountsPage({ params, searchParams }: 
 
   return (
     <AdminPage title="Discounts" actions={<CreateDiscountButton handle={handle} />}>
-      <DiscountsIndex handle={handle} rows={rows} tab={tab ?? "all"} q={q ?? ""} />
+      {/* keyed by the URL filters so the search box follows back/forward navigation */}
+      <DiscountsIndex key={`${tab ?? "all"}|${q ?? ""}`} handle={handle} rows={rows} tab={tab ?? "all"} q={q ?? ""} />
     </AdminPage>
   );
 });

@@ -5,29 +5,38 @@
  * checkoutStartedAt two hours ago and one CartLine for one of the store's variants.
  *
  *   pnpm exec tsx --conditions=react-server tests/support/abandoned-cart-fixture.ts '{"handle":"demo","email":"shopper@example.com"}'
- *   → {"cartId":"…","recoveryToken":"…","email":"…","productTitle":"…","quantity":2,"totalAmount":1234}
+ *   → {"cartId":"…","recoveryToken":"…","email":"…","productTitle":"…","variantTitle":"…","unitPrice":1234,"quantity":2,"shipping":500,"totalAmount":2968}
  *
  * Inspect one afterwards (recovery state + queued recovery emails):
  *
  *   pnpm exec tsx --conditions=react-server tests/support/abandoned-cart-fixture.ts '{"inspect":"<cartId>"}'
- *   → {"recoveryEmailState":"SENT","recoveryEmailSentAt":"…","emailJobs":1}
+ *   → {"status":"ACTIVE","recoveryEmailState":"SENT","recoveryEmailSentAt":"…","emailJobs":1}
+ *
+ * Expire one (the shopper's checkout timed out while staff had it open):
+ *
+ *   pnpm exec tsx --conditions=react-server tests/support/abandoned-cart-fixture.ts '{"expire":"<cartId>"}'
+ *   → {"status":"EXPIRED"}
  *
  * Prints exactly one JSON line on stdout.
  */
 import { config as loadEnv } from "dotenv";
 loadEnv({ path: [".env.local", ".env"], quiet: true });
 
-type Args = { handle?: string; email?: string; quantity?: number; firstName?: string; lastName?: string; inspect?: string };
+type Args = { handle?: string; email?: string; quantity?: number; firstName?: string; lastName?: string; inspect?: string; expire?: string };
 
 async function main() {
   const args = JSON.parse(process.argv[2] ?? "{}") as Args;
   const { db } = await import("../../src/server/db");
+  const print = (value: unknown) => process.stdout.write(`${JSON.stringify(value)}\n`);
   try {
     if (args.inspect) {
-      const cart = await db.cart.findUniqueOrThrow({ where: { id: args.inspect }, select: { recoveryEmailState: true, recoveryEmailSentAt: true } });
+      const cart = await db.cart.findUniqueOrThrow({ where: { id: args.inspect }, select: { status: true, recoveryEmailState: true, recoveryEmailSentAt: true } });
       const emailJobs = await db.job.count({ where: { type: "SEND_EMAIL", payload: { path: ["cartId"], equals: args.inspect } } });
-      process.stdout.write(`${JSON.stringify({ ...cart, emailJobs })}\n`);
-      return;
+      return print({ ...cart, emailJobs });
+    }
+    if (args.expire) {
+      const cart = await db.cart.update({ where: { id: args.expire }, data: { status: "EXPIRED", expiresAt: new Date() }, select: { status: true } });
+      return print(cart);
     }
 
     const handle = args.handle ?? "demo";
@@ -57,7 +66,8 @@ async function main() {
         zip: "97205",
       },
     });
-    const startedAt = new Date(Date.now() - 2 * 60 * 60 * 1000);
+    const now = Date.now();
+    const startedAt = new Date(now - 2 * 60 * 60 * 1000);
     const subtotal = variant.price * quantity;
     const shipping = 500;
     const cart = await db.cart.create({
@@ -75,14 +85,25 @@ async function main() {
         totalShippingAmount: shipping,
         totalAmount: subtotal + shipping,
         checkoutStartedAt: startedAt,
-        lastActivityAt: startedAt,
         createdAt: startedAt,
+        // The shopper was still browsing a moment ago: keeps the scheduled abandoned-checkout scan
+        // (which waits at least an hour after the last activity) from emailing this cart mid-test.
+        lastActivityAt: new Date(now),
         lines: { create: [{ storeId: store.id, variantId: variant.id, quantity }] },
       },
     });
-    process.stdout.write(
-      `${JSON.stringify({ cartId: cart.id, recoveryToken: cart.recoveryToken, email, productTitle: variant.product.title, variantTitle: variant.title, quantity, totalAmount: cart.totalAmount })}\n`,
-    );
+    print({
+      cartId: cart.id,
+      recoveryToken: cart.recoveryToken,
+      email,
+      productTitle: variant.product.title,
+      variantTitle: variant.title,
+      unitPrice: variant.price,
+      quantity,
+      shipping,
+      totalAmount: cart.totalAmount,
+      currency: cart.currencyCode,
+    });
   } finally {
     await db.$disconnect();
   }

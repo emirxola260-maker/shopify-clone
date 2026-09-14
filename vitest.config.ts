@@ -11,6 +11,8 @@ export default defineConfig({
     // integration tests share one database; run files one at a time
     fileParallelism: false,
     testTimeout: 30_000,
+    // unit tests assert host parsing against a fixed domain, whatever port the local dev server uses
+    env: { ROOT_DOMAIN: "localhost:3000", NEXT_PUBLIC_ROOT_DOMAIN: "localhost:3000" },
   },
   resolve: {
     alias: {

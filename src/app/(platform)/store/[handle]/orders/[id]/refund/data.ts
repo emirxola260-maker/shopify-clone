@@ -1,8 +1,8 @@
 import "server-only";
 import { db } from "@/server/db";
 import type { OrderDetail } from "@/server/modules/orders/queries";
-import { financialStatusLabel, type OrderFinancialStatus } from "@/lib/commerce/order-status";
 import type { SuggestedRefund } from "@/lib/commerce/refunds";
+import { lineItemImages } from "../../_lib/line-images";
 import type { RefundGatewayView, RefundLineView, RefundPageData } from "./types";
 
 type Order = OrderDetail["order"];
@@ -38,7 +38,7 @@ function refundGateways(order: Order): RefundGatewayView[] {
 /** Everything the refund screen needs, as plain serializable data (storeId-scoped). */
 export async function loadRefundPageData(storeId: string, order: Order, initialSuggestion: SuggestedRefund): Promise<RefundPageData> {
   const variantIds = order.lineItems.map((l) => l.variant?.id).filter((x): x is string => Boolean(x));
-  const [variants, locations] = await Promise.all([
+  const [variants, locations, images] = await Promise.all([
     variantIds.length
       ? db.productVariant.findMany({ where: { storeId, id: { in: variantIds } }, select: { id: true, inventoryItem: { select: { tracked: true } } } })
       : Promise.resolve([]),
@@ -47,6 +47,7 @@ export async function loadRefundPageData(storeId: string, order: Order, initialS
       select: { id: true, name: true },
       orderBy: [{ isDefault: "desc" }, { fulfillmentPriority: "asc" }, { name: "asc" }],
     }),
+    lineItemImages(storeId, order.lineItems),
   ]);
   const tracked = new Map(variants.map((v) => [v.id, v.inventoryItem.tracked]));
 
@@ -61,7 +62,7 @@ export async function loadRefundPageData(storeId: string, order: Order, initialS
       title: li.title,
       variantTitle: li.variantTitle,
       sku: li.sku,
-      imageUrl: li.imageUrl,
+      imageUrl: images.get(li.id)?.url ?? null,
       refundable,
       refundedQuantity: li.refundedQuantity,
       unfulfilled: Math.min(refundable, Math.max(0, li.currentQuantity - li.fulfilledQuantity)),
@@ -78,7 +79,6 @@ export async function loadRefundPageData(storeId: string, order: Order, initialS
     orderName: order.name,
     currency: order.currencyCode,
     financialStatus: order.financialStatus,
-    financialStatusLabel: financialStatusLabel(order.financialStatus as OrderFinancialStatus),
     email: order.email,
     taxesIncluded: order.taxesIncluded,
     totalRefunded: order.totalRefunded,

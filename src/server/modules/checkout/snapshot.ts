@@ -1,6 +1,6 @@
 import "server-only";
 import { createHash } from "node:crypto";
-import { SHIPPING_TARGET, type DiscountRejectReason } from "@/lib/commerce/discounts";
+import { SHIPPING_TARGET, type DiscountDefinition, type DiscountRejectReason } from "@/lib/commerce/discounts";
 import { canonicalJson, priceCart, type PricingInput, type PricingResult } from "@/lib/commerce/pricing";
 import { UserError } from "@/lib/action";
 import { formatMoney } from "@/lib/money";
@@ -64,7 +64,8 @@ export function priceContext(ctx: CheckoutContext) {
 
 // ───────────────────────── buyer-facing wording ─────────────────────────
 
-export function rejectMessage(reason: DiscountRejectReason) {
+/** Buyer-facing reason a code doesn't apply; `discount` refines the wording when it is known. */
+export function rejectMessage(reason: DiscountRejectReason, discount?: Pick<DiscountDefinition, "customerSelectionType"> | null) {
   switch (reason) {
     case "NOT_FOUND":
       return "Enter a valid discount code";
@@ -75,7 +76,8 @@ export function rejectMessage(reason: DiscountRejectReason) {
     case "USAGE_LIMIT_REACHED":
       return "This discount code has reached its usage limit";
     case "CUSTOMER_REQUIRED":
-      return "Log in to use this discount code";
+      // once-per-customer codes only need to know who is buying; customer-specific ones need an account
+      return discount?.customerSelectionType === "CUSTOMERS" ? "Log in to use this discount code" : "Enter your email to use this discount code";
     case "ALREADY_USED":
       return "You've already used this discount code";
     case "MIN_SUBTOTAL":
@@ -104,6 +106,7 @@ export function problemMessages(ctx: CheckoutContext, pricing: PricingResult): s
     if (p.code === "UNAVAILABLE") out.push(`${title(p.lineId)} is no longer available.`);
     if (p.code === "OUT_OF_STOCK") out.push(`${title(p.lineId)} doesn't have enough stock for the quantity in your cart.`);
     if (p.code === "EMPTY") out.push("Your cart is empty.");
+    if (p.code === "NO_PICKUP_LOCATION") out.push("No pickup location has everything in your cart. Choose shipping instead.");
   }
   return out;
 }

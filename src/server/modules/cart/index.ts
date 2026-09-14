@@ -4,24 +4,45 @@ import { UserError } from "@/lib/action";
 
 const MAX_LINE_QUANTITY = 999;
 
-async function stockFor(variantId: string) {
+/** Stock that can be sold online: active locations that fulfil online orders (Appendix D "sellable"). */
+const SELLABLE_LEVEL = { location: { isActive: true, fulfillsOnlineOrders: true } } as const;
+
+/** A card payment may be open for this cart: keep its amount in step, or stop it (see checkout onCartChanged). */
+async function cartChanged(storeId: string, cartId: string) {
+  try {
+    const { onCartChanged } = await import("@/server/modules/checkout");
+    await onCartChanged(storeId, cartId);
+  } catch (e) {
+    console.error("[cart] could not update the open card payment", e);
+  }
+}
+
+/** Units this cart itself holds for a card payment in progress: they are the buyer's, not "sold". */
+async function ownHolds(cartId: string | null) {
+  if (!cartId) return new Map<string, number>();
+  const rows = await db.inventoryReservation.groupBy({ by: ["inventoryItemId"], where: { cartId, consumedAt: null, releasedAt: null }, _sum: { quantity: true } });
+  return new Map(rows.map((r) => [r.inventoryItemId, r._sum.quantity ?? 0]));
+}
+
+async function stockFor(variantId: string, cartId: string | null = null) {
   const v = await db.productVariant.findUnique({
     where: { id: variantId },
     select: {
       storeId: true,
       inventoryPolicy: true,
+      inventoryItemId: true,
       product: { select: { status: true, publishedAt: true, title: true } },
-      inventoryItem: { select: { tracked: true, inventoryLevels: { select: { available: true } } } },
+      inventoryItem: { select: { tracked: true, inventoryLevels: { where: SELLABLE_LEVEL, select: { available: true } } } },
     },
   });
   if (!v) return null;
   const limited = v.inventoryItem.tracked && v.inventoryPolicy === "DENY";
-  const available = v.inventoryItem.inventoryLevels.reduce((s, l) => s + l.available, 0);
+  const available = v.inventoryItem.inventoryLevels.reduce((s, l) => s + l.available, 0) + ((await ownHolds(cartId)).get(v.inventoryItemId) ?? 0);
   return { ...v, limit: limited ? Math.max(available, 0) : Infinity };
 }
 
-async function assertSellable(storeId: string, variantId: string, desiredQuantity: number) {
-  const s = await stockFor(variantId);
+async function assertSellable(storeId: string, variantId: string, desiredQuantity: number, cartId: string | null = null) {
+  const s = await stockFor(variantId, cartId);
   if (!s || s.storeId !== storeId || s.product.status !== "ACTIVE" || !s.product.publishedAt) throw new UserError("This product is no longer available");
   if (desiredQuantity > s.limit) {
     throw new UserError(s.limit === 0 ? `${s.product.title} is sold out` : `Only ${s.limit} of ${s.product.title} available`);
@@ -44,10 +65,11 @@ export async function addToCart(storeId: string, cartId: string | null, variantI
   const id = await ensureCart(storeId, cartId);
   const existing = await db.cartLine.findUnique({ where: { cartId_variantId_attributesKey: { cartId: id, variantId, attributesKey: "" } } });
   const next = Math.min((existing?.quantity ?? 0) + quantity, MAX_LINE_QUANTITY);
-  await assertSellable(storeId, variantId, next);
+  await assertSellable(storeId, variantId, next, id);
   if (existing) await db.cartLine.update({ where: { id: existing.id }, data: { quantity: next } });
   else await db.cartLine.create({ data: { storeId, cartId: id, variantId, quantity: next } });
   await db.cart.update({ where: { id }, data: { lastActivityAt: new Date() } });
+  await cartChanged(storeId, id);
   return id;
 }
 
@@ -58,10 +80,11 @@ export async function updateCartLine(storeId: string, cartId: string, lineId: st
     await db.cartLine.delete({ where: { id: line.id } });
   } else {
     const q = Math.min(quantity, MAX_LINE_QUANTITY);
-    await assertSellable(storeId, line.variantId, q);
+    await assertSellable(storeId, line.variantId, q, cartId);
     await db.cartLine.update({ where: { id: line.id }, data: { quantity: q } });
   }
   await db.cart.update({ where: { id: cartId }, data: { lastActivityAt: new Date() } });
+  await cartChanged(storeId, cartId);
 }
 
 export async function updateCartNote(storeId: string, cartId: string, note: string) {
@@ -83,7 +106,7 @@ export async function getCart(storeId: string, cartId: string | null) {
             include: {
               product: { select: { title: true, handle: true, status: true, publishedAt: true, vendor: true, media: { take: 1, orderBy: { position: "asc" }, include: { mediaFile: { select: { url: true, alt: true } } } } } },
               media: { include: { mediaFile: { select: { url: true } } } },
-              inventoryItem: { select: { tracked: true, requiresShipping: true, weightGrams: true, inventoryLevels: { select: { available: true } } } },
+              inventoryItem: { select: { tracked: true, requiresShipping: true, weightGrams: true, inventoryLevels: { where: SELLABLE_LEVEL, select: { available: true } } } },
             },
           },
         },
@@ -91,9 +114,10 @@ export async function getCart(storeId: string, cartId: string | null) {
     },
   });
   if (!cart) return null;
+  const holds = await ownHolds(cart.id);
   const lines = cart.lines.map((l) => {
     const v = l.variant;
-    const stock = v.inventoryItem.inventoryLevels.reduce((s, x) => s + x.available, 0);
+    const stock = v.inventoryItem.inventoryLevels.reduce((s, x) => s + x.available, 0) + (holds.get(v.inventoryItemId) ?? 0);
     const limited = v.inventoryItem.tracked && v.inventoryPolicy === "DENY";
     const sellable = v.product.status === "ACTIVE" && Boolean(v.product.publishedAt) && (!limited || stock >= l.quantity);
     return {

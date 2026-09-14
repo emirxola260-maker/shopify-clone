@@ -75,6 +75,11 @@ export type CheckoutView = {
   settings: CheckoutSettingsView;
   /** blocking problems (e.g. an item sold out) the buyer must fix before paying */
   problems: string[];
+  /**
+   * Changes whenever what would be charged changes (items, prices, discounts, delivery, contact).
+   * The page requests a new card payment when it changes: the server cancels intents on every change.
+   */
+  paymentKey: string;
   countries: { code: string; name: string }[];
 };
 

@@ -63,7 +63,7 @@ export function DiscountsIndex({ handle, rows, tab, q: initialQ }: { handle: str
 
   const bulk = (fn: () => Promise<{ ok: boolean; error?: string }>, success: string) =>
     start(async () => {
-      const res = await fn();
+      const res = await fn().catch(() => ({ ok: false, error: "Something went wrong. Check your connection and try again." }));
       if (!res.ok) return void toast.error(res.error ?? "Something went wrong");
       toast.success(success);
       setSelected(new Set());

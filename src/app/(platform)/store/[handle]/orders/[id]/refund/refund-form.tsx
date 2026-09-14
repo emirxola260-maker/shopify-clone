@@ -5,14 +5,17 @@ import { useEffect, useMemo, useRef, useState, useTransition } from "react";
 import { AlertCircle, ImageIcon } from "lucide-react";
 import { toast } from "sonner";
 import { AdminPage, Card } from "@/components/admin/page";
-import { Field, MoneyInput, StatusBadge } from "@/components/admin/fields";
+import { Field, MoneyInput } from "@/components/admin/fields";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { formatMoney } from "@/lib/money";
 import { distributeRefundAcrossTransactions, type RefundValidationError, type SuggestedRefund } from "@/lib/commerce/refunds";
+import type { OrderFulfillmentStatus } from "@/lib/commerce/order-status";
 import { cn } from "@/lib/utils";
+import { FinancialStatusBadge, FulfillmentStatusBadge, ProgressBadge } from "../../_lib/status-badges";
+import { UNEXPECTED_ERROR } from "../../_lib/use-order-action";
 import { createRefundAction, previewRefundAction } from "./actions";
 import type { RefundDraftInput, RefundLineView, RefundPageData } from "./types";
 
@@ -28,7 +31,6 @@ type Draft = {
 type Preview = { key: string; suggestion: SuggestedRefund; error: string | null };
 
 const PREVIEW_DELAY_MS = 250;
-const AWAITING_PAYMENT = new Set(["PENDING", "AUTHORIZED", "PARTIALLY_PAID"]);
 const EMPTY_PREVIEW_KEY = JSON.stringify({ lines: [], shipping: null });
 
 function initialDraft(data: RefundPageData): Draft {
@@ -48,18 +50,19 @@ function toQuantity(raw: string) {
   return Number.isFinite(n) && n > 0 ? n : 0;
 }
 
-type LineGroup = { key: "UNFULFILLED" | "PARTIAL" | "FULFILLED"; label: string; tone: "warning" | "neutral"; lines: RefundLineView[] };
+type LineGroup = { status: Extract<OrderFulfillmentStatus, "UNFULFILLED" | "PARTIALLY_FULFILLED" | "FULFILLED">; lines: RefundLineView[] };
 
+/** Refundable lines grouped like the order page: unfulfilled, partially fulfilled, fulfilled. */
 function groupLines(lines: RefundLineView[]): LineGroup[] {
   const groups: LineGroup[] = [
-    { key: "UNFULFILLED", label: "Unfulfilled", tone: "warning", lines: [] },
-    { key: "PARTIAL", label: "Partially fulfilled", tone: "warning", lines: [] },
-    { key: "FULFILLED", label: "Fulfilled", tone: "neutral", lines: [] },
+    { status: "UNFULFILLED", lines: [] },
+    { status: "PARTIALLY_FULFILLED", lines: [] },
+    { status: "FULFILLED", lines: [] },
   ];
   for (const line of lines) {
     if (line.refundable === 0) continue;
-    const key = line.unfulfilled === line.refundable ? "UNFULFILLED" : line.unfulfilled === 0 ? "FULFILLED" : "PARTIAL";
-    groups.find((g) => g.key === key)!.lines.push(line);
+    const status = line.unfulfilled === line.refundable ? "UNFULFILLED" : line.unfulfilled === 0 ? "FULFILLED" : "PARTIALLY_FULFILLED";
+    groups.find((g) => g.status === status)!.lines.push(line);
   }
   return groups.filter((g) => g.lines.length > 0);
 }
@@ -73,6 +76,8 @@ export function RefundForm({ handle, data }: { handle: string; data: RefundPageD
   const [amount, setAmount] = useState(data.initialSuggestion.total);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [submitting, startSubmit] = useTransition();
+  // kept until the server gives a definite answer, so a retry after a lost response reuses it
+  const submitKey = useRef<string | null>(null);
   const requestSeq = useRef(0);
 
   // Only quantities and shipping change the money; restock, reason and notify don't.
@@ -86,10 +91,11 @@ export function RefundForm({ handle, data }: { handle: string; data: RefundPageD
   const previewKey = JSON.stringify(previewInput);
   const pending = preview.key !== previewKey;
 
-  // Debounced recompute through the engine; out-of-order answers are dropped.
+  // Debounced recompute through the engine; any answer for an older input is dropped
+  // (also when the input changes back to what is already shown while a request is in flight).
   useEffect(() => {
-    if (preview.key === previewKey) return;
     const seq = ++requestSeq.current;
+    if (preview.key === previewKey) return;
     const timer = setTimeout(async () => {
       let next: { suggestion: SuggestedRefund | null; error: string | null };
       try {
@@ -110,7 +116,8 @@ export function RefundForm({ handle, data }: { handle: string; data: RefundPageD
   const maxShipping = suggestion.shipping.maximumRefundable;
   const groups = groupLines(data.lines);
   const refundedLines = data.lines.filter((l) => l.refundedQuantity > 0);
-  const selectedUnits = previewInput.lines.reduce((s, l) => s + l.quantity, 0);
+  // units the engine accepted (a rejected quantity is not part of the subtotal next to it)
+  const selectedUnits = suggestion.lineItems.reduce((s, l) => s + l.quantity, 0);
   const itemsSubtotal = suggestion.lineItems.reduce((s, l) => s + l.discountedSubtotal, 0);
   const nothingLeft = groups.length === 0 && maxShipping === 0 && data.initialSuggestion.maxRefundable === 0;
 
@@ -130,14 +137,13 @@ export function RefundForm({ handle, data }: { handle: string; data: RefundPageD
     Math.max(0, amount),
     data.gateways.map((g) => ({ id: g.id, gateway: g.gateway, refundableAmount: g.refundable })),
   );
+  // 0 is allowed: the selected items come off the order (and are restocked) without moving money
   const amountError =
     amount > maxRefundable
       ? `You can refund up to ${money(maxRefundable)}`
-      : amount === 0 && suggestion.total > 0
-        ? "Enter an amount greater than 0"
-        : distribution.shortfall > 0
-          ? `Only ${money(distribution.allocated)} can go back to the original payments`
-          : null;
+      : distribution.shortfall > 0
+        ? `Only ${money(distribution.allocated)} can go back to the original payments`
+        : null;
   const hasSomethingToRefund = amount > 0 || previewInput.lines.length > 0;
   const canSubmit = !pending && !submitting && !preview.error && engineErrors.length === 0 && !amountError && hasSomethingToRefund;
 
@@ -150,6 +156,7 @@ export function RefundForm({ handle, data }: { handle: string; data: RefundPageD
   const submit = () => {
     if (!canSubmit) return;
     const refunded = amount;
+    const units = previewInput.lines.reduce((s, l) => s + l.quantity, 0);
     const input: RefundDraftInput = {
       lines: previewInput.lines.map(({ lineItemId, quantity }) => {
         const line = data.lines.find((l) => l.id === lineItemId)!;
@@ -159,23 +166,34 @@ export function RefundForm({ handle, data }: { handle: string; data: RefundPageD
         return { lineItemId, quantity, restockType, locationId: restock ? (draft.locations[line.id] ?? null) : null };
       }),
       shipping: previewInput.shipping,
-      amount: amount > 0 ? amount : null,
+      // always explicit: null would make the service refund the suggested total
+      amount,
       reason: draft.reason.trim() || null,
       notifyCustomer: draft.notify,
+      idempotencyKey: (submitKey.current ??= crypto.randomUUID()),
     };
     startSubmit(async () => {
-      const res = await createRefundAction(handle, data.orderId, input);
+      let res: Awaited<ReturnType<typeof createRefundAction>>;
+      try {
+        res = await createRefundAction(handle, data.orderId, input);
+      } catch {
+        setSubmitError(UNEXPECTED_ERROR);
+        return void toast.error(UNEXPECTED_ERROR);
+      }
       if (!res.ok) {
+        // the server refused this refund: the next attempt is a new submission
+        submitKey.current = null;
         setSubmitError(res.error);
         return void toast.error(res.error);
       }
+      submitKey.current = null;
       // the route stays mounted (hidden) after navigating: start fresh next time
       requestSeq.current++;
       setDraft(initialDraft(data));
       setPreview({ key: EMPTY_PREVIEW_KEY, suggestion: data.initialSuggestion, error: null });
       setAmount(data.initialSuggestion.total);
       setSubmitError(null);
-      toast.success(`Refunded ${money(refunded)}`);
+      toast.success(refunded > 0 ? `Refunded ${money(refunded)}` : `${units} item${units === 1 ? "" : "s"} removed from the order`);
       router.push(`/store/${handle}/orders/${data.orderId}`);
     });
   };
@@ -187,7 +205,7 @@ export function RefundForm({ handle, data }: { handle: string; data: RefundPageD
       subtitle={
         <span className="mt-0.5 flex items-center gap-2">
           <span>{data.orderName}</span>
-          <StatusBadge tone={AWAITING_PAYMENT.has(data.financialStatus) ? "warning" : "neutral"}>{data.financialStatusLabel}</StatusBadge>
+          <FinancialStatusBadge status={data.financialStatus} />
         </span>
       }
     >
@@ -195,7 +213,7 @@ export function RefundForm({ handle, data }: { handle: string; data: RefundPageD
         <div className="min-w-0 space-y-4">
           {bannerErrors.length > 0 && (
             <div role="alert" className="flex gap-2 rounded-xl border border-[#fcb9b0] bg-[var(--p-critical-bg)] px-4 py-3 text-[13px] text-[#8e1f0b]">
-              <AlertCircle className="mt-0.5 size-4 shrink-0" />
+              <AlertCircle className="mt-0.5 size-4 shrink-0" aria-hidden />
               <ul className="space-y-0.5">
                 {bannerErrors.map((m, i) => (
                   <li key={`${i}:${m}`}>{m}</li>
@@ -212,26 +230,19 @@ export function RefundForm({ handle, data }: { handle: string; data: RefundPageD
           )}
 
           {groups.map((group) => (
-            <Card
-              key={group.key}
-              title={
-                <span className="flex items-center gap-2">
-                  <StatusBadge tone={group.tone}>{group.label}</StatusBadge>
-                </span>
-              }
-            >
+            <Card key={group.status} title={<FulfillmentStatusBadge status={group.status} />}>
               <ul>
                 {group.lines.map((line) => {
                   const quantity = draft.quantities[line.id] ?? 0;
                   const restock = line.canRestock && draft.restock[line.id] !== false;
-                  const suggested = pending ? undefined : suggestion.lineItems.find((l) => l.lineItemId === line.id);
-                  const lineAmount = suggested?.discountedSubtotal ?? line.unitPrice * quantity;
                   const returning = quantity > line.unfulfilled;
                   const error = lineError(line.id);
+                  // the engine's share once computed (a plain estimate while it recalculates); none for a rejected quantity
+                  const lineAmount = pending ? line.unitPrice * quantity : error ? null : (suggestion.lineItems.find((l) => l.lineItemId === line.id)?.discountedSubtotal ?? 0);
                   return (
                     <li key={line.id} aria-label={line.name} className="flex gap-3 border-t border-[var(--p-border)] py-3 first:border-t-0 first:pt-1 last:pb-0">
                       <span className="grid size-10 shrink-0 place-items-center overflow-hidden rounded-lg border border-[var(--p-border)] bg-[var(--p-surface-secondary)]">
-                        {line.imageUrl ? <img src={line.imageUrl} alt="" className="h-full w-full object-cover" /> : <ImageIcon className="size-4 text-[var(--p-text-subdued)]" />}
+                        {line.imageUrl ? <img src={line.imageUrl} alt="" className="h-full w-full object-cover" /> : <ImageIcon className="size-4 text-[var(--p-text-subdued)]" aria-hidden />}
                       </span>
                       <div className="min-w-0 flex-1 space-y-2">
                         <div className="flex flex-wrap items-start justify-between gap-x-4 gap-y-2">
@@ -266,7 +277,9 @@ export function RefundForm({ handle, data }: { handle: string; data: RefundPageD
                               />
                               <span className="pr-2.5 pl-1 whitespace-nowrap text-[var(--p-text-subdued)]">/ {line.refundable}</span>
                             </span>
-                            <span className="w-20 text-right tabular-nums">{money(lineAmount)}</span>
+                            <span className={cn("w-20 text-right tabular-nums transition-opacity", pending && "opacity-60", lineAmount == null && "text-[var(--p-text-subdued)]")}>
+                              {lineAmount == null ? "—" : money(lineAmount)}
+                            </span>
                           </div>
                         </div>
                         {line.canRestock && (
@@ -312,9 +325,9 @@ export function RefundForm({ handle, data }: { handle: string; data: RefundPageD
           {refundedLines.length > 0 && (
             <Card
               title={
-                <span className="flex items-center gap-2">
-                  <StatusBadge>Refunded</StatusBadge>
-                </span>
+                <ProgressBadge tone="neutral" progress="complete">
+                  Refunded
+                </ProgressBadge>
               }
             >
               <ul className="space-y-2">

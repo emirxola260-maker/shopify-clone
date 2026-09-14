@@ -1,5 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
 import { deflateSync } from "node:zlib";
+import { storefrontUrl } from "./urls";
 
 /**
  * Phase 1 "done when": a product with 3 options and an image created in the admin appears
@@ -8,7 +9,7 @@ import { deflateSync } from "node:zlib";
  * Uses the seeded demo store and its seed owner account (local test fixture).
  */
 const OWNER = { email: "owner@example.com", password: "password123" };
-const STOREFRONT = "http://demo.localhost:3000";
+const STOREFRONT = storefrontUrl("demo");
 
 /** A small solid-color PNG generated in memory (no binary fixtures in the repo). */
 function png(width: number, height: number, rgb: [number, number, number]) {

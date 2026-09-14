@@ -7,18 +7,13 @@ import { ORDER_FINANCIAL_STATUSES, ORDER_FULFILLMENT_STATUSES } from "@/lib/comm
 import { AdminPage, Card, EmptyState } from "@/components/admin/page";
 import { Button } from "@/components/ui/button";
 import { suspended } from "@/components/suspended";
-import { listDateLabel, longDateLabel } from "./abandoned/format";
+import { orderPermissions } from "./_lib/access";
+import { channelLabel, listDateLabel, longDateLabel } from "./_lib/format";
 import { OrdersIndex, type OrderRow, type OrdersTab } from "./orders-index";
 
 export const metadata = { title: "Orders" };
 
 const TABS: readonly OrdersTab[] = ["all", "unfulfilled", "unpaid", "open", "archived"];
-
-const CHANNELS: Record<string, string> = { web: "Online Store", draft_order: "Draft Orders", admin: "Draft Orders", pos: "Point of Sale" };
-
-function channelLabel(sourceName: string) {
-  return CHANNELS[sourceName] ?? sourceName.replace(/[_-]+/g, " ").replace(/^\w/, (c) => c.toUpperCase());
-}
 
 function deliveryLabel(line: { title: string; deliveryMethodType: string } | undefined) {
   if (!line) return null;
@@ -44,13 +39,14 @@ export default suspended(async function OrdersPage({ params, searchParams }: Pag
   const q = str("q")?.trim() ?? "";
   const query: OrderListQuery = { tab, q: q || undefined, financialStatus, fulfillmentStatus, page: Number(str("page") ?? 1) || 1 };
 
-  const [storeOrderCount, result] = await Promise.all([db.order.count({ where: { storeId: store.id } }), listOrders(store.id, query)]);
+  const [storeOrderCount, result, { canWrite }] = await Promise.all([db.order.count({ where: { storeId: store.id } }), listOrders(store.id, query), orderPermissions(handle)]);
 
-  const createOrder = (
+  // creating an order needs the write permission (the drafts editor and its actions check it too)
+  const createOrder = canWrite ? (
     <Button asChild>
       <Link href={`/store/${handle}/orders/drafts/new`}>Create order</Link>
     </Button>
-  );
+  ) : undefined;
 
   if (storeOrderCount === 0) {
     return (
@@ -97,6 +93,7 @@ export default suspended(async function OrdersPage({ params, searchParams }: Pag
     <AdminPage title="Orders" actions={createOrder}>
       <OrdersIndex
         handle={handle}
+        canWrite={canWrite}
         rows={rows}
         total={result.total}
         page={result.page}

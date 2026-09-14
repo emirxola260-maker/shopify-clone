@@ -59,7 +59,7 @@ function LineItemRow({ line, currency, removed }: { line: LineView; currency: st
           line.quantity
         )}
       </div>
-      <div className={cn("w-20 shrink-0 text-right whitespace-nowrap", removed && "line-through")}>{formatMoney(line.unitPrice * qty, currency)}</div>
+      <div className={cn("w-20 shrink-0 text-right whitespace-nowrap", removed && "line-through")}>{formatMoney(line.total, currency)}</div>
     </li>
   );
 }

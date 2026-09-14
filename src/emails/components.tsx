@@ -1,6 +1,9 @@
 import { Body, Button, Column, Container, Head, Heading, Hr, Html, Img, Link, Preview, Row, Section, Text } from "react-email";
 
-/** Data shared by every customer-facing order email. Money is minor units. */
+/**
+ * Data shared by every customer-facing order email. Money is minor units, split the way checkout
+ * shows it: subtotal − discount + shipping (+ tax unless included) = total.
+ */
 export type EmailOrder = {
   storeName: string;
   storeUrl: string;
@@ -8,11 +11,17 @@ export type EmailOrder = {
   orderName: string;
   statusUrl: string;
   customerFirstName: string | null;
-  lines: { title: string; variantTitle: string | null; quantity: number; total: number; imageUrl: string | null }[];
+  /** `total` is after item discounts; `originalTotal` (when given) is shown struck through when it differs */
+  lines: { title: string; variantTitle: string | null; quantity: number; total: number; originalTotal?: number; imageUrl: string | null }[];
+  /** before any discount */
   subtotal: number;
+  /** item and order discounts; a shipping discount is already taken off `shipping` */
   discount: number;
+  /** delivery charged, after its discount */
   shipping: number;
   shippingTitle: string | null;
+  /** set for pickup orders, which have no shipping address */
+  pickupLocation: { name: string; address: string[] } | null;
   tax: number;
   taxesIncluded: boolean;
   total: number;
@@ -94,6 +103,9 @@ export function LineItems({ lines, currency }: { lines: EmailOrder["lines"]; cur
             {l.variantTitle ? <Text style={{ color: "#6b6b6b", fontSize: 13, margin: 0 }}>{l.variantTitle}</Text> : null}
           </Column>
           <Column style={{ textAlign: "right", verticalAlign: "top", width: 100 }}>
+            {l.originalTotal !== undefined && l.originalTotal !== l.total ? (
+              <Text style={{ color: "#6b6b6b", fontSize: 12, margin: 0, textDecoration: "line-through" }}>{money(l.originalTotal, currency)}</Text>
+            ) : null}
             <Text style={{ fontSize: 14, margin: 0 }}>{money(l.total, currency)}</Text>
           </Column>
         </Row>
@@ -122,12 +134,18 @@ export function Totals({ order }: { order: EmailOrder }) {
       <Hr style={{ borderColor: "#e6e6e6" }} />
       <SummaryRow label="Subtotal" value={m(order.subtotal)} />
       {order.discount > 0 && <SummaryRow label="Discounts" value={`-${m(order.discount)}`} />}
-      <SummaryRow label={order.shippingTitle ? `Shipping (${order.shippingTitle})` : "Shipping"} value={order.shipping === 0 ? "Free" : m(order.shipping)} />
+      <SummaryRow label={order.pickupLocation ? "Pickup" : order.shippingTitle ? `Shipping (${order.shippingTitle})` : "Shipping"} value={order.shipping === 0 ? "Free" : m(order.shipping)} />
       {!order.taxesIncluded && order.tax > 0 && <SummaryRow label="Taxes" value={m(order.tax)} />}
       <SummaryRow label="Total" value={`${m(order.total)} ${order.currency}`} strong />
       {order.taxesIncluded && order.tax > 0 && <Text style={{ ...styles.muted, textAlign: "right" }}>Including {m(order.tax)} in taxes</Text>}
     </Section>
   );
+}
+
+/** Where the order goes: the pickup location for pickup orders, otherwise the shipping address. */
+export function DeliveryBlock({ order }: { order: EmailOrder }) {
+  if (order.pickupLocation) return <AddressBlock title="Pickup location" lines={[order.pickupLocation.name, ...order.pickupLocation.address]} />;
+  return <AddressBlock title="Shipping address" lines={order.shippingAddress} />;
 }
 
 export function AddressBlock({ title, lines }: { title: string; lines: string[] | null }) {

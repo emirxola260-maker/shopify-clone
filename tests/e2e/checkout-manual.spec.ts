@@ -3,6 +3,7 @@ import { execSync } from "node:child_process";
 import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { config as loadEnv } from "dotenv";
+import { APP_URL, storefrontUrl } from "./urls";
 
 /**
  * Phase 2 "done when" (manual payments): a buyer adds a product, enters contact and address,
@@ -11,7 +12,7 @@ import { config as loadEnv } from "dotenv";
  * payment, and the confirmation email is delivered by the job runner.
  */
 loadEnv({ path: [".env.local", ".env"], quiet: true });
-const STOREFRONT = "http://demo.localhost:3000";
+const STOREFRONT = storefrontUrl("demo");
 const MAIL_DIR = path.join(process.cwd(), ".data", "mail");
 
 type Fixture = { storeId: string; productHandle: string; unitPrice: number; code: string };
@@ -26,8 +27,16 @@ function sql(query: string) {
   return execSync(`psql "${url}" -At -F '|' -c "${query.replace(/"/g, '\\"')}"`, { encoding: "utf8" }).trim();
 }
 
+// the fixture's discount code only exists for this test; remove it even when the test fails
+let createdCode: string | null = null;
+test.afterEach(() => {
+  if (createdCode && /^E2E[A-Z0-9]{6}$/.test(createdCode)) sql(`delete from "Discount" d using "DiscountRedeemCode" c where c."discountId" = d.id and c.code = '${createdCode}'`);
+  createdCode = null;
+});
+
 test("buyer completes a Cash on Delivery checkout with a discount code", async ({ page, request }) => {
   const fx = fixture();
+  createdCode = fx.code;
   const email = `buyer-${Date.now()}@example.com`;
 
   await page.goto(`${STOREFRONT}/products/${fx.productHandle}`);
@@ -42,7 +51,7 @@ test("buyer completes a Cash on Delivery checkout with a discount code", async (
   await page.getByLabel("Address", { exact: true }).fill("12 Market St");
   await page.getByLabel("City").fill("Springfield");
   await page.getByLabel("Postal code").fill("62701");
-  await page.getByLabel("State / province").fill("IL");
+  await page.getByLabel("State", { exact: true }).selectOption("IL");
   // fields the store's checkout settings may show or require
   for (const [label, value] of [["Company", "Analytical Engines Ltd"], ["Apartment, suite, etc.", "Unit 2"], ["Phone", "+1 217 555 0100"]] as const) {
     const input = page.getByLabel(label, { exact: true });
@@ -87,7 +96,7 @@ test("buyer completes a Cash on Delivery checkout with a discount code", async (
   await expect(page.getByRole("heading", { name: "Your cart is empty" })).toBeVisible();
 
   // the confirmation email goes out right after the order (job kick) or on the next cron run
-  const res = await request.get("http://localhost:3000/api/cron/jobs", { headers: { Authorization: `Bearer ${process.env.CRON_SECRET}` } });
+  const res = await request.get(`${APP_URL}/api/cron/jobs`, { headers: { Authorization: `Bearer ${process.env.CRON_SECRET}` } });
   expect(res.ok()).toBeTruthy();
   await expect
     .poll(() =>

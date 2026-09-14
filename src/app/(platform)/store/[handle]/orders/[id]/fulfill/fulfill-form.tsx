@@ -4,15 +4,17 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useState, useTransition } from "react";
 import { toast } from "sonner";
-import { CircleAlert, ImageIcon, Info, Loader2, MapPin, Store, TriangleAlert, Truck } from "lucide-react";
+import { CircleAlert, ImageIcon, Info, MapPin, Store, TriangleAlert, Truck } from "lucide-react";
 import { Card } from "@/components/admin/page";
-import { Field, StatusBadge } from "@/components/admin/fields";
+import { Field } from "@/components/admin/fields";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { cn } from "@/lib/utils";
-import { CARRIERS, hasTrackingPage } from "./carriers";
+import { CARRIERS, TRACKING_URL_ERROR, hasTrackingPage, isTrackingUrl } from "../../_lib/carriers";
+import { FulfillmentStatusBadge, fulfillmentOrderBadgeStatus } from "../../_lib/status-badges";
+import { UNEXPECTED_ERROR } from "../../_lib/use-order-action";
 import { fulfillItemsAction } from "./actions";
 
 export type FulfillLine = {
@@ -85,9 +87,9 @@ export function FulfillForm(props: FulfillFormProps) {
     e.preventDefault();
     if (blocked || selected === 0 || pending) return;
     const url = form.trackingUrl.trim();
-    if (showTracking && url && !/^https?:\/\/[^\s/]+\.[^\s]+$/i.test(url)) {
+    if (showTracking && url && !isTrackingUrl(url)) {
       setError(null);
-      setFieldErrors({ "tracking.url": ["Enter a valid URL, like https://example.com/track/123"] });
+      setFieldErrors({ "tracking.url": [TRACKING_URL_ERROR] });
       return;
     }
     setError(null);
@@ -100,7 +102,13 @@ export function FulfillForm(props: FulfillFormProps) {
       notifyCustomer: form.notify,
     };
     start(async () => {
-      const res = await fulfillItemsAction(props.handle, props.orderId, payload);
+      let res: Awaited<ReturnType<typeof fulfillItemsAction>>;
+      try {
+        res = await fulfillItemsAction(props.handle, props.orderId, payload);
+      } catch {
+        setError(UNEXPECTED_ERROR);
+        return;
+      }
       if (!res.ok) {
         const fields = res.fieldErrors ?? {};
         setFieldErrors(fields);
@@ -136,13 +144,7 @@ export function FulfillForm(props: FulfillFormProps) {
             <section className="p-card" aria-labelledby="fulfill-items-heading">
               <header className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--p-border)] px-4 py-3">
                 <h2 id="fulfill-items-heading" className="flex items-center gap-2 text-sm font-semibold">
-                  {props.status === "ON_HOLD" ? (
-                    <StatusBadge tone="warning">On hold</StatusBadge>
-                  ) : props.status === "SCHEDULED" ? (
-                    <StatusBadge tone="info">Scheduled</StatusBadge>
-                  ) : (
-                    <StatusBadge tone="warning">Unfulfilled</StatusBadge>
-                  )}
+                  <FulfillmentStatusBadge status={fulfillmentOrderBadgeStatus(props.status)} />
                   <span className="font-normal text-[var(--p-text-subdued)]">{plural(remaining, "item")}</span>
                 </h2>
                 <p className="flex items-center gap-1 text-[13px] text-[var(--p-text-subdued)]">
@@ -269,8 +271,7 @@ export function FulfillForm(props: FulfillFormProps) {
                   </div>
                 </div>
                 <Button type="submit" className="w-full" disabled={Boolean(blocked) || selected === 0} aria-busy={pending}>
-                  {pending && <Loader2 className="size-4 animate-spin" aria-hidden />}
-                  {cta}
+                  {pending ? (pickup ? "Marking as ready…" : "Fulfilling…") : cta}
                 </Button>
               </div>
             </Card>

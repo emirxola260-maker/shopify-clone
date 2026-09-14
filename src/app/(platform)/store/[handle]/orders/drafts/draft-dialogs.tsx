@@ -10,8 +10,8 @@ import { Field, MoneyInput } from "@/components/admin/fields";
 import type { DraftAppliedDiscount, DraftShipping } from "@/server/modules/draft-orders/pricing";
 import type { DraftAddressForm } from "@/server/modules/draft-orders/types";
 import { emptyDraftAddress } from "@/server/modules/draft-orders/types";
+import { countryName } from "../_lib/format";
 import { COUNTRY_CODES } from "./countries";
-import { countryName } from "./format";
 
 const selectClass = "h-9 w-full rounded-md border border-[var(--p-border-strong)] bg-white px-2 text-sm";
 

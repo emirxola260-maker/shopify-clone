@@ -3,13 +3,12 @@
 import Link from "next/link";
 import { useLayoutEffect, useState } from "react";
 import { Archive, ArchiveRestore, ArrowLeft, ChevronDown, Printer, XCircle } from "lucide-react";
-import { StatusBadge } from "@/components/admin/fields";
 import { Button } from "@/components/ui/button";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
-import { setArchivedAction } from "../actions";
+import { Badge, FinancialStatusBadge, FulfillmentStatusBadge } from "../../_lib/status-badges";
+import { useOrderAction } from "../../_lib/use-order-action";
+import { setOrdersArchivedAction } from "../../actions";
 import { CancelOrderDialog } from "./cancel-order-dialog";
-import { FinancialBadge, FulfillmentBadge } from "./status-badges";
-import { useOrderAction } from "./use-order-action";
 import type { OrderHeaderView } from "./types";
 
 /** Page header: order name, status badges, date/channel, Refund/Restock and the More actions menu. */
@@ -25,15 +24,15 @@ export function OrderHeader({ handle, header, canWrite, canRefund }: { handle: s
     <div className="mb-4 flex flex-wrap items-start justify-between gap-3">
       <div className="flex min-w-0 items-start gap-2">
         <Link href={`/store/${handle}/orders`} className="mt-0.5 grid size-7 shrink-0 place-items-center rounded-md hover:bg-[var(--p-surface-hover)]" aria-label="Back to orders">
-          <ArrowLeft className="size-4" />
+          <ArrowLeft className="size-4" aria-hidden />
         </Link>
         <div className="min-w-0">
           <div className="flex flex-wrap items-center gap-2">
             <h1 className="text-xl font-semibold tracking-tight">{header.name}</h1>
-            <FinancialBadge status={header.financialStatus} label={header.financialLabel} />
-            <FulfillmentBadge status={header.fulfillmentStatus} label={header.fulfillmentLabel} />
-            {header.cancelled && <StatusBadge tone="critical">Cancelled</StatusBadge>}
-            {header.archived && <StatusBadge>Archived</StatusBadge>}
+            <FinancialStatusBadge status={header.financialStatus} />
+            <FulfillmentStatusBadge status={header.fulfillmentStatus} />
+            {header.cancelled && <Badge tone="critical">Cancelled</Badge>}
+            {header.archived && <Badge>Archived</Badge>}
           </div>
           <p className="mt-0.5 text-[13px] text-[var(--p-text-subdued)]">
             {header.createdLabel} from {header.channel}
@@ -61,7 +60,7 @@ export function OrderHeader({ handle, header, canWrite, canRefund }: { handle: s
             </DropdownMenuItem>
             {canWrite && (
               <DropdownMenuItem
-                onClick={() => run(() => setArchivedAction(handle, header.id, !header.archived), { success: header.archived ? "Order unarchived" : "Order archived" })}
+                onClick={() => run(() => setOrdersArchivedAction(handle, [header.id], !header.archived), { success: header.archived ? "Order unarchived" : "Order archived" })}
               >
                 {header.archived ? <ArchiveRestore aria-hidden /> : <Archive aria-hidden />}
                 {header.archived ? "Unarchive" : "Archive"}
@@ -83,7 +82,7 @@ export function OrderHeader({ handle, header, canWrite, canRefund }: { handle: s
         </DropdownMenu>
       </div>
 
-      {cancelOpen && <CancelOrderDialog handle={handle} header={header} onClose={() => setCancelOpen(false)} />}
+      {cancelOpen && <CancelOrderDialog handle={handle} header={header} canRefund={canRefund} onClose={() => setCancelOpen(false)} />}
     </div>
   );
 }

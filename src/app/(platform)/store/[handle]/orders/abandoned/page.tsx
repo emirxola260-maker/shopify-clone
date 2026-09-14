@@ -3,11 +3,12 @@ import { ChevronLeft, ChevronRight, ShoppingBag } from "lucide-react";
 import { requireStoreOrRedirect } from "@/server/session";
 import { listAbandonedCheckouts } from "@/server/modules/orders/queries";
 import { AdminPage, Card, EmptyState } from "@/components/admin/page";
-import { StatusBadge } from "@/components/admin/fields";
 import { Button } from "@/components/ui/button";
 import { suspended } from "@/components/suspended";
 import { formatMoney } from "@/lib/money";
-import { checkoutRef, listDateLabel, longDateLabel, recoveryStatus, regionName } from "./format";
+import { countryName, listDateLabel, longDateLabel } from "../_lib/format";
+import { Badge } from "../_lib/status-badges";
+import { checkoutRef, recoveryStatus } from "./format";
 
 export const metadata = { title: "Abandoned checkouts" };
 
@@ -43,7 +44,7 @@ export default suspended(async function AbandonedCheckoutsPage({ params, searchP
             heading="Abandoned checkouts will show here"
             image={
               <span className="grid size-12 place-items-center rounded-full bg-[var(--p-surface-secondary)]">
-                <ShoppingBag className="size-6 text-[var(--p-text-subdued)]" />
+                <ShoppingBag className="size-6 text-[var(--p-text-subdued)]" aria-hidden />
               </span>
             }
             action={
@@ -103,9 +104,9 @@ export default suspended(async function AbandonedCheckoutsPage({ params, searchP
                         !c.name && <span className="text-[var(--p-text-subdued)]">No contact information</span>
                       )}
                     </td>
-                    <td className="whitespace-nowrap px-2 py-2 text-[var(--p-text-subdued)]">{regionName(c.country) ?? "—"}</td>
+                    <td className="whitespace-nowrap px-2 py-2 text-[var(--p-text-subdued)]">{countryName(c.country) || "—"}</td>
                     <td className="px-2 py-2">
-                      <StatusBadge tone={status.tone}>{status.label}</StatusBadge>
+                      <Badge tone={status.tone}>{status.label}</Badge>
                     </td>
                     <td className="whitespace-nowrap px-2 py-2 pr-4 text-right tabular-nums">{formatMoney(c.total, c.currencyCode)}</td>
                   </tr>

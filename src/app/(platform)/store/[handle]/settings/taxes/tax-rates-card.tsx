@@ -1,7 +1,7 @@
 "use client";
 
 import { useRouter } from "next/navigation";
-import { useState, useTransition } from "react";
+import { useLayoutEffect, useState, useTransition } from "react";
 import { Pencil, Plus, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import { Card } from "@/components/admin/page";
@@ -47,6 +47,16 @@ export function TaxRatesCard({ handle, defaultCountry, rates }: { handle: string
     setErrors((e) => ({ ...e, [k]: undefined }));
   };
 
+  // transient dialogs close when a navigation hides this page (Next keeps visited routes mounted),
+  // so history back/forward never brings back a half-filled form or a pending delete confirmation
+  useLayoutEffect(
+    () => () => {
+      setDialog((d) => ({ ...d, open: false }));
+      setConfirm((c) => ({ ...c, open: false }));
+    },
+    [],
+  );
+
   const openDialog = (rate: TaxRateRow | null) => {
     setErrors({});
     setFormError(null);
@@ -70,7 +80,7 @@ export function TaxRatesCard({ handle, defaultCountry, rates }: { handle: string
         setFormError(res.fieldErrors ? null : res.error);
         return void toast.error(res.error);
       }
-      toast.success(dialog.id ? "Tax rate updated" : "Tax rate added");
+      toast.success(dialog.id ? "Tax rate saved" : "Tax rate added");
       setDialog((d) => ({ ...d, open: false }));
       router.refresh();
     });
@@ -203,7 +213,7 @@ export function TaxRatesCard({ handle, defaultCountry, rates }: { handle: string
               Cancel
             </Button>
             <Button type="submit" form="tax-rate-form" disabled={saving}>
-              {saving ? "Saving…" : dialog.id ? "Save" : "Add rate"}
+              {saving ? "Saving…" : dialog.id ? "Save" : "Add tax rate"}
             </Button>
           </DialogFooter>
         </DialogContent>

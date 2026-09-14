@@ -88,14 +88,14 @@ export function RateDialog({ handle, currency, zone, rate, onClose }: { handle: 
         setErrors({ name: first("name"), price: first("price"), conditions: first("conditions") });
         return void toast.error(res.error);
       }
-      toast.success(rate ? "Rate updated" : "Rate added");
+      toast.success(rate ? "Rate saved" : "Rate added");
       onClose();
       router.refresh();
     });
   };
 
   return (
-    <Dialog open onOpenChange={(o) => !o && onClose()}>
+    <Dialog open onOpenChange={(o) => !o && !saving && onClose()}>
       <DialogContent className="sm:max-w-lg">
         <form onSubmit={submit} className="grid gap-4" noValidate>
           <DialogHeader>
@@ -174,11 +174,11 @@ export function RateDialog({ handle, currency, zone, rate, onClose }: { handle: 
           </fieldset>
 
           <DialogFooter>
-            <Button type="button" variant="outline" onClick={onClose}>
+            <Button type="button" variant="outline" onClick={onClose} disabled={saving}>
               Cancel
             </Button>
             <Button type="submit" disabled={saving}>
-              {saving ? "Saving…" : rate ? "Save rate" : "Add rate"}
+              {saving ? "Saving…" : rate ? "Save" : "Add rate"}
             </Button>
           </DialogFooter>
         </form>

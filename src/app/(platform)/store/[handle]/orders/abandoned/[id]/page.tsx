@@ -5,9 +5,11 @@ import { requireStoreOrRedirect } from "@/server/session";
 import { storefrontUrl } from "@/lib/hosts";
 import { formatMoney } from "@/lib/money";
 import { AdminPage, Card } from "@/components/admin/page";
-import { StatusBadge } from "@/components/admin/fields";
 import { suspended } from "@/components/suspended";
-import { checkoutRef, longDateLabel, recoveryStatus } from "../format";
+import { orderPermissions } from "../../_lib/access";
+import { channelLabel, longDateLabel } from "../../_lib/format";
+import { Badge } from "../../_lib/status-badges";
+import { checkoutRef, recoveryStatus } from "../format";
 import { getAbandonedCheckout } from "../queries";
 import { RecoveryCard } from "./recovery-card";
 
@@ -36,7 +38,7 @@ function AddressBlock({ lines }: { lines: string[] }) {
 export default suspended(async function AbandonedCheckoutPage({ params }: PageProps<"/store/[handle]/orders/abandoned/[id]">) {
   const { handle, id } = await params;
   const { store } = await requireStoreOrRedirect(handle, { orders: ["read"] });
-  const checkout = await getAbandonedCheckout(store.id, id);
+  const [checkout, { canWrite }] = await Promise.all([getAbandonedCheckout(store.id, id), orderPermissions(handle)]);
   if (!checkout) notFound();
 
   const ref = checkoutRef(checkout.id);
@@ -49,7 +51,9 @@ export default suspended(async function AbandonedCheckoutPage({ params }: PagePr
       ? "Add an email address to the checkout to send a recovery email."
       : !recoveryUrl
         ? "This checkout has no recovery link."
-        : null;
+        : !canWrite
+          ? "You don't have permission to send recovery emails."
+          : null;
 
   return (
     <AdminPage
@@ -57,14 +61,14 @@ export default suspended(async function AbandonedCheckoutPage({ params }: PagePr
       title={
         <span className="flex items-center gap-2">
           {ref}
-          <StatusBadge tone={status.tone}>{status.label}</StatusBadge>
+          <Badge tone={status.tone}>{status.label}</Badge>
         </span>
       }
-      subtitle={`${longDateLabel(checkout.startedAt, store.ianaTimezone)} from Online Store`}
+      subtitle={`${longDateLabel(checkout.startedAt, store.ianaTimezone)} from ${channelLabel("web")}`}
     >
       {checkout.order && (
         <div className="mb-4 flex items-center gap-2 rounded-xl border border-[#9ce0bd] bg-[var(--p-success-bg)] px-4 py-3 text-[13px] text-[#0c5132]">
-          <CircleCheck className="size-4 shrink-0" />
+          <CircleCheck className="size-4 shrink-0" aria-hidden />
           <span>
             This checkout was completed as order{" "}
             <Link href={`/store/${handle}/orders/${checkout.order.id}`} className="font-semibold underline">
@@ -86,7 +90,7 @@ export default suspended(async function AbandonedCheckoutPage({ params }: PagePr
                       // eslint-disable-next-line @next/next/no-img-element
                       <img src={l.imageUrl} alt={l.imageAlt ?? l.title} className="h-full w-full object-cover" />
                     ) : (
-                      <ImageIcon className="size-4 text-[var(--p-text-subdued)]" />
+                      <ImageIcon className="size-4 text-[var(--p-text-subdued)]" aria-hidden />
                     )}
                   </span>
                   <div className="min-w-0 flex-1">

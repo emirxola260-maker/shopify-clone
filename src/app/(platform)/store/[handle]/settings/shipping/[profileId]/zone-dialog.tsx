@@ -41,18 +41,18 @@ export function ZoneDialog({ handle, groupId, zone, onClose }: { handle: string;
         setErrors({ name: first("name"), countries: first("countries") });
         return void toast.error(res.error);
       }
-      toast.success(zone ? "Zone updated" : "Zone created");
+      toast.success(zone ? "Zone saved" : "Zone added");
       onClose();
       router.refresh();
     });
   };
 
   return (
-    <Dialog open onOpenChange={(o) => !o && onClose()}>
+    <Dialog open onOpenChange={(o) => !o && !saving && onClose()}>
       <DialogContent className="sm:max-w-lg">
         <form onSubmit={submit} className="grid gap-4" noValidate>
           <DialogHeader>
-            <DialogTitle>{zone ? "Edit zone" : "Create zone"}</DialogTitle>
+            <DialogTitle>{zone ? "Edit zone" : "Add zone"}</DialogTitle>
             <DialogDescription>Group the countries and regions that share the same shipping rates.</DialogDescription>
           </DialogHeader>
           <Field label="Zone name" htmlFor="zoneName" error={errors.name} help="Customers won't see this.">
@@ -86,11 +86,11 @@ export function ZoneDialog({ handle, groupId, zone, onClose }: { handle: string;
             </p>
           )}
           <DialogFooter>
-            <Button type="button" variant="outline" onClick={onClose}>
+            <Button type="button" variant="outline" onClick={onClose} disabled={saving}>
               Cancel
             </Button>
             <Button type="submit" disabled={saving}>
-              {saving ? "Saving…" : zone ? "Save zone" : "Create zone"}
+              {saving ? "Saving…" : zone ? "Save" : "Add zone"}
             </Button>
           </DialogFooter>
         </form>

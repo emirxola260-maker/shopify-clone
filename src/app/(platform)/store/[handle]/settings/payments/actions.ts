@@ -38,6 +38,8 @@ export async function saveManualMethodAction(handle: string, providerId: string 
 }
 
 export async function setManualMethodEnabledAction(handle: string, providerId: string, enabled: boolean): Promise<ActionResult<void>> {
+  const parsed = parseInput(z.boolean(), enabled);
+  if (!parsed.ok) return fail(parsed.error);
   return guarded(async () => {
     const { store } = await requireStore(handle, { settings: ["write"] });
     const provider = await findManualMethod(store.id, parseProviderId(providerId));
@@ -45,7 +47,7 @@ export async function setManualMethodEnabledAction(handle: string, providerId: s
       name: provider.name,
       instructions: provider.instructions,
       additionalDetails: provider.additionalDetails,
-      enabled: enabled === true,
+      enabled: parsed.data,
     });
   });
 }

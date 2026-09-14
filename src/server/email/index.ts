@@ -2,6 +2,7 @@ import nodemailer, { type Transporter } from "nodemailer";
 import { Resend } from "resend";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { PLATFORM_NAME } from "@/lib/brand";
 
 export type SendEmailInput = {
   to: string | string[];
@@ -12,7 +13,7 @@ export type SendEmailInput = {
   replyTo?: string;
 };
 
-const defaultFrom = process.env.EMAIL_FROM ?? "Shopify Clone <no-reply@localhost>";
+const defaultFrom = process.env.EMAIL_FROM ?? `${PLATFORM_NAME} <no-reply@localhost>`;
 
 /**
  * Transport selection (EMAIL_TRANSPORT):

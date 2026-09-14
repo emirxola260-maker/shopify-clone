@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useState, useTransition } from "react";
+import { useLayoutEffect, useState, useTransition } from "react";
 import { Pencil, Plus, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import { Card } from "@/components/admin/page";
@@ -35,6 +35,16 @@ export function TaxOverridesCard({ handle, defaultCountry, overrides, collection
     setErrors((e) => ({ ...e, [k]: undefined, ...(k === "isShipping" && { collectionId: undefined }) }));
   };
 
+  // transient dialogs close when a navigation hides this page (Next keeps visited routes mounted),
+  // so history back/forward never brings back a half-filled form or a pending delete confirmation
+  useLayoutEffect(
+    () => () => {
+      setDialog((d) => ({ ...d, open: false }));
+      setConfirm((c) => ({ ...c, open: false }));
+    },
+    [],
+  );
+
   const openDialog = (o: TaxOverrideRow | null) => {
     setErrors({});
     setFormError(null);
@@ -64,7 +74,7 @@ export function TaxOverridesCard({ handle, defaultCountry, overrides, collection
         setFormError(res.fieldErrors ? null : res.error);
         return void toast.error(res.error);
       }
-      toast.success(dialog.id ? "Tax override updated" : "Tax override added");
+      toast.success(dialog.id ? "Tax override saved" : "Tax override added");
       setDialog((d) => ({ ...d, open: false }));
       router.refresh();
     });
@@ -82,7 +92,6 @@ export function TaxOverridesCard({ handle, defaultCountry, overrides, collection
     });
   };
 
-
   return (
     <>
       <Card
@@ -90,7 +99,7 @@ export function TaxOverridesCard({ handle, defaultCountry, overrides, collection
         padded={false}
         actions={
           <Button type="button" variant="outline" size="sm" onClick={() => openDialog(null)}>
-            <Plus /> Add override
+            <Plus /> Add tax override
           </Button>
         }
       >
@@ -98,7 +107,10 @@ export function TaxOverridesCard({ handle, defaultCountry, overrides, collection
           Charge a different rate for products in a collection, or for shipping, in a country or region. An override replaces the regular rates for the items it matches; when a product is in more than one overridden collection, the lowest rate applies.
         </p>
         {overrides.length === 0 ? (
-          <p className="border-t border-[var(--p-border)] px-4 py-8 text-center text-[13px] text-[var(--p-text-subdued)]">No overrides. Every product and shipping rate uses the regular rates above.</p>
+          <div className="border-t border-[var(--p-border)] px-4 py-10 text-center">
+            <p className="text-sm font-medium">No tax overrides</p>
+            <p className="mx-auto mt-1 max-w-sm text-[13px] text-[var(--p-text-subdued)]">Every product and shipping rate uses the regular rates above.</p>
+          </div>
         ) : (
           <div className="overflow-x-auto">
             <table aria-label="Tax overrides" className="w-full text-[13px] whitespace-nowrap">
@@ -240,7 +252,7 @@ export function TaxOverridesCard({ handle, defaultCountry, overrides, collection
               Cancel
             </Button>
             <Button type="submit" form="tax-override-form" disabled={saving}>
-              {saving ? "Saving…" : dialog.id ? "Save" : "Add override"}
+              {saving ? "Saving…" : dialog.id ? "Save" : "Add tax override"}
             </Button>
           </DialogFooter>
         </DialogContent>

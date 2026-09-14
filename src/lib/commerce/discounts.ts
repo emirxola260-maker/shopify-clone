@@ -18,7 +18,9 @@
  * - Minimum requirements are measured on pre-discount amounts of the requirement lines
  *   (entitled lines, or the "customer buys" lines for BXGY); gift-card lines never count.
  * - A CUSTOMERS-only discount with no identified customer is CUSTOMER_REQUIRED (prompt to log
- *   in / enter email); an identified customer not on the list is CUSTOMER_NOT_ELIGIBLE.
+ *   in / enter email); an identified customer not on the list is CUSTOMER_NOT_ELIGIBLE. A blank
+ *   (empty or whitespace-only) customer id or email counts as absent. Emails are never compared here:
+ *   the caller resolves DiscountUsage by customer id or case-insensitive email into `usedDiscountIds`.
  * - Free-shipping destination rules are checked only once a country is known, so a code entered
  *   before the address is provisionally accepted. `includeRestOfWorld` matches when the caller
  *   says the destination fell into the store's rest-of-world zone.
@@ -29,12 +31,25 @@
  * - BXGY: sets and rewarded units are planned at eligibility time on original unit prices. Units
  *   are never both prerequisite and reward; rewards are the cheapest entitled units, and a unit
  *   that is also a prerequisite is only rewarded while the remaining prerequisites still qualify.
- *   PURCHASE_AMOUNT offers repeat per multiple of `customerBuysAmount` (capped by usesPerOrderLimit).
- *   A plan with zero sets is BXGY_PREREQ. Reward amounts are computed on the line's current
- *   (already discounted) total, so BXGY compounds like any other product discount.
- * - Automatic discounts are ranked by their value estimated alone on the undiscounted cart; ties
- *   keep the caller's order. Ineligible automatic discounts are dropped silently (only codes are reported).
+ *   The plan maximises the number of sets first, then picks the cheapest rewards. Every set needs its
+ *   full customerGetsQuantity in the cart (no partial last set). Zero-priced units (free samples,
+ *   gifts) are neither counted as bought nor rewarded: a free unit must not unlock a paid one, and a
+ *   reward must not be wasted on a unit that costs nothing.
+ *   PURCHASE_AMOUNT offers repeat per multiple of `customerBuysAmount` (capped by usesPerOrderLimit); a missing
+ *   or zero amount counts as one minor unit, never as "buy nothing". A plan with zero sets is BXGY_PREREQ.
+ * - Units are discounted per unit, not by line average: each line tracks groups of units by remaining value.
+ *   A BXGY reward takes the line's cheapest remaining units and compounds on them; a fixed amount per item is
+ *   capped at what each unit still costs. So a unit an earlier BXGY made free absorbs nothing more (an
+ *   overlapping second offer adds nothing on it) and no discount spills onto the paid units that are the
+ *   offer's prerequisites. Percentages and amounts split across lines stay proportional to what a line costs.
+ * - Automatic discounts are ranked by the value each adds on top of the accepted codes (codes always stay, so
+ *   an automatic discount they make redundant must not outrank, and knock out, one that is worth something);
+ *   ties go to the smaller id (uuid v7: the older discount), never to the caller's array order. Ineligible
+ *   automatic discounts are dropped silently (only codes are reported).
+ * - Within a class, discounts apply in combination-set order (codes in entry order, then automatic by
+ *   rank), each on what the previous ones left.
  * - Percentages are clamped to 0..10000 bps and amounts to >= 0; zero-amount allocations are not recorded.
+ *   A line never absorbs more than its remaining (non-negative) total, so invalid negative lines get nothing.
  * - Application indexes are 0-based in application order.
  */
 import { applyBps, splitProportionally } from "@/lib/money";
@@ -211,8 +226,14 @@ export type DiscountEvaluation = {
 
 // ───────────────────────── internal state ─────────────────────────
 
-/** Mutable per-line working state. */
-type WorkLine = { src: DiscountCartLine; originalTotal: number; discountedTotal: number; orderAllocated: number };
+/** Units of one line that still cost the same: together they cost `total` after the PRODUCT discounts so far. */
+type UnitGroup = { units: number; total: number };
+
+/**
+ * Mutable per-line working state. A line starts as one group of identical units; a BXGY reward splits the rewarded units
+ * off into their own group, so later per-unit discounts see which units are already cheaper (Σ groups.total == discountedTotal).
+ */
+type WorkLine = { src: DiscountCartLine; originalTotal: number; discountedTotal: number; orderAllocated: number; groups: UnitGroup[] };
 
 /** Rewarded units per line id for a BXGY discount. */
 type BxgyPlan = Map<string, number>;
@@ -296,7 +317,7 @@ function qtyOf(l: WorkLine): number {
 function freshLines(lines: readonly DiscountCartLine[]): WorkLine[] {
   return lines.map((src) => {
     const originalTotal = src.unitPrice * src.quantity;
-    return { src, originalTotal, discountedTotal: originalTotal, orderAllocated: 0 };
+    return { src, originalTotal, discountedTotal: originalTotal, orderAllocated: 0, groups: [{ units: Math.max(0, src.quantity), total: originalTotal }] };
   });
 }
 
@@ -380,12 +401,15 @@ function checkEligibility(d: DiscountDefinition, lines: WorkLine[], ctx: Context
 /** BXGY parameters normalised: prerequisite measure is units (QUANTITY) or minor units (PURCHASE_AMOUNT). */
 type BxgyTerms = { byAmount: boolean; perSet: number; getQty: number; limit: number };
 
-/** Reads the BXGY terms with safe defaults (1 unit to buy, 1 to get, no per-order limit). */
+/**
+ * Reads the BXGY terms with safe defaults (1 unit or 1 minor unit to buy, 1 to get, no per-order limit). A missing or zero
+ * purchase amount must not mean "buy nothing": that would make every entitled unit free, so each set still needs a paid unit.
+ */
 function bxgyTerms(d: DiscountDefinition): BxgyTerms {
   const byAmount = d.customerBuysValueType === "PURCHASE_AMOUNT";
   return {
     byAmount,
-    perSet: byAmount ? Math.max(0, d.customerBuysAmount ?? 0) : Math.max(1, d.customerBuysQuantity ?? 1),
+    perSet: byAmount ? Math.max(1, d.customerBuysAmount ?? 1) : Math.max(1, d.customerBuysQuantity ?? 1),
     getQty: Math.max(1, d.customerGetsQuantity ?? 1),
     limit: d.usesPerOrderLimit === null ? Number.POSITIVE_INFINITY : Math.max(0, d.usesPerOrderLimit),
   };
@@ -414,15 +438,26 @@ function selectRewards(sortedScope: WorkLine[], prereqIds: Set<string>, terms: B
   return needed === 0 ? plan : null;
 }
 
-/** Largest number of sets (binary search; feasibility is monotone) and its reward plan, or null for zero sets. */
-function planBxgy(d: DiscountDefinition, scope: WorkLine[], prereqs: WorkLine[]): BxgyPlan | null {
+/** A line whose units cost something; zero-priced units are neither bought nor rewarded by BXGY. */
+function isPaid(l: WorkLine): boolean {
+  return l.src.unitPrice > 0 && qtyOf(l) > 0;
+}
+
+/**
+ * Largest number of sets (binary search; feasibility is monotone) and its reward plan, or null for zero sets.
+ * Only paid units take part: a free unit (sample, gift) would otherwise either absorb a reward worth
+ * nothing or count as a purchased prerequisite and unlock a paid unit for free.
+ */
+function planBxgy(d: DiscountDefinition, entitled: WorkLine[], prerequisites: WorkLine[]): BxgyPlan | null {
   const terms = bxgyTerms(d);
+  const scope = entitled.filter(isPaid);
+  const prereqs = prerequisites.filter(isPaid);
   const measure = terms.byAmount ? sumOf(prereqs, (l) => l.originalTotal) : sumOf(prereqs, qtyOf);
-  if (prereqs.length === 0 || measure < terms.perSet) return null;
+  if (prereqs.length === 0 || scope.length === 0 || measure < terms.perSet) return null;
   const sorted = [...scope].sort((x, y) => x.src.unitPrice - y.src.unitPrice);
   const prereqIds = new Set(prereqs.map((l) => l.src.id));
   const byGets = Math.floor(sumOf(scope, qtyOf) / terms.getQty);
-  const byBuys = terms.perSet > 0 ? Math.floor(measure / terms.perSet) : byGets;
+  const byBuys = Math.floor(measure / terms.perSet);
   let lo = 0;
   let hi = Math.min(byGets, byBuys, terms.limit);
   while (lo < hi) {
@@ -481,19 +516,80 @@ function openApplication(rec: Recorder, c: Candidate): DiscountApplicationResult
   return app;
 }
 
-/** What a line can still absorb: PRODUCT up to its discounted total, ORDER up to what order discounts left. */
+/**
+ * What a line can still absorb: PRODUCT up to its discounted total, ORDER up to what order discounts left.
+ * Never negative, so an invalid (negative) line can neither receive a discount nor act as a negative
+ * weight that pushes a fixed amount above its value on the other lines.
+ */
 function roomOf(cls: DiscountClass, l: WorkLine): number {
-  return cls === "PRODUCT" ? l.discountedTotal : l.discountedTotal - l.orderAllocated;
+  return Math.max(0, cls === "PRODUCT" ? l.discountedTotal : l.discountedTotal - l.orderAllocated);
 }
 
-/** Records an allocation capped at the line's room (never below zero); PRODUCT also reduces discountedTotal. */
+/** Records a positive amount against a line. */
+function recordLine(rec: Recorder, app: DiscountApplicationResult, l: WorkLine, amt: number): void {
+  rec.allocations.push({ applicationIndex: app.index, target: l.src.id, amount: amt });
+  app.totalAllocated += amt;
+}
+
+/**
+ * Records an allocation capped at the line's room (never below zero). PRODUCT also reduces discountedTotal, taking the
+ * amount from the line's unit groups in proportion to what each still costs: a percentage or a split amount treats every unit alike.
+ */
 function allocateLine(rec: Recorder, app: DiscountApplicationResult, l: WorkLine, amount: number): void {
   const amt = Math.min(Math.max(0, amount), roomOf(app.discountClass, l));
   if (amt <= 0) return;
-  if (app.discountClass === "PRODUCT") l.discountedTotal -= amt;
-  else l.orderAllocated += amt;
-  rec.allocations.push({ applicationIndex: app.index, target: l.src.id, amount: amt });
-  app.totalAllocated += amt;
+  if (app.discountClass === "PRODUCT") {
+    const cuts = splitProportionally(amt, l.groups.map((g) => Math.max(0, g.total)));
+    l.groups.forEach((g, i) => (g.total -= cuts[i]));
+    l.discountedTotal -= amt;
+  } else {
+    l.orderAllocated += amt;
+  }
+  recordLine(rec, app, l, amt);
+}
+
+/**
+ * PRODUCT allocation given per unit group (a fixed amount per item, a BXGY reward): each cut is capped at what its group
+ * still costs, so a unit that is already free absorbs nothing and nothing spills onto the line's other units.
+ */
+function allocateUnits(rec: Recorder, app: DiscountApplicationResult, l: WorkLine, cuts: readonly number[]): void {
+  const parts = l.groups.map((g, i) => Math.min(Math.max(0, cuts[i] ?? 0), Math.max(0, g.total)));
+  const amt = sumOf(parts, (p) => p);
+  if (amt <= 0) return;
+  l.groups.forEach((g, i) => (g.total -= parts[i]));
+  l.discountedTotal -= amt;
+  recordLine(rec, app, l, amt);
+}
+
+/** Orders unit groups by remaining value per unit, cheapest first (cross-multiplied: no fractions). */
+function cheaperPerUnit(a: UnitGroup, b: UnitGroup): number {
+  return a.total * b.units - b.total * a.units;
+}
+
+/**
+ * Moves a line's `units` cheapest units (lowest remaining value per unit) into groups of their own and returns their indexes.
+ * A group taken in part is split, its value shared half-up between the taken and the remaining units.
+ */
+function isolateCheapestUnits(l: WorkLine, units: number): Set<number> {
+  const order = l.groups
+    .map((g, i) => ({ g, i }))
+    .filter(({ g }) => g.units > 0)
+    .sort((x, y) => cheaperPerUnit(x.g, y.g) || x.i - y.i);
+  const picked = new Set<number>();
+  let left = units;
+  for (const { g, i } of order) {
+    if (left <= 0) break;
+    const take = Math.min(left, g.units);
+    if (take < g.units) {
+      const value = unitsValue(g.total, g.units, take);
+      l.groups.push({ units: g.units - take, total: g.total - value });
+      g.units = take;
+      g.total = value;
+    }
+    picked.add(i);
+    left -= take;
+  }
+  return picked;
 }
 
 /** Splits min(total, Σ room) across lines proportionally to their room; parts sum exactly. */
@@ -503,26 +599,30 @@ function splitAcross(rec: Recorder, app: DiscountApplicationResult, lines: WorkL
   splitProportionally(capped, weights).forEach((part, i) => allocateLine(rec, app, lines[i], part));
 }
 
-/** BASIC product discount: percentage per line, fixed per item, or fixed split across entitled lines. */
+/** BASIC product discount: percentage per line, fixed per item (per unit, capped at what each unit still costs), or fixed split across entitled lines. */
 function applyBasicProduct(rec: Recorder, app: DiscountApplicationResult, d: DiscountDefinition, lines: WorkLine[]): void {
   const scope = entitledLines(d, lines);
   if (valueTypeOf(d) === "PERCENTAGE") {
     for (const l of scope) allocateLine(rec, app, l, applyBps(l.discountedTotal, bpsOf(d)));
   } else if (d.appliesOnEachItem) {
-    for (const l of scope) allocateLine(rec, app, l, amountOf(d) * qtyOf(l));
+    for (const l of scope) allocateUnits(rec, app, l, l.groups.map((g) => amountOf(d) * g.units));
   } else {
     splitAcross(rec, app, scope, amountOf(d));
   }
 }
 
-/** BXGY: discounts the planned reward units, valued on each line's current total. */
+/**
+ * BXGY: discounts the planned reward units of each line, taken from the line's cheapest remaining units. A unit an earlier
+ * offer already rewarded is the cheapest, so an overlapping offer compounds on that same unit instead of spilling onto paid ones.
+ */
 function applyBxgy(rec: Recorder, app: DiscountApplicationResult, d: DiscountDefinition, plan: BxgyPlan, lines: WorkLine[]): void {
+  const percentage = valueTypeOf(d) === "PERCENTAGE";
   for (const l of lines) {
     const units = plan.get(l.src.id) ?? 0;
     if (units === 0) continue;
-    const base = unitsValue(l.discountedTotal, qtyOf(l), units);
-    const amt = valueTypeOf(d) === "PERCENTAGE" ? applyBps(base, bpsOf(d)) : Math.min(base, amountOf(d) * units);
-    allocateLine(rec, app, l, amt);
+    const rewarded = isolateCheapestUnits(l, units);
+    const cuts = l.groups.map((g, i) => (!rewarded.has(i) ? 0 : percentage ? applyBps(g.total, bpsOf(d)) : amountOf(d) * g.units));
+    allocateUnits(rec, app, l, cuts);
   }
 }
 
@@ -558,10 +658,15 @@ function applyCandidate(rec: Recorder, c: Candidate, lines: WorkLine[], ctx: Con
 
 // ───────────────────────── combination set ─────────────────────────
 
-/** Normalises the caller's context (usage history as a Set). */
+/** A blank (empty or whitespace-only) identifier is no identity at all. */
+function presentOrNull(value: string | null | undefined): string | null {
+  return value != null && value.trim() !== "" ? value : null;
+}
+
+/** Normalises the caller's context (usage history as a Set, blank customer id / email as absent). */
 function toContext(context: DiscountContext): Context {
   const { usedDiscountIds, ...rest } = context;
-  return { ...rest, used: new Set<string>(usedDiscountIds) };
+  return { ...rest, customerId: presentOrNull(rest.customerId), email: presentOrNull(rest.email), used: new Set<string>(usedDiscountIds) };
 }
 
 /** Entered codes in entry order: eligibility first, then mutual combinability with codes accepted earlier. */
@@ -581,21 +686,52 @@ function acceptCodes(codes: readonly EnteredDiscountCode[], lines: WorkLine[], c
   return accepted;
 }
 
-/** Value of a discount applied alone to the undiscounted cart. */
-function estimateValue(c: Candidate, source: readonly DiscountCartLine[], ctx: Context): number {
-  return applyCandidate(newRecorder(ctx), c, freshLines(source), ctx).totalAllocated;
+/** Application order: PRODUCT → ORDER → SHIPPING, keeping the given order within a class. */
+function inClassOrder(candidates: readonly Candidate[]): Candidate[] {
+  return [...candidates].sort((a, b) => CLASS_RANK[classOf(a.discount)] - CLASS_RANK[classOf(b.discount)]);
 }
 
-/** Eligible automatic discounts ranked by estimated value (desc); ties keep the caller's order. */
-function rankAutomatic(automatic: readonly DiscountDefinition[], source: readonly DiscountCartLine[], lines: WorkLine[], ctx: Context): Candidate[] {
+/**
+ * What `c` adds on top of the accepted codes, applied with them to a fresh copy of the cart. Codes always stay, so an
+ * automatic discount is only worth what they leave: valued alone, one the codes make redundant (shipping already free,
+ * subtotal already gone) would outrank, and then knock out, an automatic discount that is really worth something.
+ */
+function estimateValue(c: Candidate, codes: readonly Candidate[], source: readonly DiscountCartLine[], ctx: Context): number {
+  const rec = newRecorder(ctx);
+  const lines = freshLines(source);
+  let value = 0;
+  for (const x of inClassOrder([...codes, c])) {
+    const app = applyCandidate(rec, x, lines, ctx);
+    if (x === c) value = app.totalAllocated;
+  }
+  return value;
+}
+
+/** Locale-independent string order (code units), so ranking is the same on every server. */
+function compareIds(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/**
+ * Eligible automatic discounts ranked by estimated value on top of the accepted codes (desc), ties by id (asc; ids are
+ * uuid v7, so the older discount wins). Automatic discounts are loaded without an ORDER BY, so the caller's order
+ * must not decide which of two equal offers is applied (it would flip the pricing hash between requests).
+ */
+function rankAutomatic(
+  automatic: readonly DiscountDefinition[],
+  codes: readonly Candidate[],
+  source: readonly DiscountCartLine[],
+  lines: WorkLine[],
+  ctx: Context,
+): Candidate[] {
   const ranked: { c: Candidate; value: number }[] = [];
   for (const d of automatic) {
     const result = checkEligibility(d, lines, ctx);
     if (!result.ok) continue;
     const c: Candidate = { discount: d, code: null, plan: result.plan };
-    ranked.push({ c, value: estimateValue(c, source, ctx) });
+    ranked.push({ c, value: estimateValue(c, codes, source, ctx) });
   }
-  return ranked.sort((a, b) => b.value - a.value).map((r) => r.c);
+  return ranked.sort((a, b) => b.value - a.value || compareIds(a.c.discount.id, b.c.discount.id)).map((r) => r.c);
 }
 
 /** Adds each ranked automatic discount that combines with everything accepted so far. */
@@ -640,9 +776,8 @@ export function evaluateDiscounts(input: EvaluateDiscountsInput): DiscountEvalua
   const lines = freshLines(input.lines);
   const rejected: RejectedDiscountCode[] = [];
   const codes = acceptCodes(input.codes, lines, ctx, rejected);
-  const accepted = addAutomatic(codes, rankAutomatic(input.automatic, input.lines, lines, ctx));
-  const ordered = [...accepted].sort((a, b) => CLASS_RANK[classOf(a.discount)] - CLASS_RANK[classOf(b.discount)]);
+  const accepted = addAutomatic(codes, rankAutomatic(input.automatic, codes, input.lines, lines, ctx));
   const rec = newRecorder(ctx);
-  for (const c of ordered) applyCandidate(rec, c, lines, ctx);
+  for (const c of inClassOrder(accepted)) applyCandidate(rec, c, lines, ctx);
   return { lines: lines.map(toLineResult), applications: rec.applications, allocations: rec.allocations, totals: totalsOf(lines, rec), rejected };
 }

@@ -31,9 +31,9 @@ The project is decomposed into six phases. Each phase is a shippable increment w
 
 | Surface | Production | Local |
 |---|---|---|
-| Platform: login, store picker, admin | `https://<root>/…`, admin at `/store/{handle}/…` | `http://localhost:3000/…` |
-| Storefront | `https://{handle}.<root>` and custom domains | `http://{handle}.localhost:3000` (Chrome/Firefox resolve `*.localhost` to 127.0.0.1) |
-| Path fallback (no wildcard domain yet) | `https://<root>/s/{handle}` | `http://localhost:3000/s/{handle}` |
+| Platform: login, store picker, admin | `https://<root>/…`, admin at `/store/{handle}/…` | `http://localhost:3210/…` |
+| Storefront | `https://{handle}.<root>` and custom domains | `http://{handle}.localhost:3210` (Chrome/Firefox resolve `*.localhost` to 127.0.0.1) |
+| Path fallback (no wildcard domain yet) | `https://<root>/s/{handle}` | `http://localhost:3210/s/{handle}` |
 
 - `src/proxy.ts` (Next 16 renamed middleware to `proxy`; Node runtime only) reads the Host header. Storefront hosts are rewritten to `/s/{handle}/{path}`; custom domains are resolved through a cached `Domain → store` lookup. `/api/*`, `/_next/*` and static files are never rewritten.
 - Two root layouts through route groups: `src/app/(platform)/` and `src/app/(storefront)/s/[store]/`.
@@ -43,7 +43,7 @@ The project is decomposed into six phases. Each phase is a shippable increment w
 
 - One Better Auth instance with the Prisma adapter and plugins: `organization` (store = organization, staff = members with role-based access control statements), `admin` (you, the platform owner), `emailOTP` (passwordless customer login on storefronts), `nextCookies`.
 - `Store.id` **is** `organization.id` (1:1 sharing the primary key). The session's `activeOrganizationId` is the store being administered.
-- Staff sessions live in a cookie on the root host; customer sessions live in a cookie on each storefront host. Cookies are host-scoped, so no cross-subdomain cookie configuration is needed and a customer of store A is not logged in on store B. `trustedOrigins` lists `http://*.localhost:3000` and `https://*.<root>`.
+- Staff sessions live in a cookie on the root host; customer sessions live in a cookie on each storefront host. Cookies are host-scoped, so no cross-subdomain cookie configuration is needed and a customer of store A is not logged in on store B. `trustedOrigins` lists `http://*.localhost:3210` and `https://*.<root>`.
 - Customers are a store-scoped `Customer` row with an optional link to the global `user` row. The same email can be a customer of several stores, each with its own record, as in Shopify.
 - Every Server Action re-validates: parse input with Zod, `requireStore(handle, permission)` (session + membership + permission), then call the service. Next.js documents that Server Functions are reachable by direct POST, so this is not optional.
 - Unverified detail to test first in Phase 0: session cookies on `{handle}.localhost` subdomains (Better Auth has no official recipe). Fallback is the path mode `/s/{handle}`.
@@ -130,7 +130,7 @@ shopify-clone/                      (package name; lives directly in this folder
 
 ### Phase 0 — Foundation (platform, auth, admin shell, deploy pipeline)
 Scaffold, local Supabase stack, Prisma schema + migrations + seed, Better Auth with organizations, host routing, platform pages (sign up, log in, verify email, store picker, create-store wizard), Polaris-style admin shell with all navigation entries (empty states), storage + email adapters, test tooling, first Vercel deploy with the Supabase Marketplace integration.
-**Done when:** you sign up, create two stores, switch between them in the admin, and `store-a.localhost:3000` / `store-b.localhost:3000` render a placeholder storefront with the store's name; `pnpm test`, `pnpm typecheck`, `pnpm build` pass; the same works on the Vercel URL in path mode.
+**Done when:** you sign up, create two stores, switch between them in the admin, and `store-a.localhost:3210` / `store-b.localhost:3210` render a placeholder storefront with the store's name; `pnpm test`, `pnpm typecheck`, `pnpm build` pass; the same works on the Vercel URL in path mode.
 
 ### Phase 1 — Catalog and storefront
 Admin: products (list with tabs/filters/bulk actions, editor with media, options → variants, pricing, inventory per location, shipping, SEO, contextual save bar), collections (manual + automated rules), inventory page, locations, files library, navigation menus, basic theme settings. Storefront (Dawn-style): header/footer, home sections, collection pages with filters and sorting, product page with variant picker, search, cart page + drawer (server cart via cookie), policy pages, sitemap/robots/metadata.
@@ -169,7 +169,7 @@ npx shadcn@latest add --yes sidebar sheet command calendar chart sonner table fo
 Files to create, in order:
 
 1. `next.config.ts`: `cacheComponents: true`, `images.remotePatterns` (Supabase host + local API), `dangerouslyAllowLocalIP` in dev only.
-2. `supabase/config.toml`: `[auth] enabled = false`; `[storage.buckets.media]` with `public = true`, `file_size_limit = "25MiB"`, image/video MIME types (applied locally on `supabase start`; the CLI can push the same config to the hosted project). `.env.local` from `supabase status -o json` (`DB_URL`, `API_URL`, `S3_PROTOCOL_ACCESS_KEY_ID`, `S3_PROTOCOL_ACCESS_KEY_SECRET`, `S3_PROTOCOL_REGION=local`, S3 endpoint `http://127.0.0.1:54321/storage/v1/s3`) + `BETTER_AUTH_SECRET` (`npx auth@latest secret`), `BETTER_AUTH_URL`, `ROOT_DOMAIN=localhost:3000`, SMTP host/port for Mailpit.
+2. `supabase/config.toml`: `[auth] enabled = false`; `[storage.buckets.media]` with `public = true`, `file_size_limit = "25MiB"`, image/video MIME types (applied locally on `supabase start`; the CLI can push the same config to the hosted project). `.env.local` from `supabase status -o json` (`DB_URL`, `API_URL`, `S3_PROTOCOL_ACCESS_KEY_ID`, `S3_PROTOCOL_ACCESS_KEY_SECRET`, `S3_PROTOCOL_REGION=local`, S3 endpoint `http://127.0.0.1:54321/storage/v1/s3`) + `BETTER_AUTH_SECRET` (`npx auth@latest secret`), `BETTER_AUTH_URL`, `ROOT_DOMAIN=localhost:3210`, SMTP host/port for Mailpit.
 3. `prisma/schema.prisma` with the Phase 0 slice of Appendix A (Store, Domain, Location, File, Event, Job); each later phase adds its own domain's models from the appendix in a new migration, so the design is fixed up front but materialized incrementally. `prisma.config.ts` (schema path, `migrations.seed = "tsx prisma/seed.ts"`, `datasource.url = env("DIRECT_URL")`), `src/server/db.ts` singleton with `PrismaPg`. Run `npx auth@latest generate` to emit the Better Auth models, then `prisma migrate dev --name init`. Partial unique indexes and CHECK constraints (one default location, one primary domain, one published theme, …) are hand-written SQL inside the migration files.
 4. `src/server/auth.ts` (plugins above; `emailAndPassword` with verification email; `organization` with access-control statements for `products, orders, customers, discounts, content, analytics, settings, staff` and roles owner/admin/staff/limited; `allowUserToCreateOrganization` gated by `PLATFORM_SIGNUP_MODE`), `src/app/api/auth/[...all]/route.ts`, `src/lib/auth-client.ts`, `src/server/permissions.ts` with `requireUser()` / `requireStore(handle, permission)`.
 5. `src/proxy.ts` host routing + `src/server/modules/stores` (create store: organization + `Store` + default location, menus, policies, theme, notification templates, shipping profile) + `getStoreByHandle` (`'use cache'`, tagged).
@@ -190,7 +190,7 @@ Files to create, in order:
 
 ## Verification
 
-- **Local runbook:** `npx supabase start` → `pnpm db:migrate && pnpm db:seed` → `pnpm dev` → admin at http://localhost:3000, storefront at http://demo.localhost:3000, Mailpit at http://127.0.0.1:54324, Studio at http://127.0.0.1:54323. For Phase 2: `stripe listen --forward-to localhost:3000/api/stripe/webhook`.
+- **Local runbook:** `npx supabase start` → `pnpm db:migrate && pnpm db:seed` → `pnpm dev` → admin at http://localhost:3210, storefront at http://demo.localhost:3210, Mailpit at http://127.0.0.1:54324, Studio at http://127.0.0.1:54323. For Phase 2: `stripe listen --forward-to localhost:3210/api/stripe/webhook`. The dev server uses port 3210 (set in the `dev` script and `ROOT_DOMAIN`) so it never collides with other local apps on 3000; the local database runs on 5433 (`pnpm db:local:start`) when Docker is unavailable.
 - **Automated:** Vitest unit specs for every calculator; integration specs for services against the local database (reset between runs); Playwright flows: sign up → create store → create product → storefront add to cart → checkout with test card → order appears in admin → refund. `pnpm build` must pass with Cache Components enabled.
 - **Manual per phase:** the "done when" checks above, executed in the in-app browser, plus the Vercel deployment in path mode after each phase.
 
@@ -1933,3 +1933,35 @@ Risks to manage from day one:
 - `ProductVariant.optionValuesKey` is recomputed only inside the variant service.
 
 Not verified against shopify.dev (Shopify help-center knowledge or our own rule): discount sequencing PRODUCT → ORDER → SHIPPING and code-over-automatic precedence; "minimum requirement applies to entitled items only"; inventory timing (available → committed on placement, on-hand drop on fulfillment); abandoned-checkout email delays (default 10 h); `OrderAdjustment` discrepancy reason values (modelled as text); exact `CollectionSortOrder` enum spellings; nested `DiscountCustomerGets` / `DiscountMinimumRequirement` union field names; `UnitSystem` and customer-accounts setting values. Everything else in Appendix A (Product, ProductVariant, ProductOption/Value, Media, Collection rules, InventoryItem/Level, Location, Order, LineItem, Fulfillment/FulfillmentOrder/Hold/Event, Refund objects, OrderTransaction kinds/statuses, DraftOrder, Customer, MailingAddress, discount code/automatic types, GiftCard, Metafield/Metaobject, Delivery profile/zone/method/condition/local pickup, TaxLine, Market, Menu/MenuItem, Page, Blog/Article, UrlRedirect, ShopPolicy, WebhookSubscription topics, staff permissions, Shop, Domain, OnlineStoreTheme, AbandonedCheckout, Storefront Cart, DeliveryMethodType, DiscountApplication enums, inventory adjustment reasons) was checked against the fetched pages.
+
+## Appendix J — Phase 2 as built: deliberate deviations and deferred items
+
+Recorded after the Phase 2 engine audit (2026-09-14) so later phases know what is intentionally different or still missing.
+
+**Deviations from the text above (intentional)**
+- A discount code the cart doesn't qualify for (including NOT_COMBINABLE) is refused with a message and not saved on the cart. Appendix F keeps it with `applicable = false`; buyers found the stuck, inapplicable code confusing. A CUSTOMER_REQUIRED code is still kept.
+- Refunds always split across the order's payments automatically (gift cards first, then newest capture); the admin cannot pick the parent transaction (`transactions[]` input of refundCreate is not supported).
+- Refunded shipping tax is prorated from the stored shipping TaxLine, never recomputed from the rate, so a refund can't return more tax than was charged.
+- Unshipped units refunded with "restock" go back to the fulfillment order's own location (they were committed there); the requested location only applies to returned (shipped) units.
+- Refund proration spreads a line's discounted total evenly per unit, so refunding the paid unit of a buy-one-get-one line returns half the line's price.
+- Cancelling a paid order refunds first; the emptied fulfillment orders then read CLOSED rather than CANCELLED (the order's fulfillment status is the same either way).
+- Customer.amountSpent follows money kept plus money still owed per order (it drops when items are removed, refunded or the order is cancelled).
+- Percentage product discounts are recorded with allocation method EACH (Shopify's API reports "across" for them; only relevant for exports).
+
+**Card payment rules adopted after the Phase 2 review (these refine Appendix C)**
+- A PaymentIntent is never re-priced in place. Any change to the cart or the checkout (contact, address, delivery, codes) cancels the open intent and releases its stock hold; paying requests a fresh intent for exactly the price on screen (the view exposes a `paymentKey` that changes with it). An intent is reused only when its amount and pricing hash still match.
+- The open intent is cancelled before the new price is frozen, and freezes are serialized with the cart row lock, so an intent can never be paid at a stale amount.
+- "Complete order" with a manual method first settles a card intent: one that already succeeded becomes the order, one still processing blocks the manual order, an open one is cancelled.
+- Money Stripe took is never dropped: a successful intent the cart has since replaced still becomes the order (flagged), and a successful intent for a checkout that is already an order is recorded on that order with a critical "duplicate payment" alert.
+- A declined card keeps the stock hold (the same intent can be retried with another card); holds end on expiry, a checkout change, cancellation or order placement. Only the cart's current intent can release the cart's hold.
+- Capturing an authorization never takes more than the order still owes (items may have been taken off); the remainder is released.
+- An admin card refund whose Stripe call got no answer stays PENDING (never FAILED) until the refund.* webhook reports it; only a definite Stripe rejection marks it failed. Refunds carry an idempotency key from the form, so a repeated submission re-sends the same call instead of refunding twice.
+
+**Known gaps (tracked, not yet built)**
+- A DENY line that only several locations can cover together is reported out of stock: routing places a whole line at one location (`it.fails` KNOWN GAP test in tests/unit/commerce/pricing.test.ts). Fix together with reservations by splitting a line's quantity across locations.
+- Rest-of-world free shipping (`includeRestOfWorld`) needs a Discount column, the mapping in checkout/context.ts and the rest-of-world zone match exposed by shipping/pricing.
+- Customer-specific discounts need the checkout to know the customer (customer accounts, Phase 3); a guest whose email belongs to an eligible customer gets "Log in to use this code".
+- Gift cards (Phase 3): balances as a payment method, the PaymentIntent for total − gift cards, GiftCardTransaction ledger, GIFT_CARD_ISSUE job; checkout currently treats every line as a non-gift card.
+- Outbound webhooks (Phase 5): WEBHOOK_DELIVERY jobs for orders/refunds/inventory/checkouts are defined but not enqueued.
+- Also later: manual fulfillment holds and release, scheduled fulfillment (fulfillAt + "fulfill now"), moving a fulfillment order to another location, recording a partial manual payment, draft-order `reserveInventoryUntil`, VARIANTS_IN/OUT_OF_STOCK events, BEST_SELLING_RECOMPUTE, a STRIPE_EVENT_REPROCESS job for FAILED webhook rows (Stripe retries them for 3 days today), and a reconcile job for incremented counters.
+- Live Stripe verification (test card 4242, refunds visible in the Stripe dashboard) needs Stripe test keys in .env.local; the card path is covered by integration tests with a simulated Stripe client and real webhook signatures.

@@ -1,7 +1,7 @@
 "use server";
 
 import * as z from "zod";
-import { AuthError, requireStore } from "@/server/session";
+import { requireStore } from "@/server/session";
 import {
   addFulfillmentEvent,
   addTimelineComment,
@@ -10,32 +10,22 @@ import {
   cancelOrder,
   capturePayment,
   markAsPaid,
-  setOrdersArchived,
   updateOrderNote,
   updateOrderTags,
   updateTracking,
 } from "@/server/modules/orders/operations";
-import { OrderStatusError } from "@/lib/commerce/order-status";
-import { fail, guarded, parseInput, type ActionResult } from "@/lib/action";
+import { fail, parseInput, type ActionResult } from "@/lib/action";
+import { TRACKING_URL_ERROR, isTrackingUrl } from "../_lib/carriers";
+import { orderAction } from "../_lib/order-action";
 
 /*
  * Order page mutations. Every action re-checks the store membership and permission on the
  * server (never trusting the client), validates its input with zod, and calls the orders
- * service with the store id and the acting staff member.
+ * service with the store id and the acting staff member. Archiving uses setOrdersArchivedAction
+ * from the orders index actions.
  */
 
 const idSchema = z.string().trim().min(1).max(64);
-
-/** guarded() plus permission failures and illegal status transitions as user-facing errors. */
-async function run<T>(fn: () => Promise<T>): Promise<ActionResult<T>> {
-  try {
-    return await guarded(fn);
-  } catch (e) {
-    if (e instanceof AuthError) return fail(e.message === e.code ? "You do not have permission to do this" : e.message);
-    if (e instanceof OrderStatusError) return fail("This change isn't possible for the order's current status");
-    throw e;
-  }
-}
 
 function badId<T>(): ActionResult<T> {
   return fail("Order not found");
@@ -44,7 +34,7 @@ function badId<T>(): ActionResult<T> {
 export async function markAsPaidAction(handle: string, orderId: string): Promise<ActionResult<string>> {
   const id = idSchema.safeParse(orderId);
   if (!id.success) return badId();
-  return run(async () => {
+  return orderAction(async () => {
     const { store, session } = await requireStore(handle, { orders: ["write"] });
     return markAsPaid(store.id, id.data, session.user.id);
   });
@@ -53,7 +43,7 @@ export async function markAsPaidAction(handle: string, orderId: string): Promise
 export async function capturePaymentAction(handle: string, orderId: string): Promise<ActionResult<string>> {
   const id = idSchema.safeParse(orderId);
   if (!id.success) return badId();
-  return run(async () => {
+  return orderAction(async () => {
     const { store, session } = await requireStore(handle, { orders: ["write"] });
     return capturePayment(store.id, id.data, null, session.user.id);
   });
@@ -64,21 +54,10 @@ export async function cancelOrderAction(handle: string, orderId: string, raw: un
   if (!id.success) return badId();
   const parsed = parseInput(cancelInputSchema, raw);
   if (!parsed.ok) return fail(parsed.error, parsed.fieldErrors);
-  return run(async () => {
+  return orderAction(async () => {
     // refunding money on cancel needs the refund permission on top of write
     const { store, session } = await requireStore(handle, { orders: parsed.data.refund ? ["write", "refund"] : ["write"] });
     return cancelOrder(store.id, id.data, parsed.data, session.user.id);
-  });
-}
-
-export async function setArchivedAction(handle: string, orderId: string, archived: boolean): Promise<ActionResult<void>> {
-  const id = idSchema.safeParse(orderId);
-  if (!id.success) return badId();
-  const flag = z.boolean().safeParse(archived);
-  if (!flag.success) return fail("Invalid request");
-  return run(async () => {
-    const { store } = await requireStore(handle, { orders: ["write"] });
-    await setOrdersArchived(store.id, [id.data], flag.data);
   });
 }
 
@@ -87,7 +66,7 @@ export async function updateNoteAction(handle: string, orderId: string, note: un
   if (!id.success) return badId();
   const parsed = parseInput(z.object({ note: z.string().max(5000, "Notes can be at most 5000 characters") }), { note });
   if (!parsed.ok) return fail(parsed.fieldErrors.note?.[0] ?? parsed.error, parsed.fieldErrors);
-  return run(async () => {
+  return orderAction(async () => {
     const { store, session } = await requireStore(handle, { orders: ["write"] });
     await updateOrderNote(store.id, id.data, parsed.data.note, session.user.id);
   });
@@ -98,9 +77,9 @@ export async function updateTagsAction(handle: string, orderId: string, tags: un
   if (!id.success) return badId();
   const parsed = parseInput(z.object({ tags: z.array(z.string().trim().min(1).max(255, "Tags can be at most 255 characters")).max(250, "An order can have at most 250 tags") }), { tags });
   if (!parsed.ok) return fail(Object.values(parsed.fieldErrors)[0]?.[0] ?? parsed.error, parsed.fieldErrors);
-  return run(async () => {
-    const { store } = await requireStore(handle, { orders: ["write"] });
-    await updateOrderTags(store.id, id.data, parsed.data.tags);
+  return orderAction(async () => {
+    const { store, session } = await requireStore(handle, { orders: ["write"] });
+    await updateOrderTags(store.id, id.data, parsed.data.tags, session.user.id);
   });
 }
 
@@ -109,7 +88,7 @@ export async function addCommentAction(handle: string, orderId: string, message:
   if (!id.success) return badId();
   const parsed = parseInput(z.object({ message: z.string().trim().min(1, "Write a comment first").max(2000, "Comments can be at most 2000 characters") }), { message });
   if (!parsed.ok) return fail(parsed.fieldErrors.message?.[0] ?? parsed.error, parsed.fieldErrors);
-  return run(async () => {
+  return orderAction(async () => {
     const { store, session } = await requireStore(handle, { orders: ["write"] });
     await addTimelineComment(store.id, id.data, parsed.data.message, session.user.id);
   });
@@ -123,7 +102,7 @@ const trackingSchema = z.object({
     .trim()
     .max(500)
     .default("")
-    .refine((v) => v === "" || z.url({ protocol: /^https?$/ }).safeParse(v).success, "Enter a valid URL starting with http:// or https://"),
+    .refine((v) => v === "" || isTrackingUrl(v), TRACKING_URL_ERROR),
   notify: z.boolean().default(false),
 });
 
@@ -133,7 +112,7 @@ export async function updateTrackingAction(handle: string, fulfillmentId: string
   const parsed = parseInput(trackingSchema, raw);
   if (!parsed.ok) return fail(parsed.error, parsed.fieldErrors);
   const { company, number, url, notify } = parsed.data;
-  return run(async () => {
+  return orderAction(async () => {
     const { store, session } = await requireStore(handle, { orders: ["write"] });
     return updateTracking(store.id, id.data, { company: company || null, number: number || null, url: url || null }, notify, session.user.id);
   });
@@ -146,7 +125,7 @@ export async function addFulfillmentEventAction(handle: string, fulfillmentId: s
   if (!id.success) return fail("Fulfillment not found");
   const parsed = deliveryStatusSchema.safeParse(status);
   if (!parsed.success) return fail("Choose a delivery status");
-  return run(async () => {
+  return orderAction(async () => {
     const { store, session } = await requireStore(handle, { orders: ["write"] });
     return addFulfillmentEvent(store.id, id.data, parsed.data, session.user.id);
   });
@@ -155,7 +134,7 @@ export async function addFulfillmentEventAction(handle: string, fulfillmentId: s
 export async function cancelFulfillmentAction(handle: string, fulfillmentId: string): Promise<ActionResult<string>> {
   const id = idSchema.safeParse(fulfillmentId);
   if (!id.success) return fail("Fulfillment not found");
-  return run(async () => {
+  return orderAction(async () => {
     const { store, session } = await requireStore(handle, { orders: ["write"] });
     return cancelFulfillment(store.id, id.data, session.user.id);
   });

@@ -2,7 +2,8 @@ import "server-only";
 import { db } from "@/server/db";
 import type { OrderDetail } from "@/server/modules/orders/queries";
 import { formatAddressLines } from "@/server/modules/orders/core";
-import { financialStatusLabel, fulfillmentStatusLabel } from "@/lib/commerce/order-status";
+import { cancelReasonLabel, channelLabel, dateLabel, deliveryMethodLabel, holdReasonLabel, longDateLabel, timeLabel } from "../../_lib/format";
+import { lineItemImages } from "../../_lib/line-images";
 import type {
   CustomerView,
   FulfillmentOrderView,
@@ -16,24 +17,9 @@ import type {
 } from "./types";
 
 type Order = OrderDetail["order"];
-type Line = Order["lineItems"][number];
+/** The plain line item row (fulfillment and fulfillment-order lines include it without relations). */
+type Line = Order["fulfillmentOrders"][number]["lineItems"][number]["lineItem"];
 
-const CHANNELS: Record<string, string> = { web: "Online Store", draft_order: "Draft Orders", admin: "Admin", pos: "Point of Sale" };
-export const CANCEL_REASON_LABELS: Record<string, string> = {
-  CUSTOMER: "Customer changed/cancelled order",
-  FRAUD: "Fraudulent order",
-  INVENTORY: "Items unavailable",
-  DECLINED: "Payment declined",
-  STAFF: "Staff error",
-  OTHER: "Other",
-};
-const HOLD_REASONS: Record<string, string> = {
-  AWAITING_PAYMENT: "Awaiting payment",
-  INVENTORY_OUT_OF_STOCK: "Inventory out of stock",
-  INCORRECT_ADDRESS: "Incorrect address",
-  HIGH_RISK_OF_FRAUD: "High risk of fraud",
-  OTHER: "Other",
-};
 const TX_KINDS: Record<string, string> = { AUTHORIZATION: "Authorization", CAPTURE: "Capture", SALE: "Sale", VOID: "Void", REFUND: "Refund" };
 const TX_STATUSES: Record<string, { label: string; tone: TransactionView["tone"] }> = {
   PENDING: { label: "Pending", tone: "warning" },
@@ -43,31 +29,6 @@ const TX_STATUSES: Record<string, { label: string; tone: TransactionView["tone"]
   AWAITING_RESPONSE: { label: "Awaiting response", tone: "warning" },
   UNKNOWN: { label: "Unknown", tone: "neutral" },
 };
-
-export function channelLabel(sourceName: string) {
-  return CHANNELS[sourceName] ?? sourceName.replace(/[_-]+/g, " ").replace(/^\w/, (c) => c.toUpperCase());
-}
-
-/** Date formatters in the store's time zone (falls back to UTC for an unknown zone). */
-export function storeDateFormatters(timeZone: string) {
-  const make = (opts: Intl.DateTimeFormatOptions) => {
-    try {
-      return new Intl.DateTimeFormat("en-US", { ...opts, timeZone });
-    } catch {
-      return new Intl.DateTimeFormat("en-US", { ...opts, timeZone: "UTC" });
-    }
-  };
-  const dateTime = make({ dateStyle: "long", timeStyle: "short" });
-  const date = make({ dateStyle: "long" });
-  const time = make({ timeStyle: "short" });
-  const short = make({ month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
-  return {
-    dateTime: (d: Date) => dateTime.format(d),
-    date: (d: Date) => date.format(d),
-    time: (d: Date) => time.format(d),
-    short: (d: Date) => short.format(d),
-  };
-}
 
 /** "62500" ppm → "6.25%" */
 function ratePercent(ratePpm: number) {
@@ -82,32 +43,24 @@ function ordinal(n: number) {
 
 const OPEN_FO = new Set(["OPEN", "IN_PROGRESS", "SCHEDULED", "ON_HOLD", "INCOMPLETE"]);
 
-/** Images, tag suggestions and the customer's order ordinal (small storeId-scoped reads). */
+/** Images, tag suggestions, the customer's order ordinal and the source draft (small storeId-scoped reads). */
 export async function loadOrderExtras(storeId: string, order: Order) {
-  const variantIds = [...new Set(order.lineItems.filter((l) => !l.imageUrl && l.variantId).map((l) => l.variantId!))];
-  const productIds = [...new Set(order.lineItems.filter((l) => !l.imageUrl && l.productId).map((l) => l.productId!))];
-  const [variants, products, tagRows, ordinalCount] = await Promise.all([
-    variantIds.length
-      ? db.productVariant.findMany({ where: { storeId, id: { in: variantIds } }, select: { id: true, media: { select: { mediaFile: { select: { url: true } } } } } })
-      : [],
-    productIds.length
-      ? db.product.findMany({ where: { storeId, id: { in: productIds } }, select: { id: true, featuredMedia: { select: { mediaFile: { select: { url: true } } } } } })
-      : [],
+  const [images, tagRows, ordinalCount, draftOrder] = await Promise.all([
+    lineItemImages(storeId, order.lineItems),
     db.$queryRaw<{ tag: string }[]>`SELECT DISTINCT t AS "tag" FROM "Order", unnest("tags") AS t WHERE "storeId" = ${storeId} ORDER BY 1 LIMIT 250`,
     order.customerId ? db.order.count({ where: { storeId, customerId: order.customerId, createdAt: { lte: order.createdAt } } }) : Promise.resolve(0),
+    order.draftOrderId ? db.draftOrder.findFirst({ where: { id: order.draftOrderId, storeId }, select: { id: true, name: true } }) : Promise.resolve(null),
   ]);
-  const variantImage = new Map(variants.map((v) => [v.id, v.media?.mediaFile.url ?? null]));
-  const productImage = new Map(products.map((p) => [p.id, p.featuredMedia?.mediaFile.url ?? null]));
-  const imageFor = (l: Line) => l.imageUrl ?? (l.variantId ? variantImage.get(l.variantId) : null) ?? (l.productId ? productImage.get(l.productId) : null) ?? null;
-  return { imageFor, tagSuggestions: tagRows.map((r) => r.tag), customerOrdinal: ordinalCount };
+  const imageFor = (l: Line) => images.get(l.id)?.url ?? null;
+  return { imageFor, tagSuggestions: tagRows.map((r) => r.tag), customerOrdinal: ordinalCount, draftOrder };
 }
 
 export function buildOrderView(
   detail: OrderDetail,
-  opts: { handle: string; timeZone: string; imageFor: (l: Line) => string | null; customerOrdinal: number },
+  opts: { handle: string; timeZone: string; imageFor: (l: Line) => string | null; customerOrdinal: number; draftOrder: { id: string; name: string } | null },
 ) {
   const { order } = detail;
-  const fmt = storeDateFormatters(opts.timeZone);
+  const tz = opts.timeZone;
   const currency = order.currencyCode;
   const cancelled = Boolean(order.cancelledAt);
 
@@ -120,7 +73,10 @@ export function buildOrderView(
   const removedOf = (l: Line) => Math.max(0, l.quantity - l.fulfilledQuantity - (openRemaining.get(l.id) ?? 0));
   const fulfilledRefundLeft = new Map(order.lineItems.map((l) => [l.id, Math.max(0, l.refundedQuantity - removedOf(l))]));
 
-  const lineBase = (l: Line, key: string): Omit<LineView, "quantity" | "struckQuantity"> => ({
+  /** The stored discounted line total, or its share for fewer units (so whole lines add up exactly). */
+  const totalFor = (l: Line, qty: number) => (qty >= l.quantity ? l.discountedTotal : l.quantity > 0 ? Math.round((l.discountedTotal * qty) / l.quantity) : 0);
+  /** `quantity` units shown; `struckQuantity` shown struck through (removed lines show 0 + the struck units). */
+  const lineView = (l: Line, key: string, quantity: number, struckQuantity: number | null): LineView => ({
     key,
     title: l.title,
     variantTitle: l.variantTitle,
@@ -129,6 +85,9 @@ export function buildOrderView(
     productHref: l.productId ? `/store/${opts.handle}/products/${l.productId}` : null,
     unitPrice: l.quantity > 0 ? Math.round(l.discountedTotal / l.quantity) : l.originalUnitPrice,
     originalUnitPrice: l.originalUnitPrice,
+    quantity,
+    struckQuantity,
+    total: totalFor(l, quantity === 0 && struckQuantity !== null ? struckQuantity : quantity),
   });
 
   // ── open fulfillment orders ──
@@ -137,18 +96,18 @@ export function buildOrderView(
     .map((fo) => {
       const lines = fo.lineItems
         .filter((l) => l.remainingQuantity > 0)
-        .map((l): LineView => {
+        .map((l) => {
           const removed = removedOf(l.lineItem);
-          return { ...lineBase(l.lineItem, l.id), quantity: l.remainingQuantity, struckQuantity: removed > 0 ? l.remainingQuantity + removed : null };
+          return lineView(l.lineItem, l.id, l.remainingQuantity, removed > 0 ? l.remainingQuantity + removed : null);
         });
       return {
         id: fo.id,
         status: fo.status as FulfillmentOrderView["status"],
         locationName: fo.assignedLocation.name,
         deliveryMethod: fo.deliveryMethodType,
-        deliveryMethodName: fo.deliveryMethodName,
-        holds: fo.holds.map((h) => ({ reason: HOLD_REASONS[h.reason] ?? h.reason, notes: h.reasonNotes })),
-        fulfillAtLabel: fo.fulfillAt ? fmt.dateTime(fo.fulfillAt) : null,
+        deliveryMethodLabel: deliveryMethodLabel(fo.deliveryMethodType, fo.deliveryMethodName, order.shippingLines[0]?.title ?? null),
+        holds: fo.holds.map((h) => ({ reason: holdReasonLabel(h.reason), notes: h.reasonNotes })),
+        fulfillAtLabel: fo.fulfillAt ? longDateLabel(fo.fulfillAt, tz) : null,
         itemCount: lines.reduce((s, l) => s + l.quantity, 0),
         lines,
       };
@@ -159,11 +118,11 @@ export function buildOrderView(
   const fulfillments: FulfillmentView[] = order.fulfillments
     .filter((f) => f.status === "SUCCESS")
     .map((f) => {
-      const lines = f.lineItems.map((fl): LineView => {
+      const lines = f.lineItems.map((fl) => {
         const left = fulfilledRefundLeft.get(fl.lineItemId) ?? 0;
         const refunded = Math.min(left, fl.quantity);
         fulfilledRefundLeft.set(fl.lineItemId, left - refunded);
-        return { ...lineBase(fl.lineItem, fl.id), quantity: fl.quantity - refunded, struckQuantity: refunded > 0 ? fl.quantity : null };
+        return lineView(fl.lineItem, fl.id, fl.quantity - refunded, refunded > 0 ? fl.quantity : null);
       });
       const t = f.trackingInfo[0];
       return {
@@ -172,8 +131,8 @@ export function buildOrderView(
         displayStatus: f.displayStatus,
         isPickup: pickupFo.has(f.fulfillmentOrderId) || f.displayStatus === "READY_FOR_PICKUP" || f.displayStatus === "PICKED_UP",
         locationName: f.location.name,
-        createdAtLabel: fmt.dateTime(f.createdAt),
-        deliveredAtLabel: f.deliveredAt ? fmt.dateTime(f.deliveredAt) : null,
+        createdAtLabel: longDateLabel(f.createdAt, tz),
+        deliveredAtLabel: f.deliveredAt ? longDateLabel(f.deliveredAt, tz) : null,
         tracking: t ? { company: t.company, number: t.number, url: t.url } : null,
         itemCount: lines.reduce((s, l) => s + l.quantity, 0),
         lines,
@@ -183,7 +142,7 @@ export function buildOrderView(
   // ── units removed before they were fulfilled (refunds, cancellation) ──
   const removed: LineView[] = order.lineItems
     .filter((l) => removedOf(l) > 0 && (openRemaining.get(l.id) ?? 0) === 0)
-    .map((l) => ({ ...lineBase(l, l.id), quantity: 0, struckQuantity: removedOf(l) }));
+    .map((l) => lineView(l, l.id, 0, removedOf(l)));
 
   // ── payment summary ──
   const discounts: SummaryRow[] = order.discountApplications
@@ -209,7 +168,6 @@ export function buildOrderView(
   const payment: PaymentView = {
     currency,
     financialStatus: order.financialStatus,
-    statusLabel: financialStatusLabel(order.financialStatus),
     itemCount: order.lineItems.reduce((s, l) => s + l.quantity, 0),
     subtotal: order.totalLineItemsPrice,
     discounts,
@@ -222,9 +180,11 @@ export function buildOrderView(
     net: order.netPayment,
     outstanding: order.totalOutstanding,
     capturable: order.totalCapturable,
+    // a capture never takes more than the order still owes (items may have been taken off)
+    captureAmount: Math.min(order.totalCapturable, order.totalOutstanding),
     gatewayName: order.paymentGatewayNames[0] ?? null,
     canMarkAsPaid: !cancelled && order.totalOutstanding > 0 && order.totalCapturable === 0 && (hasPendingManual || order.totalReceived === 0),
-    canCapture: !cancelled && order.totalCapturable > 0 && hasAuthorization,
+    canCapture: !cancelled && order.totalCapturable > 0 && order.totalOutstanding > 0 && hasAuthorization,
     cancelled,
     transactions: order.transactions.map((t) => {
       const s = TX_STATUSES[t.status] ?? { label: t.status, tone: "neutral" as const };
@@ -235,7 +195,7 @@ export function buildOrderView(
         amount: t.amount,
         status: s.label,
         tone: s.tone,
-        dateLabel: fmt.dateTime(t.processedAt),
+        dateLabel: longDateLabel(t.processedAt, tz),
         message: t.status === "FAILURE" || t.status === "ERROR" ? t.message : null,
       };
     }),
@@ -247,15 +207,13 @@ export function buildOrderView(
   const header: OrderHeaderView = {
     id: order.id,
     name: order.name,
-    createdLabel: fmt.dateTime(order.processedAt),
+    createdLabel: longDateLabel(order.processedAt, tz),
     channel: channelLabel(order.sourceName),
     financialStatus: order.financialStatus,
-    financialLabel: financialStatusLabel(order.financialStatus),
     fulfillmentStatus: order.fulfillmentStatus,
-    fulfillmentLabel: fulfillmentStatusLabel(order.fulfillmentStatus),
     cancelled,
-    cancelledLabel: order.cancelledAt ? fmt.dateTime(order.cancelledAt) : null,
-    cancelReasonLabel: order.cancelReason ? (CANCEL_REASON_LABELS[order.cancelReason] ?? order.cancelReason) : null,
+    cancelledLabel: order.cancelledAt ? longDateLabel(order.cancelledAt, tz) : null,
+    cancelReasonLabel: order.cancelReason ? cancelReasonLabel(order.cancelReason) : null,
     cancellationNote: order.cancellationStaffNote,
     archived: Boolean(order.archivedAt),
     closed: Boolean(order.closedAt),
@@ -286,8 +244,8 @@ export function buildOrderView(
   const timeline: TimelineEventView[] = detail.events.map((e) => ({
     id: e.id,
     message: e.message,
-    dateLabel: fmt.date(e.createdAt),
-    timeLabel: fmt.time(e.createdAt),
+    dateLabel: dateLabel(e.createdAt, tz),
+    timeLabel: timeLabel(e.createdAt, tz),
     userName: e.attributeToUser || e.type === "COMMENT" ? e.userName : null,
     critical: e.criticalAlert,
     comment: e.type === "COMMENT",
@@ -312,6 +270,7 @@ export function buildOrderView(
       landingSite: order.landingSite,
       referringSite: order.referringSite,
       ordinalLabel: c && opts.customerOrdinal > 0 ? `This is their ${ordinal(opts.customerOrdinal)} order` : null,
+      draftOrder: opts.draftOrder ? { name: opts.draftOrder.name, href: `/store/${opts.handle}/orders/drafts/${opts.draftOrder.id}` } : null,
     },
     timeline,
     currency,

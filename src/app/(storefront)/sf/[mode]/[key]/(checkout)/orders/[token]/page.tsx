@@ -8,6 +8,7 @@ import { db } from "@/server/db";
 import { formatAddressLines } from "@/server/modules/orders/core";
 import { suspended } from "@/components/suspended";
 import { formatMoney } from "@/lib/money";
+import { countryName } from "@/lib/countries";
 import { cn } from "@/lib/utils";
 
 export const metadata: Metadata = { title: "Order status", robots: { index: false } };
@@ -19,9 +20,23 @@ export default suspended(async function OrderStatusPage({ params }: PageProps<"/
   if (!order) notFound();
   const m = (n: number) => formatMoney(n, order.currencyCode);
   const manual = order.transactions.find((t) => t.manualPaymentGateway && t.status === "PENDING");
-  const provider = manual?.paymentProviderId ? await db.paymentProvider.findUnique({ where: { id: manual.paymentProviderId } }) : null;
   const shipping = order.shippingLines[0];
   const pickup = shipping?.deliveryMethodType === "PICK_UP";
+  const [provider, pickupLocation] = await Promise.all([
+    manual?.paymentProviderId ? db.paymentProvider.findUnique({ where: { id: manual.paymentProviderId } }) : null,
+    pickup && shipping.pickupLocationId
+      ? db.location.findFirst({
+          where: { id: shipping.pickupLocationId, storeId: sf.store.id },
+          select: { name: true, address1: true, address2: true, city: true, provinceCode: true, zip: true, countryCode: true, localPickupInstructions: true },
+        })
+      : null,
+  ]);
+  // the checkout's convention: Discounts are the item and order discounts, Shipping is what was
+  // charged for delivery after its own discount (order.totalDiscounts also counts that one)
+  const shippingOriginal = order.shippingLines.reduce((s, l) => s + l.originalPrice, 0);
+  const shippingCharged = order.shippingLines.reduce((s, l) => s + l.discountedPrice, 0);
+  const itemDiscounts = Math.max(0, order.totalDiscounts - Math.max(0, shippingOriginal - shippingCharged));
+  const firstName = (order.shippingAddress ?? order.billingAddress)?.firstName;
   const delivered = order.fulfillments.some((f) => f.displayStatus === "DELIVERED" || f.displayStatus === "PICKED_UP");
   const shipped = order.fulfillments.length > 0;
   const steps = [
@@ -36,7 +51,7 @@ export default suspended(async function OrderStatusPage({ params }: PageProps<"/
       <div className="space-y-8">
         <div>
           <p className="text-sm opacity-60">Order {order.name}</p>
-          <h1 className="sf-heading mt-1 text-3xl">{cancelled ? "Your order was cancelled" : `Thank you${order.shippingAddress?.firstName ? `, ${order.shippingAddress.firstName}` : ""}!`}</h1>
+          <h1 className="sf-heading mt-1 text-3xl">{cancelled ? "Your order was cancelled" : `Thank you${firstName ? `, ${firstName}` : ""}!`}</h1>
           {order.confirmationNumber && <p className="mt-2 text-sm opacity-70">Confirmation #{order.confirmationNumber}</p>}
         </div>
 
@@ -57,7 +72,7 @@ export default suspended(async function OrderStatusPage({ params }: PageProps<"/
         {manual && (
           <section className="rounded-[var(--sf-radius)] bg-[var(--sf-muted)] p-5">
             <h2 className="font-medium">Payment pending: {manual.formattedGateway}</h2>
-            <p className="mt-2 whitespace-pre-line text-sm opacity-80">{provider?.additionalDetails ?? provider?.instructions ?? "We'll process your order once payment is received."}</p>
+            <p className="mt-2 whitespace-pre-line text-sm opacity-80">{provider?.instructions || provider?.additionalDetails || "We'll process your order once payment is received."}</p>
             <p className="mt-2 text-sm">Amount due: {m(order.totalOutstanding)}</p>
           </section>
         )}
@@ -85,19 +100,35 @@ export default suspended(async function OrderStatusPage({ params }: PageProps<"/
             <h2 className="mb-2 font-medium">Contact</h2>
             <p className="opacity-80">{order.email}</p>
           </div>
-          {order.shippingAddress && (
+          {pickup ? (
             <div>
-              <h2 className="mb-2 font-medium">{pickup ? "Pickup" : "Shipping address"}</h2>
-              {formatAddressLines(order.shippingAddress).map((l) => (
-                <p key={l} className="opacity-80">{l}</p>
-              ))}
+              <h2 className="mb-2 font-medium">Pickup location</h2>
+              <p className="opacity-80">{pickupLocation?.name ?? shipping.title}</p>
+              {pickupLocation &&
+                [pickupLocation.address1, pickupLocation.address2, [pickupLocation.city, pickupLocation.provinceCode, pickupLocation.zip].filter(Boolean).join(" "), countryName(pickupLocation.countryCode)]
+                  .filter((l): l is string => Boolean(l && l.trim()))
+                  .map((l) => (
+                    <p key={l} className="opacity-80">{l}</p>
+                  ))}
+              {pickupLocation?.localPickupInstructions && <p className="mt-2 whitespace-pre-line text-xs opacity-60">{pickupLocation.localPickupInstructions}</p>}
             </div>
-          )}
-          {shipping && (
-            <div>
-              <h2 className="mb-2 font-medium">{pickup ? "Pickup location" : "Shipping method"}</h2>
-              <p className="opacity-80">{shipping.title}</p>
-            </div>
+          ) : (
+            <>
+              {order.shippingAddress && (
+                <div>
+                  <h2 className="mb-2 font-medium">Shipping address</h2>
+                  {formatAddressLines(order.shippingAddress).map((l) => (
+                    <p key={l} className="opacity-80">{l}</p>
+                  ))}
+                </div>
+              )}
+              {shipping && (
+                <div>
+                  <h2 className="mb-2 font-medium">Shipping method</h2>
+                  <p className="opacity-80">{shipping.title}</p>
+                </div>
+              )}
+            </>
           )}
           <div>
             <h2 className="mb-2 font-medium">Payment</h2>
@@ -110,7 +141,7 @@ export default suspended(async function OrderStatusPage({ params }: PageProps<"/
         </Link>
       </div>
 
-      <aside className="h-fit space-y-4 rounded-[var(--sf-radius)] bg-[var(--sf-muted)] p-6 text-sm">
+      <aside aria-label="Order summary" className="h-fit space-y-4 rounded-[var(--sf-radius)] bg-[var(--sf-muted)] p-6 text-sm">
         <ul className="space-y-3">
           {order.lineItems.map((l) => (
             <li key={l.id} className="flex items-center gap-3">
@@ -123,23 +154,37 @@ export default suspended(async function OrderStatusPage({ params }: PageProps<"/
                 {l.title}
                 {l.variantTitle && <span className="block text-xs opacity-60">{l.variantTitle}</span>}
               </span>
-              <span>{m(l.discountedTotal)}</span>
+              <span className="text-right">
+                {l.discountedTotal !== l.originalTotal && <s className="block text-xs opacity-50">{m(l.originalTotal)}</s>}
+                {m(l.discountedTotal)}
+              </span>
             </li>
           ))}
         </ul>
         <dl className="space-y-1.5 border-t border-[color-mix(in_srgb,var(--sf-text)_12%,transparent)] pt-4">
           <div className="flex justify-between"><dt>Subtotal</dt><dd>{m(order.totalLineItemsPrice)}</dd></div>
-          {order.totalDiscounts > 0 && (
-            <div className="flex justify-between"><dt>Discounts</dt><dd>-{m(order.totalDiscounts)}</dd></div>
+          {itemDiscounts > 0 && (
+            <div className="flex justify-between"><dt>Discounts</dt><dd>-{m(itemDiscounts)}</dd></div>
           )}
-          <div className="flex justify-between"><dt>Shipping</dt><dd>{order.totalShippingPrice === 0 ? "Free" : m(order.totalShippingPrice)}</dd></div>
+          {(order.requiresShipping || order.shippingLines.length > 0) && (
+            <div className="flex justify-between">
+              <dt>{pickup ? "Pickup" : "Shipping"}</dt>
+              <dd>
+                {shippingOriginal > shippingCharged && <s className="mr-1.5 text-xs opacity-50">{m(shippingOriginal)}</s>}
+                {shippingCharged === 0 ? "Free" : m(shippingCharged)}
+              </dd>
+            </div>
+          )}
           {!order.taxesIncluded && order.totalTax > 0 && (
             <div className="flex justify-between"><dt>Taxes</dt><dd>{m(order.totalTax)}</dd></div>
           )}
-          <div className="flex justify-between pt-2 text-base font-medium"><dt>Total</dt><dd>{m(order.currentTotalPrice)} <span className="text-xs opacity-60">{order.currencyCode}</span></dd></div>
+          <div className="flex justify-between pt-2 text-base font-medium"><dt>Total</dt><dd>{m(order.totalPrice)} <span className="text-xs opacity-60">{order.currencyCode}</span></dd></div>
           {order.taxesIncluded && order.totalTax > 0 && <p className="text-right text-xs opacity-60">Including {m(order.totalTax)} in taxes</p>}
           {order.totalRefunded > 0 && (
-            <div className="flex justify-between text-[var(--sf-sale)]"><dt>Refunded</dt><dd>-{m(order.totalRefunded)}</dd></div>
+            <>
+              <div className="flex justify-between text-[var(--sf-sale)]"><dt>Refunded</dt><dd>-{m(order.totalRefunded)}</dd></div>
+              <div className="flex justify-between font-medium"><dt>Net</dt><dd>{m(order.totalPrice - order.totalRefunded)}</dd></div>
+            </>
           )}
         </dl>
       </aside>

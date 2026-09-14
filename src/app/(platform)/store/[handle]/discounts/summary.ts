@@ -99,7 +99,8 @@ function valueLines(d: SummaryInput, currency: string): string[] {
               ? `Free shipping to ${plural(d.countries.length, "country", "countries")}`
               : "Free shipping to selected countries",
       ];
-      if (d.maximumShippingPrice != null) lines.push(`Applies to shipping rates under ${money(d.maximumShippingPrice)}`);
+      // rates over the cap are excluded, so a rate equal to it still ships free
+      if (d.maximumShippingPrice != null) lines.push(`Applies to shipping rates up to ${money(d.maximumShippingPrice)}`);
       return lines;
     }
   }

@@ -162,9 +162,9 @@ export interface PaymentTransactionInput {
 
 /** The order totals the derivation compares payments against. */
 export interface FinancialTotalsInput {
-  /** Order.totalPrice (at creation) — the PAID threshold. */
+  /** Order.totalPrice (at creation) — the PAID threshold of a cancelled order; a 0 here marks a free order. */
   totalPrice: number;
-  /** Order.currentTotalPrice (after refunds/removals) — the outstanding base. */
+  /** Order.currentTotalPrice (after refunds/removals) — the outstanding base and the PAID threshold of an open order. */
   currentTotalPrice: number;
   /** Order.cancelledAt != null. */
   cancelled: boolean;
@@ -276,6 +276,24 @@ function unpaidFinancialStatus(auth: AuthorizationSummary, totals: FinancialTota
   return "PENDING";
 }
 
+/**
+ * What the customer has to have paid for the order to count as PAID (spec: `received >= totalPrice`).
+ *
+ * Review fix (decision): on an open order the threshold is currentTotalPrice, so that — while nothing was refunded —
+ * PAID ⟺ totalOutstanding == 0. currentTotalPrice differs from totalPrice before any refund only when lines were
+ * removed without moving money (the refund screen on an unpaid/authorized order: maxRefundable is 0) or, later, when
+ * an order edit changes the total. With the literal totalPrice such an order, once the reduced total was paid, read
+ * "Partially paid" with nothing outstanding and sat in the Unpaid tab forever; Shopify shows it as Paid (and an
+ * order edited upwards as Partially paid until the new balance is received).
+ *
+ * A cancelled order keeps the original totalPrice: the cancel flow zeroes currentTotalPrice, and cancelling without
+ * a refund must not move the status (spec row "PAID + cancel without refund → PAID"; a deposit-only order stays
+ * Partially paid instead of turning Paid).
+ */
+function paidThreshold(totals: FinancialTotalsInput): number {
+  return totals.cancelled ? totals.totalPrice : totals.currentTotalPrice;
+}
+
 /** The B.1 status ladder: unpaid → paid → refunded. */
 function deriveFinancialStatus(
   received: number,
@@ -284,7 +302,7 @@ function deriveFinancialStatus(
   totals: FinancialTotalsInput,
 ): OrderFinancialStatus {
   if (received === 0 && refunded === 0) return unpaidFinancialStatus(auth, totals);
-  if (refunded === 0) return received >= totals.totalPrice ? "PAID" : "PARTIALLY_PAID";
+  if (refunded === 0) return received >= paidThreshold(totals) ? "PAID" : "PARTIALLY_PAID";
   return refunded >= received ? "REFUNDED" : "PARTIALLY_REFUNDED";
 }
 
@@ -295,7 +313,8 @@ function deriveFinancialStatus(
  * still marks them voided).
  *
  * totalOutstanding follows the spec literally — max(0, currentTotalPrice − netPayment) — also for cancelled
- * orders; the cancel/refund flow is what lowers currentTotalPrice.
+ * orders; the cancel/refund flow is what lowers currentTotalPrice. PAID vs PARTIALLY_PAID compares against
+ * currentTotalPrice on open orders and totalPrice on cancelled ones (see paidThreshold).
  */
 export function financialAggregates(
   transactions: readonly PaymentTransactionInput[],
@@ -349,6 +368,13 @@ function assertFulfillmentOrderStatus(status: FulfillmentOrderStatus): void {
   }
 }
 
+/** Throws on an unknown order fulfillment status. */
+function assertOrderFulfillmentStatus(status: OrderFulfillmentStatus): void {
+  if (!isOneOf(ORDER_FULFILLMENT_STATUSES, status)) {
+    throw new OrderStatusInputError(`unknown order fulfillment status ${String(status)}`);
+  }
+}
+
 /** Throws on an unknown status or a non-integer/negative remaining quantity. */
 function assertFulfillmentOrder(fo: FulfillmentOrderSnapshot): void {
   assertFulfillmentOrderStatus(fo.status);
@@ -391,29 +417,67 @@ export interface FulfillmentOrderTransitionContext {
   hasFulfillments?: boolean;
   /** RELEASE_HOLD: the FO's fulfillAt; still in the future → back to SCHEDULED. */
   fulfillAt?: Date | null;
-  /** Current time; required whenever `fulfillAt` is set. */
+  /** Current time; required whenever `fulfillAt` decides the result. */
   now?: Date;
+  /**
+   * Order.cancelledAt != null (default false). A cancelled order's fulfillment orders are frozen: every event but
+   * CANCEL_ORDER is illegal. Without it, cancelling a fulfillment on a CLOSED FO of a cancelled order reopened the FO
+   * (the order read Unfulfilled and stock was re-committed for an order that will never ship), and a scheduled-
+   * fulfillment job racing the cancel could open a FO the cancel had just frozen. Shopify cannot un-cancel an order.
+   */
+  orderCancelled?: boolean;
 }
 
 const FULFILLABLE_FO_STATUSES: readonly FulfillmentOrderStatus[] = ["OPEN", "IN_PROGRESS"];
 const OPEN_FO_STATUSES: readonly FulfillmentOrderStatus[] = FULFILLMENT_ORDER_STATUSES.filter(isOpenFulfillmentOrderStatus);
 
-/** Return `next` when `current` is in `allowed`, else throw IllegalFulfillmentOrderTransitionError. */
-function transitionFrom(
-  current: FulfillmentOrderStatus,
-  event: FulfillmentOrderEvent,
-  allowed: readonly FulfillmentOrderStatus[],
-  next: FulfillmentOrderStatus,
-): FulfillmentOrderStatus {
-  if (!allowed.includes(current)) throw new IllegalFulfillmentOrderTransitionError(current, event);
-  return next;
+/**
+ * The statuses each event may be applied to (the legality half of the B.2 table; the switch in
+ * nextFulfillmentOrderStatus computes the target).
+ */
+const EVENT_SOURCES: Readonly<Record<FulfillmentOrderEvent, readonly FulfillmentOrderStatus[]>> = {
+  FULFILL_PARTIAL: FULFILLABLE_FO_STATUSES,
+  FULFILL_ALL: FULFILLABLE_FO_STATUSES,
+  HOLD: OPEN_FO_STATUSES,
+  RELEASE_HOLD: ["ON_HOLD"],
+  CANCEL_FULFILLMENT: ["CLOSED", "IN_PROGRESS", "ON_HOLD"],
+  CANCEL_ORDER: FULFILLMENT_ORDER_STATUSES,
+  SCHEDULE_DUE: ["SCHEDULED"],
+  REMOVE_UNFULFILLED: OPEN_FO_STATUSES,
+};
+
+/** Throws on an unknown fulfillment order event. */
+function assertFulfillmentOrderEvent(event: FulfillmentOrderEvent): void {
+  if (!isOneOf(FULFILLMENT_ORDER_EVENTS, event)) {
+    throw new OrderStatusInputError(`unknown fulfillment order event ${String(event)}`);
+  }
 }
 
-/** Validated `activeHoldsAfter` (default 0). */
+/** Throws IllegalFulfillmentOrderTransitionError unless `event` may be applied to `current`. */
+function assertTransitionAllowed(
+  current: FulfillmentOrderStatus,
+  event: FulfillmentOrderEvent,
+  context: FulfillmentOrderTransitionContext,
+): void {
+  if (context.orderCancelled && event !== "CANCEL_ORDER") {
+    throw new IllegalFulfillmentOrderTransitionError(current, event, "it belongs to a cancelled order");
+  }
+  if (!EVENT_SOURCES[event].includes(current)) throw new IllegalFulfillmentOrderTransitionError(current, event);
+}
+
+/**
+ * Throws when a context field is present but invalid. Review fix: the context is checked on every legal event, not
+ * only on the branch that reads a field, so the same bad input cannot pass on one path and throw on another.
+ */
+function assertTransitionContext(context: FulfillmentOrderTransitionContext): void {
+  if (context.activeHoldsAfter != null) assertNonNegativeInteger(context.activeHoldsAfter, "activeHoldsAfter");
+  assertOptionalDate(context.fulfillAt, "fulfillAt");
+  assertOptionalDate(context.now, "now");
+}
+
+/** `activeHoldsAfter` (default 0; validated by assertTransitionContext). */
 function activeHoldCount(context: FulfillmentOrderTransitionContext): number {
-  const holds = context.activeHoldsAfter ?? 0;
-  assertNonNegativeInteger(holds, "activeHoldsAfter");
-  return holds;
+  return context.activeHoldsAfter ?? 0;
 }
 
 /**
@@ -441,15 +505,15 @@ function statusAfterFulfillmentCancelled(
   current: FulfillmentOrderStatus,
   context: FulfillmentOrderTransitionContext,
 ): FulfillmentOrderStatus {
-  transitionFrom(current, "CANCEL_FULFILLMENT", ["CLOSED", "IN_PROGRESS", "ON_HOLD"], current);
-  const holds = activeHoldCount(context);
-  if (current === "ON_HOLD" || holds > 0) return "ON_HOLD";
+  if (current === "ON_HOLD" || activeHoldCount(context) > 0) return "ON_HOLD";
   return context.hasFulfillments ? "IN_PROGRESS" : "OPEN";
 }
 
 /**
  * FulfillmentOrder transition function (Appendix B.2). Throws IllegalFulfillmentOrderTransitionError for events the
- * current status does not allow — e.g. fulfilling a CLOSED, CANCELLED, ON_HOLD or SCHEDULED FO.
+ * current status does not allow — e.g. fulfilling a CLOSED, CANCELLED, ON_HOLD or SCHEDULED FO — and for every event
+ * but CANCEL_ORDER when `context.orderCancelled` is set. Checks run in this order: unknown status/event
+ * (OrderStatusInputError), legality (IllegalFulfillmentOrderTransitionError), invalid context (OrderStatusInputError).
  *
  * Decisions beyond the table:
  *  - FULFILL_* only from OPEN / IN_PROGRESS: held FOs must be released and scheduled FOs opened ("fulfill now") first.
@@ -457,8 +521,9 @@ function statusAfterFulfillmentCancelled(
  *  - REMOVE_UNFULFILLED closes any open FO once its remaining quantity is 0, even when it has fulfillments
  *    (the spec mentions "no fulfillments"; an FO with nothing left to do should not stay IN_PROGRESS forever).
  *  - CANCEL_ORDER leaves CLOSED (already fulfilled) and CANCELLED FOs unchanged instead of throwing, so the
- *    cancel flow can map every FO of the order.
+ *    cancel flow can map every FO of the order (also with `orderCancelled`, so re-running it is idempotent).
  *  - CANCEL_FULFILLMENT reopens into ON_HOLD while unreleased holds remain (pass `activeHoldsAfter`).
+ *  - A cancelled order's FOs are frozen (pass `orderCancelled`): nothing can reopen, fulfil, hold or schedule them.
  */
 export function nextFulfillmentOrderStatus(
   current: FulfillmentOrderStatus,
@@ -466,24 +531,26 @@ export function nextFulfillmentOrderStatus(
   context: FulfillmentOrderTransitionContext = {},
 ): FulfillmentOrderStatus {
   assertFulfillmentOrderStatus(current);
+  assertFulfillmentOrderEvent(event);
+  assertTransitionAllowed(current, event, context);
+  assertTransitionContext(context);
   switch (event) {
     case "FULFILL_PARTIAL":
-      return transitionFrom(current, event, FULFILLABLE_FO_STATUSES, "IN_PROGRESS");
+      return "IN_PROGRESS";
     case "FULFILL_ALL":
-      return transitionFrom(current, event, FULFILLABLE_FO_STATUSES, "CLOSED");
+      return "CLOSED";
     case "HOLD":
-      return transitionFrom(current, event, OPEN_FO_STATUSES, "ON_HOLD");
+      return "ON_HOLD";
     case "RELEASE_HOLD":
-      transitionFrom(current, event, ["ON_HOLD"], current);
       return statusAfterHoldReleased(context);
     case "CANCEL_FULFILLMENT":
       return statusAfterFulfillmentCancelled(current, context);
     case "CANCEL_ORDER":
       return isOpenFulfillmentOrderStatus(current) ? "CANCELLED" : current;
     case "SCHEDULE_DUE":
-      return transitionFrom(current, event, ["SCHEDULED"], "OPEN");
+      return "OPEN";
     case "REMOVE_UNFULFILLED":
-      return transitionFrom(current, event, OPEN_FO_STATUSES, "CLOSED");
+      return "CLOSED";
     default:
       throw new OrderStatusInputError(`unknown fulfillment order event ${String(event satisfies never)}`);
   }
@@ -519,8 +586,13 @@ export interface InitialFulfillmentOrderContext {
 /**
  * Status of a newly created FO (the "—" rows of the B.2 table): ON_HOLD when held (a hold wins over a schedule;
  * releasing it later returns to SCHEDULED if fulfillAt is still ahead), SCHEDULED when fulfillAt > now, else OPEN.
+ *
+ * Review fix: fulfillAt and now are validated whenever given. A held FO created with an Invalid Date fulfillAt used
+ * to be accepted here; the later RELEASE_HOLD then threw on the stored date and the FO could never leave ON_HOLD.
  */
 export function initialFulfillmentOrderStatus(context: InitialFulfillmentOrderContext = {}): FulfillmentOrderStatus {
+  assertOptionalDate(context.fulfillAt, "fulfillAt");
+  assertOptionalDate(context.now, "now");
   if (context.onHold) return "ON_HOLD";
   return isFuture(context.fulfillAt, context.now) ? "SCHEDULED" : "OPEN";
 }
@@ -546,8 +618,12 @@ export type OrderCloseReason = "CANCELLED" | "ALL_LINES_REMOVED" | "FULFILLED_AN
  * Why the order should be closed now, or null. Spec: closedAt is set "when fulfilled and nothing outstanding, or
  * when every line was refunded/cancelled; cancelling sets cancelledAt and closes". An order with no line items is
  * not closed by the every-line rule (no vacuous truth). The caller only sets closedAt when it is still null.
+ *
+ * Review fix: an unknown fulfillmentStatus (e.g. a lower-cased "fulfilled") throws instead of silently never matching
+ * FULFILLED and leaving a fulfilled, paid order open forever.
  */
 export function orderCloseReason(input: OrderCloseInput): OrderCloseReason | null {
+  assertOrderFulfillmentStatus(input.fulfillmentStatus);
   assertNonNegativeInteger(input.totalOutstanding, "totalOutstanding");
   input.lineItems.forEach((li) => assertNonNegativeInteger(li.currentQuantity, "currentQuantity"));
   if (input.cancelled) return "CANCELLED";

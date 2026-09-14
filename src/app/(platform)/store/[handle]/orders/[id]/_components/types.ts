@@ -4,19 +4,13 @@
  * Money is integer minor units in `currency`.
  */
 
-export type FinancialStatus = "PENDING" | "AUTHORIZED" | "PARTIALLY_PAID" | "PAID" | "PARTIALLY_REFUNDED" | "REFUNDED" | "VOIDED";
-export type FulfillmentStatus = "UNFULFILLED" | "PARTIALLY_FULFILLED" | "FULFILLED" | "ON_HOLD" | "SCHEDULED";
+import type { OrderFinancialStatus, OrderFulfillmentStatus } from "@/lib/commerce/order-status";
+import type { DeliveryStatus } from "../../_lib/status-badges";
+
+export type FinancialStatus = OrderFinancialStatus;
+export type FulfillmentStatus = OrderFulfillmentStatus;
 export type DeliveryMethod = "SHIPPING" | "PICK_UP" | "LOCAL" | "NONE";
-export type FulfillmentDisplayStatus =
-  | "FULFILLED"
-  | "IN_TRANSIT"
-  | "OUT_FOR_DELIVERY"
-  | "ATTEMPTED_DELIVERY"
-  | "DELIVERED"
-  | "READY_FOR_PICKUP"
-  | "PICKED_UP"
-  | "FAILURE"
-  | "CANCELED";
+export type FulfillmentDisplayStatus = DeliveryStatus;
 export type DeliveryEventStatus = "IN_TRANSIT" | "OUT_FOR_DELIVERY" | "DELIVERED" | "PICKED_UP";
 
 export type LineView = {
@@ -33,6 +27,8 @@ export type LineView = {
   quantity: number;
   /** quantity before removals/refunds, shown struck through; null when nothing was taken off */
   struckQuantity: number | null;
+  /** line total for the quantity shown (the struck quantity on removed lines), from the stored discounted total */
+  total: number;
 };
 
 export type FulfillmentOrderView = {
@@ -40,7 +36,8 @@ export type FulfillmentOrderView = {
   status: "OPEN" | "IN_PROGRESS" | "SCHEDULED" | "ON_HOLD" | "INCOMPLETE";
   locationName: string;
   deliveryMethod: DeliveryMethod;
-  deliveryMethodName: string | null;
+  /** "Standard", "Pickup (In-store pickup)" … (same wording as the Fulfill items page) */
+  deliveryMethodLabel: string;
   holds: { reason: string; notes: string | null }[];
   fulfillAtLabel: string | null;
   itemCount: number;
@@ -76,7 +73,6 @@ export type TransactionView = {
 export type PaymentView = {
   currency: string;
   financialStatus: FinancialStatus;
-  statusLabel: string;
   itemCount: number;
   subtotal: number;
   discounts: SummaryRow[];
@@ -89,6 +85,8 @@ export type PaymentView = {
   net: number;
   outstanding: number;
   capturable: number;
+  /** what "Capture payment" will charge: the authorization, capped at what is still owed */
+  captureAmount: number;
   gatewayName: string | null;
   canMarkAsPaid: boolean;
   canCapture: boolean;
@@ -121,9 +119,7 @@ export type OrderHeaderView = {
   createdLabel: string;
   channel: string;
   financialStatus: FinancialStatus;
-  financialLabel: string;
   fulfillmentStatus: FulfillmentStatus;
-  fulfillmentLabel: string;
   cancelled: boolean;
   cancelledLabel: string | null;
   cancelReasonLabel: string | null;

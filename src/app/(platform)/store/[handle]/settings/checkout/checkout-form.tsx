@@ -107,7 +107,7 @@ export function CheckoutForm({ handle, fallbackRecipient, initial }: { handle: s
   return (
     <>
       <SaveBar dirty={dirty} saving={saving} onSave={save} onDiscard={discard} />
-      <AdminPage title="Checkout">
+      <AdminPage title="Checkout" subtitle="Choose what customers fill in at checkout and what happens after they place an order.">
         <div className="space-y-4">
           <Card title="Customer contact method">
             <Description>How customers identify themselves at checkout. Order updates and sign-in codes are sent here.</Description>

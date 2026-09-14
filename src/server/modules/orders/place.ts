@@ -155,7 +155,13 @@ export function orderTotals(input: Pick<PlaceOrderInput, "lines" | "applications
     if (!classOf.has(a.applicationIndex)) problems.push(`allocation for unknown discount application ${a.applicationIndex}`);
     if (a.lineKey !== null && !lineKeys.has(a.lineKey)) problems.push(`allocation for unknown line ${a.lineKey}`);
     if (!Number.isInteger(a.amount) || a.amount < 0) problems.push(`invalid allocation amount ${a.amount}`);
+    const cls = classOf.get(a.applicationIndex);
+    // refunds give discounts back per target, so each class must sit on the right kind of line
+    if (cls && cls !== "SHIPPING" && a.lineKey === null && a.amount > 0) problems.push(`${cls === "ORDER" ? "order" : "product"} discount allocated to shipping`);
+    if (cls === "SHIPPING" && a.lineKey !== null && a.amount > 0) problems.push(`shipping discount allocated to line ${a.lineKey}`);
   }
+  const repeated = new Set(input.lines.map((l) => l.key).filter((k, i, all) => all.indexOf(k) !== i));
+  for (const key of repeated) problems.push(`line key ${key} is used more than once`);
   const allocated = (cls: "PRODUCT" | "ORDER" | "SHIPPING", lineKey?: string) =>
     sum(input.allocations.filter((a) => classOf.get(a.applicationIndex) === cls && (lineKey === undefined || a.lineKey === lineKey)).map((a) => a.amount));
 
@@ -212,7 +218,7 @@ export async function placeOrder(tx: Tx, input: PlaceOrderInput): Promise<Placed
   const limitProblems: string[] = [];
   const liveDiscountIds = new Set<string>();
   if (discountIds.length) {
-    await tx.$queryRaw`SELECT "id" FROM "Discount" WHERE "id" = ANY(${discountIds}::text[]) FOR UPDATE`;
+    await tx.$queryRaw`SELECT "id" FROM "Discount" WHERE "id" = ANY(${discountIds}::text[]) AND "storeId" = ${storeId} FOR UPDATE`;
     const discounts = await tx.discount.findMany({ where: { id: { in: discountIds }, storeId }, select: { id: true, title: true, usageLimit: true, usageCount: true, appliesOncePerCustomer: true } });
     for (const d of discounts) liveDiscountIds.add(d.id);
     // deleted after the cart was priced: linking it would violate the foreign key
@@ -233,6 +239,19 @@ export async function placeOrder(tx: Tx, input: PlaceOrderInput): Promise<Placed
     }
     if (limitProblems.length && !input.paymentTaken) throw new UserError(`Discount ${limitProblems[0]}`);
   }
+
+  // Rows captured at checkout can be deleted before a card payment completes (a product removed
+  // mid-payment). The order keeps its titles and prices; dangling references are dropped instead of
+  // failing the write (the money may already be taken). Lookups are store-scoped, so a reference can
+  // never point into another store either.
+  const uniq = (xs: (string | null | undefined)[]) => [...new Set(xs.filter((x): x is string => Boolean(x)))];
+  const idSet = (rows: { id: string }[]) => new Set(rows.map((r) => r.id));
+  const liveVariantIds = idSet(await tx.productVariant.findMany({ where: { storeId, id: { in: uniq(input.lines.map((l) => l.variantId)) } }, select: { id: true } }));
+  const liveProductIds = idSet(await tx.product.findMany({ where: { storeId, id: { in: uniq(input.lines.map((l) => l.productId)) } }, select: { id: true } }));
+  const liveItemIds = idSet(await tx.inventoryItem.findMany({ where: { storeId, id: { in: uniq(input.lines.map((l) => l.inventoryItemId)) } }, select: { id: true } }));
+  const liveRedeemIds = idSet(await tx.discountRedeemCode.findMany({ where: { storeId, id: { in: uniq(input.applications.map((a) => a.redeemCodeId)) } }, select: { id: true } }));
+  const requestedPickup = input.shipping?.pickupLocationId ?? null;
+  const livePickupId = requestedPickup && (await tx.location.findFirst({ where: { id: requestedPickup, storeId }, select: { id: true } })) ? requestedPickup : null;
 
   const { number, name } = await allocateOrderNumber(tx, storeId);
   const nameParts = input.shippingAddress ?? input.billingAddress;
@@ -298,18 +317,20 @@ export async function placeOrder(tx: Tx, input: PlaceOrderInput): Promise<Placed
     },
   });
   const orderId = order.id;
+  // allocations and tax lines point at the first line with a key; repeats get their own internal key
+  const lines = input.lines.map((l, i) => (input.lines.findIndex((x) => x.key === l.key) === i ? l : { ...l, key: `${l.key}#${i}` }));
 
   // line items
   const classOf = new Map(input.applications.map((a) => [a.index, a.discountClass]));
   const lineIds = new Map<string, string>();
-  for (const l of input.lines) {
+  for (const l of lines) {
     const productDiscount = sum(input.allocations.filter((a) => a.lineKey === l.key && classOf.get(a.applicationIndex) === "PRODUCT").map((a) => a.amount));
     const row = await tx.lineItem.create({
       data: {
         storeId,
         orderId,
-        variantId: l.variantId,
-        productId: l.productId,
+        variantId: l.variantId && liveVariantIds.has(l.variantId) ? l.variantId : null,
+        productId: l.productId && liveProductIds.has(l.productId) ? l.productId : null,
         title: l.title,
         variantTitle: l.variantTitle,
         name: l.variantTitle ? `${l.title} - ${l.variantTitle}` : l.title,
@@ -342,7 +363,7 @@ export async function placeOrder(tx: Tx, input: PlaceOrderInput): Promise<Placed
           custom: input.shipping.custom ?? false,
           shippingRateHandle: input.shipping.handle,
           deliveryMethodType: input.shipping.deliveryMethodType,
-          pickupLocationId: input.shipping.pickupLocationId,
+          pickupLocationId: livePickupId,
           originalPrice: input.shipping.originalPrice,
           discountedPrice: input.shipping.discountedPrice,
           currentDiscountedPrice: input.shipping.discountedPrice,
@@ -359,7 +380,7 @@ export async function placeOrder(tx: Tx, input: PlaceOrderInput): Promise<Placed
         orderId,
         index: app.index,
         type: app.type,
-        discountId: app.discountId,
+        discountId: app.discountId && liveDiscountIds.has(app.discountId) ? app.discountId : null,
         title: app.title,
         code: app.code,
         description: app.description ?? null,
@@ -438,10 +459,14 @@ export async function placeOrder(tx: Tx, input: PlaceOrderInput): Promise<Placed
   }
 
   // fulfillment orders + inventory commitment (Appendix D)
+  // lock this order's stock rows in a stable order: concurrent orders for the last unit serialize here,
+  // and nothing below can deadlock by moving the same rows in a different order
+  const lockItemIds = uniq(input.lines.filter((l) => l.tracked && l.inventoryItemId && liveItemIds.has(l.inventoryItemId)).map((l) => l.inventoryItemId)).sort();
+  if (lockItemIds.length) await tx.$queryRaw`SELECT 1 FROM "InventoryLevel" WHERE "storeId" = ${storeId} AND "inventoryItemId" = ANY(${lockItemIds}::text[]) ORDER BY "inventoryItemId", "locationId" FOR UPDATE`;
   const consumed = input.cartId ? await consumeCartReservations(tx, storeId, input.cartId, orderId) : new Map<string, number>();
   const locations = await tx.location.findMany({ where: { storeId }, select: { id: true, isActive: true, fulfillsOnlineOrders: true, fulfillmentPriority: true, isDefault: true } });
   if (!locations.length) throw new Error("Store has no locations");
-  const itemIds = [...new Set(input.lines.filter((l) => l.tracked && l.inventoryItemId).map((l) => l.inventoryItemId!))];
+  const itemIds = lockItemIds;
   const levels = itemIds.length ? await tx.inventoryLevel.findMany({ where: { storeId, inventoryItemId: { in: itemIds } }, select: { inventoryItemId: true, locationId: true, available: true } }) : [];
   // this cart's own (now committed) reservations count as stock for this order
   const reservedRows = [...consumed].map(([k, qty]) => {
@@ -449,9 +474,9 @@ export async function placeOrder(tx: Tx, input: PlaceOrderInput): Promise<Placed
     return { inventoryItemId, locationId, available: qty };
   });
   const stock = indexStock([...levels, ...reservedRows]);
-  const pickupLocationId = input.shipping?.deliveryMethodType === "PICK_UP" ? input.shipping.pickupLocationId : null;
+  const pickupLocationId = input.shipping?.deliveryMethodType === "PICK_UP" ? livePickupId : null;
   const groups = routeLines({
-    lines: input.lines.map((l) => ({ ...l, inventoryItemId: l.tracked ? l.inventoryItemId : null })),
+    lines: lines.map((l) => ({ ...l, inventoryItemId: l.tracked && l.inventoryItemId && liveItemIds.has(l.inventoryItemId) ? l.inventoryItemId : null })),
     locations,
     stock,
     pickupLocationId,
@@ -501,11 +526,12 @@ export async function placeOrder(tx: Tx, input: PlaceOrderInput): Promise<Placed
   }
 
   // discount usage
-  for (const discountId of discountIds) {
+  for (const discountId of discountIds.filter((id) => liveDiscountIds.has(id))) {
     const app = input.applications.find((a) => a.discountId === discountId)!;
-    await tx.discountUsage.create({ data: { storeId, discountId, redeemCodeId: app.redeemCodeId ?? null, orderId, customerId: customer?.id ?? null, email: order.email } });
+    const redeemCodeId = app.redeemCodeId && liveRedeemIds.has(app.redeemCodeId) ? app.redeemCodeId : null;
+    await tx.discountUsage.create({ data: { storeId, discountId, redeemCodeId, orderId, customerId: customer?.id ?? null, email: order.email } });
     await tx.discount.update({ where: { id: discountId }, data: { usageCount: { increment: 1 }, totalSales: { increment: totals.totalPrice } } });
-    if (app.redeemCodeId) await tx.discountRedeemCode.update({ where: { id: app.redeemCodeId }, data: { usageCount: { increment: 1 } } });
+    if (redeemCodeId) await tx.discountRedeemCode.update({ where: { id: redeemCodeId }, data: { usageCount: { increment: 1 } } });
   }
 
   // customer stats

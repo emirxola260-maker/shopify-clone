@@ -7,7 +7,8 @@ export default function SettingsLayout({ children, params }: LayoutProps<"/store
       <Suspense fallback={null}>
         <SettingsNavLoader params={params} />
       </Suspense>
-      <div className="min-w-0 [&>div]:max-w-none [&>div]:px-0 [&>div]:py-0">{children}</div>
+      {/* strip the page wrapper's own padding, but not the fixed SaveBar (role="region") that renders next to it */}
+      <div className="min-w-0 [&>div:not([role=region])]:max-w-none [&>div:not([role=region])]:px-0 [&>div:not([role=region])]:py-0">{children}</div>
     </div>
   );
 }

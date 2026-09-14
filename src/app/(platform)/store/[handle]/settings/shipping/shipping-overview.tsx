@@ -55,11 +55,9 @@ export function ShippingOverview({ handle, profiles, locations }: { handle: stri
     });
 
   return (
-    <AdminPage title="Shipping and delivery">
+    <AdminPage title="Shipping and delivery" subtitle="Choose where you ship and how much you charge for shipping at checkout.">
       <div className="space-y-4">
         <Card title="Shipping">
-          <p className="mb-4 text-[13px] text-[var(--p-text-subdued)]">Choose where you ship and how much you charge for shipping at checkout.</p>
-
           <h3 className="mb-2 text-xs font-semibold text-[var(--p-text-subdued)]">General shipping rates</h3>
           {general ? (
             <ul>
@@ -137,7 +135,8 @@ function ProfileRow({ handle, profile: p }: { handle: string; profile: ProfileSu
 
 function LocalPickupList({ handle, locations, onEdit }: { handle: string; locations: PickupLocation[]; onEdit: (l: PickupLocation) => void }) {
   const router = useRouter();
-  const [, start] = useTransition();
+  // one toggle at a time: two saves racing each other could finish in the wrong order
+  const [toggling, start] = useTransition();
   const [shown, setShown] = useOptimistic(locations, (state, patch: { id: string; enabled: boolean }) => state.map((l) => (l.id === patch.id ? { ...l, localPickupEnabled: patch.enabled } : l)));
   const toggle = (l: PickupLocation, enabled: boolean) =>
     start(async () => {
@@ -168,7 +167,7 @@ function LocalPickupList({ handle, locations, onEdit }: { handle: string; locati
           <Button type="button" variant="ghost" size="sm" aria-label={`Edit local pickup for ${l.name}`} onClick={() => onEdit(l)}>
             Edit
           </Button>
-          <Switch checked={l.localPickupEnabled} disabled={!l.isActive && !l.localPickupEnabled} onCheckedChange={(c) => toggle(l, c)} aria-label={`Local pickup at ${l.name}`} />
+          <Switch checked={l.localPickupEnabled} disabled={toggling || (!l.isActive && !l.localPickupEnabled)} onCheckedChange={(c) => toggle(l, c)} aria-label={`Local pickup at ${l.name}`} />
         </li>
       ))}
     </ul>
@@ -182,12 +181,16 @@ function CreateProfileDialog({ handle, open, onOpenChange, locations }: { handle
   const [form, setForm] = useState(blank);
   const [error, setError] = useState<string | null>(null);
   const [saving, start] = useTransition();
+  // back to the blank form, so the dialog starts fresh next time (this page stays mounted after navigating away)
+  const reset = () => {
+    setForm(blank());
+    setError(null);
+  };
   const close = (next: boolean) => {
-    if (!next) {
-      setForm(blank());
-      setError(null);
-    }
-    onOpenChange(next);
+    if (next) return onOpenChange(true);
+    if (saving) return; // the create is still running; closing now would hide its outcome
+    reset();
+    onOpenChange(false);
   };
   const submit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -199,7 +202,8 @@ function CreateProfileDialog({ handle, open, onOpenChange, locations }: { handle
         return void toast.error(res.error);
       }
       toast.success("Profile created");
-      close(false);
+      reset();
+      onOpenChange(false);
       router.push(`/store/${handle}/settings/shipping/${res.data.id}`);
     });
   };
@@ -232,7 +236,7 @@ function CreateProfileDialog({ handle, open, onOpenChange, locations }: { handle
             ))}
           </fieldset>
           <DialogFooter>
-            <Button type="button" variant="outline" onClick={() => close(false)}>
+            <Button type="button" variant="outline" onClick={() => close(false)} disabled={saving}>
               Cancel
             </Button>
             <Button type="submit" disabled={saving}>
@@ -265,7 +269,7 @@ function PickupDialog({ handle, location, onClose }: { handle: string; location:
     });
   };
   return (
-    <Dialog open onOpenChange={(o) => !o && onClose()}>
+    <Dialog open onOpenChange={(o) => !o && !saving && onClose()}>
       <DialogContent className="sm:max-w-md">
         <form onSubmit={submit} className="grid gap-4">
           <DialogHeader>
@@ -287,7 +291,7 @@ function PickupDialog({ handle, location, onClose }: { handle: string; location:
             />
           </Field>
           <DialogFooter>
-            <Button type="button" variant="outline" onClick={onClose}>
+            <Button type="button" variant="outline" onClick={onClose} disabled={saving}>
               Cancel
             </Button>
             <Button type="submit" disabled={saving}>

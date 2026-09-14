@@ -7,7 +7,8 @@ import { saveLocation, setDefaultLocation, setLocationActive } from "@/server/mo
 import { fail, guarded, parseInput, type ActionResult } from "@/lib/action";
 import { invalidate, tags } from "@/server/cache";
 
-export const generalSchema = z.object({
+// not exported: a "use server" module may only export async functions
+const generalSchema = z.object({
   name: z.string().trim().min(1, "Store name can't be blank").max(80),
   contactEmail: z.email("Enter a valid email").or(z.literal("")).transform((v) => v || null),
   phone: z.string().trim().max(30).transform((v) => v || null),

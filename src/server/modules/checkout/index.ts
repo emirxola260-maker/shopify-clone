@@ -11,6 +11,7 @@ export {
   completeWithManualPayment,
   finalizeCardPayment,
   getCheckoutView,
+  onCartChanged,
   removeDiscountCode,
   selectDelivery,
   setContact,

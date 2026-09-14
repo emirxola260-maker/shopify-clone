@@ -1,14 +1,50 @@
+import { execSync } from "node:child_process";
+import { config as loadEnv } from "dotenv";
 import { expect, test, type Locator, type Page } from "@playwright/test";
+import { APP_URL } from "./urls";
 
 /**
  * Settings › Payments: the Stripe card explains setup (or shows its controls when keys are
  * present), and manual payment methods can be created, validated, edited, deactivated,
- * re-activated and deleted, with every change surviving a reload.
- * Uses the seeded demo store and its seed owner account (local test fixture). Every method the
- * spec creates has a run-unique name and is deleted again; seeded methods (COD) are never touched.
+ * re-activated and deleted, with every change surviving a reload. Error paths: blank names,
+ * and saving a method that another tab deleted in the meantime.
+ * Uses the seeded demo store and its seed owner account (local test fixture). Other suites check
+ * out with the seeded "Cash on Delivery (COD)" method, so it is never touched and must still be
+ * active afterwards; every method this spec creates has an "E2E …" name (or is the Money Order
+ * preset it added) and is removed again, even when a test fails half way.
  */
+loadEnv({ path: [".env.local", ".env"], quiet: true });
+
 const OWNER = { email: "owner@example.com", password: "password123" };
 const PAYMENTS = "/store/demo/settings/payments";
+const COD = "Cash on Delivery (COD)";
+
+function sql(query: string) {
+  return execSync(`psql "${process.env.DATABASE_URL}" -At -F '|' -c "${query.replace(/"/g, '\\"')}"`, { encoding: "utf8" }).trim();
+}
+const storeId = () => sql(`select id from organization where slug = 'demo'`);
+const codEnabled = () => sql(`select enabled from "PaymentProvider" where "storeId" = '${storeId()}' and name = '${COD}'`);
+
+const moneyOrderIds = () => sql(`select id from "PaymentProvider" where "storeId" = '${storeId()}' and name = 'Money Order'`).split("\n").filter(Boolean);
+
+let codAtStart = "";
+/** Money Order rows that existed before a test added the preset (null: no test added it). */
+let moneyOrderBefore: string[] | null = null;
+
+test.beforeAll(() => {
+  codAtStart = codEnabled();
+});
+
+test.afterAll(() => {
+  const store = storeId();
+  // safety net for a test that failed half way: remove only what this spec adds
+  sql(`delete from "PaymentProvider" where "storeId" = '${store}' and kind = 'MANUAL' and name like 'E2E %'`);
+  if (moneyOrderBefore) {
+    for (const id of moneyOrderIds().filter((id) => !moneyOrderBefore!.includes(id))) sql(`delete from "PaymentProvider" where id = '${id}' and "storeId" = '${store}'`);
+  }
+  // the method other suites pay with is exactly as it was
+  expect(codEnabled()).toBe(codAtStart);
+});
 
 async function login(page: Page) {
   await page.goto("/login");
@@ -36,7 +72,7 @@ async function deleteMethod(page: Page, name: string) {
 }
 
 test("settings › payments: Stripe card explains setup, or shows its controls when keys are present", async ({ page, context }) => {
-  await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin: "http://localhost:3000" });
+  await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin: APP_URL });
   await login(page);
   await page.goto(PAYMENTS);
   const stripe = card(page, "Credit card payments (Stripe)");
@@ -45,7 +81,7 @@ test("settings › payments: Stripe card explains setup, or shows its controls w
     for (const envVar of ["STRIPE_SECRET_KEY", "NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY", "STRIPE_WEBHOOK_SECRET"]) {
       await expect(stripe.getByText(envVar, { exact: true }).first()).toBeVisible();
     }
-    const webhookUrl = "http://localhost:3000/api/stripe/webhook";
+    const webhookUrl = `${APP_URL}/api/stripe/webhook`;
     await expect(stripe.getByText(webhookUrl, { exact: true })).toBeVisible();
     await expect(stripe.getByRole("switch")).toHaveCount(0);
     // the copy button puts the full endpoint URL on the clipboard
@@ -147,6 +183,7 @@ test("settings › payments: manual payment methods end to end", async ({ page }
     await page.keyboard.press("Escape");
     return;
   }
+  moneyOrderBefore = moneyOrderIds();
   await moneyOrderItem.click();
   const preset = page.getByRole("dialog", { name: "Set up Money Order" });
   await expect(preset.getByLabel("Name", { exact: true })).toHaveValue("Money Order");
@@ -171,7 +208,22 @@ test("settings › payments: validation, discarded drafts and rejected edits nev
   const name = `E2E Edge ${run}`;
 
   await login(page);
-  await page.goto(PAYMENTS);
+
+  // ── a dialog left open when leaving with the browser's back button is closed on coming back ──
+  // (visited routes stay mounted while hidden, so its state would otherwise survive)
+  await page.goto("/store/demo/settings");
+  await page.getByRole("navigation", { name: "Settings" }).getByRole("link", { name: "Payments", exact: true }).click();
+  await expect(manualCard(page)).toBeVisible();
+  await manualCard(page).getByRole("button", { name: "Add manual method" }).click();
+  await page.getByRole("menuitem", { name: "Create custom payment method" }).click();
+  await page.getByRole("dialog", { name: "Create custom payment method" }).getByLabel("Name", { exact: true }).fill(`${draft} left open`);
+  await page.goBack();
+  await expect(page).toHaveURL(/\/store\/demo\/settings$/);
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await page.goForward();
+  // a CSS locator: an open modal would hide the page from role queries
+  await expect(page.locator("h1").filter({ hasText: /^Payments$/, visible: true })).toBeVisible();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
   await expect(manualCard(page)).toBeVisible();
 
   // ── whitespace-only name is rejected by the server; focus lands on the field, error is announced ──
@@ -239,9 +291,25 @@ test("settings › payments: validation, discarded drafts and rejected edits nev
   await page.reload();
   await expect(rowFor(page, name).getByText("Active", { exact: true })).toBeVisible();
 
-  // ── clean up: confirmed delete survives a reload ──
-  await deleteMethod(page, name);
+  // ── a method deleted in another tab can't be saved from a dialog opened before: toast, dialog stays ──
+  await rowFor(page, name).getByRole("button", { name: `Edit ${name}` }).click();
+  const stale = page.getByRole("dialog", { name: `Edit ${name}` });
+  await expect(stale.getByLabel("Name", { exact: true })).toHaveValue(name);
+  const otherTab = await page.context().newPage();
+  await otherTab.goto(PAYMENTS);
+  await deleteMethod(otherTab, name); // the confirmed delete, from the other tab
+  await otherTab.close();
+  await stale.getByLabel("Payment instructions").fill("Changed after it was deleted.");
+  await stale.getByRole("button", { name: "Save", exact: true }).click();
+  await expect(page.locator("[data-sonner-toast]").filter({ hasText: "Payment method not found" })).toBeVisible();
+  await expect(stale).toBeVisible();
+  await stale.getByRole("button", { name: "Cancel", exact: true }).click();
+  await expect(stale).toBeHidden();
+
+  // the delete persisted and the failed save brought nothing back
   await page.reload();
   await expect(manualCard(page)).toBeVisible();
   await expect(rowFor(page, name)).toHaveCount(0);
+  // the method other suites check out with was never touched
+  await expect(rowFor(page, COD).getByText("Active", { exact: true })).toBeVisible();
 });

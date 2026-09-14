@@ -99,13 +99,21 @@ function toView(ctx: CheckoutContext, pricing: PricingResult, paymentMethods: Ch
         available: p?.available ?? true,
       };
     }),
-    deliveryOptions: pricing.delivery.options.map((o) => ({ handle: o.handle, type: o.type, title: o.title, description: o.description, price: o.price, pickupLocationId: o.pickupLocationId ?? null })),
+    deliveryOptions: pricing.delivery.options.map((o) => ({
+      handle: o.handle,
+      type: o.type,
+      title: o.title,
+      description: o.type === "PICK_UP" ? pickupDescription(ctx, o.pickupLocationId ?? null) : o.description,
+      price: o.price,
+      pickupLocationId: o.pickupLocationId ?? null,
+    })),
     unshippable: pricing.delivery.unshippable && ctx.cart.selectedDeliveryMethodType !== "PICK_UP",
     selectedDeliveryHandle: selected?.handle ?? null,
     discountCodes: ctx.cart.discountCodes.map((code) => {
       const ok = accepted.has(code);
       const reason = rejected.get(code);
-      return { code, applicable: ok, reason: ok ? null : reason ? rejectMessage(reason) : null };
+      const discount = ctx.codes.find((c) => c.code === code)?.discount ?? null;
+      return { code, applicable: ok, reason: ok ? null : reason ? rejectMessage(reason, discount) : null };
     }),
     automaticDiscounts: pricing.discounts.applications.filter((a) => a.type === "AUTOMATIC" && a.totalAllocated > 0).map((a) => ({ title: a.title, amount: a.totalAllocated })),
     totals: {
@@ -122,7 +130,26 @@ function toView(ctx: CheckoutContext, pricing: PricingResult, paymentMethods: Ch
     settings: settingsView(ctx),
     problems: problemMessages(ctx, pricing),
     countries: shippingCountries(ctx),
+    paymentKey: hashSnapshot(buildSnapshot(ctx, pricing)),
   };
+}
+
+const PICKUP_TIME: Record<string, string> = {
+  ONE_HOUR: "Usually ready in 1 hour",
+  TWO_HOURS: "Usually ready in 2 hours",
+  FOUR_HOURS: "Usually ready in 4 hours",
+  TWENTY_FOUR_HOURS: "Usually ready in 24 hours",
+  TWO_TO_FOUR_DAYS: "Usually ready in 2–4 days",
+  FIVE_OR_MORE_DAYS: "Usually ready in 5 or more days",
+};
+
+/** "5 Depot Rd, Springfield IL 62702 · Usually ready in 24 hours" */
+function pickupDescription(ctx: CheckoutContext, locationId: string | null) {
+  const loc = ctx.pickupLocations.find((l) => l.id === locationId);
+  if (!loc) return null;
+  const a = loc.address;
+  const address = [a.address1, a.address2, [a.city, a.provinceCode, a.zip].filter(Boolean).join(" ")].filter(Boolean).join(", ");
+  return [address, PICKUP_TIME[loc.pickupTime] ?? null].filter(Boolean).join(" · ") || null;
 }
 
 /** Mark the cart as a started checkout (abandoned-checkout tracking) and run due housekeeping. */
@@ -135,16 +162,17 @@ export async function getCheckoutView(storeId: string, cartId: string): Promise<
   const ctx = await load(storeId, cartId);
   if (!ctx) return null;
   const pricing = priceContext(ctx);
-  // a card payment in progress must always carry the current price
-  if (ctx.cart.stripePaymentIntentId && ctx.cart.pricingHash) await syncCardPayment(ctx, pricing).catch((e) => console.error("[checkout] card payment sync failed", e));
   return toView(ctx, pricing, await paymentMethodsFor(storeId, pricing.totals.total));
 }
 
 // ───────────────────────── buyer input ─────────────────────────
+// Every change to what is being bought retires an open card payment (see retireOpenPayment): the
+// buyer then pays through a fresh intent created for exactly the price the page shows.
 
 export async function setContact(storeId: string, cartId: string, input: { email: string; acceptsMarketing: boolean }) {
   await loadOrThrow(storeId, cartId);
   await db.cart.update({ where: { id: cartId }, data: { email: input.email.trim().toLowerCase(), acceptsMarketing: input.acceptsMarketing, lastActivityAt: new Date() } });
+  await retireOpenPayment(storeId, cartId);
 }
 
 export async function setShippingAddress(storeId: string, cartId: string, address: AddressInput) {
@@ -174,6 +202,7 @@ export async function setShippingAddress(storeId: string, cartId: string, addres
     const old = [...new Set([cart.shippingAddressId, cart.billingAddressId].filter((x): x is string => Boolean(x) && x !== row.id))];
     if (old.length) await tx.mailingAddress.deleteMany({ where: { id: { in: old }, storeId, ordersBilling: { none: {} }, ordersShipping: { none: {} }, fulfillmentOrders: { none: {} } } });
   });
+  await retireOpenPayment(storeId, cartId);
 }
 
 export async function setDeliveryMode(storeId: string, cartId: string, mode: "SHIP" | "PICKUP") {
@@ -182,6 +211,7 @@ export async function setDeliveryMode(storeId: string, cartId: string, mode: "SH
     where: { id: cartId },
     data: { selectedDeliveryMethodType: mode === "PICKUP" ? "PICK_UP" : "SHIPPING", selectedDeliveryHandle: null, selectedDeliveryTitle: null, selectedDeliveryPrice: null, pickupLocationId: null, lastActivityAt: new Date() },
   });
+  await retireOpenPayment(storeId, cartId);
 }
 
 export async function selectDelivery(storeId: string, cartId: string, handle: string) {
@@ -200,6 +230,7 @@ export async function selectDelivery(storeId: string, cartId: string, handle: st
       lastActivityAt: new Date(),
     },
   });
+  await retireOpenPayment(storeId, cartId);
 }
 
 export async function applyDiscountCode(storeId: string, cartId: string, rawCode: string) {
@@ -212,7 +243,7 @@ export async function applyDiscountCode(storeId: string, cartId: string, rawCode
   // price with the new code to see whether it applies before saving it
   const trial = priceContext({ ...ctx, codes: [...ctx.codes, resolved], cart: { ...ctx.cart, discountCodes: [...ctx.cart.discountCodes, code] } });
   const rejection = trial.discounts.rejected.find((r) => r.code === code);
-  if (rejection && rejection.reason !== "CUSTOMER_REQUIRED") throw new UserError(rejectMessage(rejection.reason));
+  if (rejection && rejection.reason !== "CUSTOMER_REQUIRED") throw new UserError(rejectMessage(rejection.reason, resolved.discount));
   const position = ctx.cart.discountCodes.length;
   await db.cartDiscountCode.upsert({
     where: { cartId_code: { cartId, code } },
@@ -220,22 +251,79 @@ export async function applyDiscountCode(storeId: string, cartId: string, rawCode
     update: { applicable: !rejection, discountId: resolved.discount.id },
   });
   await touch(cartId);
+  await retireOpenPayment(storeId, cartId);
 }
 
 export async function removeDiscountCode(storeId: string, cartId: string, rawCode: string) {
   await loadOrThrow(storeId, cartId);
   await db.cartDiscountCode.deleteMany({ where: { storeId, cartId, code: normalizeDiscountCode(rawCode) } });
   await touch(cartId);
+  await retireOpenPayment(storeId, cartId);
+}
+
+// ───────────────────────── open card payments ─────────────────────────
+
+const MOVED_ON = new Set(["processing", "succeeded", "requires_capture"]);
+
+/**
+ * Cancel an intent so it can never be paid. Throws a UserError when it can't be cancelled because the
+ * payment is already going through (the webhook will turn it into an order).
+ */
+async function retireIntent(id: string) {
+  const stripe = getStripe();
+  try {
+    await stripe.paymentIntents.cancel(id);
+  } catch (e) {
+    const now = await stripe.paymentIntents.retrieve(id);
+    if (now.status === "canceled") return;
+    if (MOVED_ON.has(now.status)) throw new UserError("Your payment is already being processed");
+    throw e;
+  }
+}
+
+/**
+ * The cart or the checkout changed while a card payment was open. Intents are never re-priced in place
+ * (a buyer could be looking at the old amount): the open one is cancelled and its stock hold released;
+ * checkout asks for a new intent at the new price. The intent id and last snapshot stay on the cart, so
+ * a payment that was already going through still becomes an order when its webhook arrives.
+ */
+async function retireOpenPayment(storeId: string, cartId: string) {
+  if (!stripeConfigured()) return;
+  const cart = await db.cart.findFirst({ where: { id: cartId, storeId, status: "ACTIVE" }, select: { stripePaymentIntentId: true } });
+  if (!cart?.stripePaymentIntentId) return;
+  const pi = await getStripe().paymentIntents.retrieve(cart.stripePaymentIntentId);
+  if (!OPEN_PI_STATUSES.has(pi.status)) return;
+  try {
+    await retireIntent(pi.id);
+  } catch (e) {
+    if (e instanceof UserError) return; // it went through after all: its order will consume the hold
+    throw e;
+  }
+  await db.$transaction((tx) => releaseCartReservations(tx, storeId, cartId), TX_OPTIONS);
+}
+
+/** Called by the cart module after a line is added, changed or removed. */
+export async function onCartChanged(storeId: string, cartId: string) {
+  await retireOpenPayment(storeId, cartId);
 }
 
 // ───────────────────────── manual payment ─────────────────────────
 
 /** Place the order with a manual payment method (or none when the total is zero). */
-export async function completeWithManualPayment(storeId: string, cartId: string, providerId: string): Promise<{ orderToken: string }> {
+export async function completeWithManualPayment(storeId: string, cartId: string, providerId: string, expectedPaymentKey?: string | null): Promise<{ orderToken: string }> {
   const free = providerId === FREE_PAYMENT_METHOD_ID;
   const provider = free ? null : await db.paymentProvider.findFirst({ where: { id: providerId, storeId, kind: "MANUAL", enabled: true } });
   if (!free && !provider) throw new UserError("Choose a payment method");
-  let danglingPaymentIntent: string | null = null;
+
+  // A card payment for this checkout is settled first: either it already went through and becomes the
+  // order, or it is cancelled so it can never be paid next to a manual order.
+  const cardIntentId = (await db.cart.findFirst({ where: { id: cartId, storeId }, select: { stripePaymentIntentId: true } }))?.stripePaymentIntentId ?? null;
+  if (cardIntentId && stripeConfigured()) {
+    const pi = await getStripe().paymentIntents.retrieve(cardIntentId, { expand: ["latest_charge"] });
+    if (pi.status === "succeeded" || pi.status === "requires_capture") return { orderToken: (await convertStripePayment(pi)).statusPageToken };
+    if (pi.status === "processing") throw new UserError("Your card payment is still being processed. We'll email you as soon as your order is confirmed.");
+    if (OPEN_PI_STATUSES.has(pi.status)) await retireIntent(pi.id);
+  }
 
   const placed = await db.$transaction(async (tx) => {
     const locked = await tx.$queryRaw<{ id: string }[]>`SELECT "id" FROM "Cart" WHERE "id" = ${cartId} AND "storeId" = ${storeId} FOR UPDATE`;
@@ -244,11 +332,14 @@ export async function completeWithManualPayment(storeId: string, cartId: string,
     if (existing) return { statusPageToken: existing.statusPageToken, replay: true };
     const ctx = await loadCheckoutContext(tx, storeId, cartId, new Date());
     if (!ctx || ctx.cart.status !== "ACTIVE") throw new UserError("This checkout is no longer available");
+    // a new card payment was started in another window after we settled the old one
+    if (ctx.cart.stripePaymentIntentId !== cardIntentId) throw new UserError("Your checkout changed in another window. Review it and try again.");
     const pricing = priceContext(ctx);
     assertReadyToPay(ctx, pricing);
+    // the cart may have changed in another tab since the buyer read the total on this page
+    if (expectedPaymentKey && hashSnapshot(buildSnapshot(ctx, pricing)) !== expectedPaymentKey) throw new UserError("Your order changed. Review the new total and try again.");
     if (free && pricing.totals.total !== 0) throw new UserError("Choose a payment method");
     if (!free && pricing.totals.total === 0) throw new UserError("No payment is needed for this order");
-    danglingPaymentIntent = ctx.cart.stripePaymentIntentId;
     const snapshot = buildSnapshot(ctx, pricing);
     const order = await placeOrder(tx, {
       ...snapshotToOrder(snapshot),
@@ -265,21 +356,8 @@ export async function completeWithManualPayment(storeId: string, cartId: string,
     return { statusPageToken: order.statusPageToken, replay: false };
   }, TX_OPTIONS);
 
-  if (!placed.replay) {
-    afterOrderPlaced(storeId);
-    if (danglingPaymentIntent) await cancelPaymentIntentQuietly(danglingPaymentIntent);
-  }
+  if (!placed.replay) afterOrderPlaced(storeId);
   return { orderToken: placed.statusPageToken };
-}
-
-async function cancelPaymentIntentQuietly(id: string) {
-  if (!stripeConfigured()) return;
-  try {
-    const pi = await getStripe().paymentIntents.retrieve(id);
-    if (OPEN_PI_STATUSES.has(pi.status)) await getStripe().paymentIntents.cancel(id);
-  } catch (e) {
-    console.error("[checkout] could not cancel an unused PaymentIntent", e);
-  }
 }
 
 // ───────────────────────── card payment (Stripe) ─────────────────────────
@@ -300,28 +378,12 @@ export async function beginCardPayment(storeId: string, cartId: string): Promise
   const pricing = priceContext(ctx);
   assertReadyToPay(ctx, pricing);
   if (pricing.totals.total <= 0) throw new UserError("No payment is needed for this order");
-  const pi = await freezeAndSyncPaymentIntent(ctx, pricing, provider.captureMethod, provider.id);
+  const pi = await freezeAndCreatePaymentIntent(ctx, pricing, provider.captureMethod, provider.id);
   if (!pi.client_secret) throw new Error("PaymentIntent has no client secret");
   return { clientSecret: pi.client_secret, paymentIntentId: pi.id };
 }
 
-/** Called whenever the checkout is viewed while a card payment is open: keep amount and snapshot current. */
-async function syncCardPayment(ctx: CheckoutContext, pricing: PricingResult) {
-  if (!ctx.cart.stripePaymentIntentId) return;
-  try {
-    assertReadyToPay(ctx, pricing);
-  } catch {
-    return; // not payable right now; beginCardPayment will re-freeze once it is
-  }
-  if (pricing.totals.total <= 0) return;
-  const snapshot = buildSnapshot(ctx, pricing);
-  if (hashSnapshot(snapshot) === ctx.cart.pricingHash) return;
-  const provider = await stripeProvider(ctx.store.id);
-  if (!provider) return;
-  await freezeAndSyncPaymentIntent(ctx, pricing, provider.captureMethod, provider.id);
-}
-
-async function freezeAndSyncPaymentIntent(ctx: CheckoutContext, pricing: PricingResult, captureMethod: "AUTOMATIC" | "MANUAL", providerId: string): Promise<Stripe.PaymentIntent> {
+async function freezeAndCreatePaymentIntent(ctx: CheckoutContext, pricing: PricingResult, captureMethod: "AUTOMATIC" | "MANUAL", providerId: string): Promise<Stripe.PaymentIntent> {
   const storeId = ctx.store.id;
   const cartId = ctx.cart.id;
   const snapshot = buildSnapshot(ctx, pricing);
@@ -331,56 +393,54 @@ async function freezeAndSyncPaymentIntent(ctx: CheckoutContext, pricing: Pricing
   const capture = captureMethod === "MANUAL" ? "manual" : "automatic";
   const metadata = { storeId, cartId, pricingHash: hash };
 
-  let pi: Stripe.PaymentIntent | null = null;
+  // 1) the current intent is reused only if it charges exactly this frozen price; otherwise it is
+  //    cancelled BEFORE the price changes, so it can never be paid at a stale amount
+  let reuse: Stripe.PaymentIntent | null = null;
   if (ctx.cart.stripePaymentIntentId) {
     const existing = await stripe.paymentIntents.retrieve(ctx.cart.stripePaymentIntentId);
-    if (existing.status === "succeeded" || existing.status === "requires_capture" || existing.status === "processing") {
-      throw new UserError("Your payment is already being processed");
-    }
-    if (OPEN_PI_STATUSES.has(existing.status) && existing.capture_method === capture && existing.currency === currency) {
-      pi =
-        existing.amount === snapshot.total && existing.metadata.pricingHash === hash
-          ? existing
-          : await stripe.paymentIntents.update(existing.id, { amount: snapshot.total, metadata });
-    } else if (OPEN_PI_STATUSES.has(existing.status)) {
-      await stripe.paymentIntents.cancel(existing.id).catch(() => undefined);
-    }
-  }
-  if (!pi) {
-    pi = await stripe.paymentIntents.create(
-      { amount: snapshot.total, currency, capture_method: capture, automatic_payment_methods: { enabled: true }, metadata, description: `${ctx.store.name} order` },
-      { idempotencyKey: `pi:${cartId}:${hash}:${capture}` },
-    );
-    // an idempotent replay can hand back an intent that was cancelled since
-    if (pi.status === "canceled") {
-      pi = await stripe.paymentIntents.create(
-        { amount: snapshot.total, currency, capture_method: capture, automatic_payment_methods: { enabled: true }, metadata, description: `${ctx.store.name} order` },
-        { idempotencyKey: `pi:${cartId}:${hash}:${capture}:${Date.now()}` },
-      );
-    }
+    if (MOVED_ON.has(existing.status)) throw new UserError("Your payment is already being processed");
+    const same = OPEN_PI_STATUSES.has(existing.status) && existing.amount === snapshot.total && existing.metadata?.pricingHash === hash && existing.capture_method === capture && existing.currency === currency;
+    if (same && ctx.cart.pricingHash === hash) reuse = existing;
+    else if (OPEN_PI_STATUSES.has(existing.status)) await retireIntent(existing.id);
   }
 
-  const intent = pi;
-  await db.$transaction(async (tx) => {
-    await reserveForCart(tx, storeId, cartId, snapshot.reservations);
-    await tx.cart.update({
-      where: { id: cartId },
-      data: {
-        stripePaymentIntentId: intent.id,
-        stripePaymentIntentStatus: intent.status,
-        paymentStartedAt: new Date(),
-        paymentProviderId: providerId,
-        pricingSnapshot: snapshot,
-        pricingHash: hash,
-        subtotalAmount: pricing.totals.subtotal,
-        totalDiscountAmount: pricing.totals.productDiscount + pricing.totals.orderDiscount + pricing.totals.shippingDiscount,
-        totalShippingAmount: pricing.totals.shipping ?? 0,
-        totalTaxAmount: pricing.totals.totalTax,
-        totalAmount: pricing.totals.total,
-      },
-    });
-  }, TX_OPTIONS);
-  return intent;
+  // 2) hold the stock and freeze the price under the cart lock; sold-out DENY items are re-checked
+  //    under row locks, so a shortfall stops here before anything new can be charged
+  const strict = new Set(snapshot.lines.filter((l) => l.tracked && l.inventoryPolicy === "DENY" && l.inventoryItemId).map((l) => l.inventoryItemId!));
+  const titles = new Map(snapshot.lines.filter((l) => l.inventoryItemId).map((l) => [l.inventoryItemId!, l.variantTitle ? `${l.title} (${l.variantTitle})` : l.title]));
+  if (!reuse) {
+    await db.$transaction(async (tx) => {
+      const locked = await tx.$queryRaw<{ status: string; stripePaymentIntentId: string | null }[]>`SELECT "status", "stripePaymentIntentId" FROM "Cart" WHERE "id" = ${cartId} FOR UPDATE`;
+      if (locked[0]?.status !== "ACTIVE") throw new UserError("This checkout is already complete");
+      if (locked[0].stripePaymentIntentId !== ctx.cart.stripePaymentIntentId) throw new UserError("Your checkout changed in another window. Review it and try again.");
+      await reserveForCart(tx, storeId, cartId, snapshot.reservations, { strict, titles });
+      await tx.cart.update({
+        where: { id: cartId },
+        data: {
+          paymentStartedAt: new Date(),
+          paymentProviderId: providerId,
+          pricingSnapshot: snapshot,
+          pricingHash: hash,
+          subtotalAmount: pricing.totals.subtotal,
+          totalDiscountAmount: pricing.totals.productDiscount + pricing.totals.orderDiscount + pricing.totals.shippingDiscount,
+          totalShippingAmount: pricing.totals.shipping ?? 0,
+          totalTaxAmount: pricing.totals.totalTax,
+          totalAmount: pricing.totals.total,
+        },
+      });
+    }, TX_OPTIONS);
+  }
+
+  // 3) the intent for exactly this price (a fresh one whenever the price changed)
+  let pi = reuse;
+  if (!pi) {
+    const params = { amount: snapshot.total, currency, capture_method: capture, automatic_payment_methods: { enabled: true }, metadata, description: `${ctx.store.name} order` } as const;
+    pi = await stripe.paymentIntents.create(params, { idempotencyKey: `pi:${cartId}:${hash}:${capture}` });
+    // an idempotent replay can hand back an intent that was cancelled since
+    if (pi.status === "canceled") pi = await stripe.paymentIntents.create(params, { idempotencyKey: `pi:${cartId}:${hash}:${capture}:${Date.now()}` });
+    await db.cart.update({ where: { id: cartId }, data: { stripePaymentIntentId: pi.id, stripePaymentIntentStatus: pi.status } });
+  }
+  return pi;
 }
 
 /**
@@ -389,7 +449,14 @@ async function freezeAndSyncPaymentIntent(ctx: CheckoutContext, pricing: Pricing
  */
 export async function finalizeCardPayment(storeId: string, cartId: string, paymentIntentId: string): Promise<{ orderToken: string | null; pending: boolean }> {
   if (!stripeConfigured()) throw new UserError("Card payments aren't available right now");
-  const pi = await getStripe().paymentIntents.retrieve(paymentIntentId, { expand: ["latest_charge"] });
+  let pi: Stripe.PaymentIntent;
+  try {
+    pi = await getStripe().paymentIntents.retrieve(paymentIntentId, { expand: ["latest_charge"] });
+  } catch (e) {
+    const err = e as { code?: unknown; type?: unknown } | null;
+    if (err?.code === "resource_missing" || err?.type === "StripeInvalidRequestError") throw new UserError("We couldn't find this payment. Return to checkout to try again.");
+    throw e;
+  }
   if (pi.metadata?.cartId !== cartId || pi.metadata?.storeId !== storeId) throw new UserError("This payment doesn't belong to your checkout");
   if (pi.status === "succeeded" || pi.status === "requires_capture") {
     const order = await convertStripePayment(pi);
@@ -397,9 +464,10 @@ export async function finalizeCardPayment(storeId: string, cartId: string, payme
   }
   if (pi.status === "processing") return { orderToken: null, pending: true };
   if (pi.status === "requires_payment_method" || pi.status === "canceled") {
-    await db.$transaction((tx) => releaseCartReservations(tx, storeId, cartId), TX_OPTIONS);
-    await db.cart.updateMany({ where: { id: cartId, storeId }, data: { stripePaymentIntentStatus: pi.status } });
-    throw new UserError(pi.last_payment_error?.message ?? "Your payment was declined. Try another card or payment method.");
+    // the same intent can be retried with another card, so the stock hold stays until it expires
+    // or the checkout changes; only the status is recorded
+    await db.cart.updateMany({ where: { id: cartId, storeId, stripePaymentIntentId: pi.id }, data: { stripePaymentIntentStatus: pi.status } });
+    throw new UserError(pi.last_payment_error?.message ?? (pi.status === "canceled" ? "Your order changed. Review the new total and pay again." : "Your payment was declined. Try another card or payment method."));
   }
   return { orderToken: null, pending: true };
 }

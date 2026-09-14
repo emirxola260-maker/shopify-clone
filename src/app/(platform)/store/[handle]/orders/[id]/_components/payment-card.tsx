@@ -1,15 +1,14 @@
 "use client";
 
-import { useId, useState } from "react";
+import { useId, useLayoutEffect, useState } from "react";
 import { ChevronDown } from "lucide-react";
-import { StatusBadge } from "@/components/admin/fields";
 import { Button } from "@/components/ui/button";
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
 import { formatMoney } from "@/lib/money";
 import { cn } from "@/lib/utils";
+import { Badge, FinancialStatusBadge } from "../../_lib/status-badges";
+import { useOrderAction } from "../../_lib/use-order-action";
 import { capturePaymentAction, markAsPaidAction } from "../actions";
-import { FinancialBadge } from "./status-badges";
-import { useOrderAction } from "./use-order-action";
 import type { PaymentView, SummaryRow } from "./types";
 
 type Confirm = "paid" | "capture";
@@ -19,6 +18,8 @@ export function PaymentCard({ handle, orderId, orderName, payment, canWrite }: {
   const { pending, run } = useOrderAction();
   const [confirm, setConfirm] = useState<Confirm | null>(null);
   const [showTransactions, setShowTransactions] = useState(false);
+  // a hidden (kept-mounted) route must not leave its confirm dialog open over the next page
+  useLayoutEffect(() => () => setConfirm(null), []);
   const txId = useId();
   const m = (n: number) => formatMoney(n, payment.currency);
   const items = `${payment.itemCount} item${payment.itemCount === 1 ? "" : "s"}`;
@@ -32,7 +33,7 @@ export function PaymentCard({ handle, orderId, orderName, payment, canWrite }: {
     <section className="p-card" aria-label="Payment">
       <header className="flex items-center gap-2 px-4 pt-4 pb-2">
         <h2 className="text-sm font-semibold">
-          <FinancialBadge status={payment.financialStatus} label={payment.statusLabel} />
+          <FinancialStatusBadge status={payment.financialStatus} />
         </h2>
       </header>
 
@@ -119,7 +120,7 @@ export function PaymentCard({ handle, orderId, orderName, payment, canWrite }: {
                     <td className="px-3 py-2">{t.gateway}</td>
                     <td className="px-3 py-2 text-right whitespace-nowrap">{m(t.kind === "Refund" ? -t.amount : t.amount)}</td>
                     <td className="px-3 py-2">
-                      <StatusBadge tone={t.tone}>{t.status}</StatusBadge>
+                      <Badge tone={t.tone}>{t.status}</Badge>
                       {t.message && <div className="mt-1 text-xs text-[var(--p-critical)]">{t.message}</div>}
                     </td>
                     <td className="px-3 py-2 whitespace-nowrap text-[var(--p-text-subdued)]">{t.dateLabel}</td>
@@ -137,7 +138,7 @@ export function PaymentCard({ handle, orderId, orderName, payment, canWrite }: {
             <AlertDialogTitle>{confirm === "capture" ? "Capture payment?" : "Mark as paid?"}</AlertDialogTitle>
             <AlertDialogDescription>
               {confirm === "capture"
-                ? `Capture ${m(payment.capturable)} from the customer's authorized card for order ${orderName}.`
+                ? `Capture ${m(payment.captureAmount)} from the customer's authorized card for order ${orderName}.${payment.captureAmount < payment.capturable ? ` The remaining ${m(payment.capturable - payment.captureAmount)} of the authorization is released.` : ""}`
                 : `This records a ${m(payment.outstanding)} payment${payment.gatewayName ? ` received through ${payment.gatewayName}` : ""} for order ${orderName}. Only do this once the money has arrived.`}
             </AlertDialogDescription>
           </AlertDialogHeader>
@@ -150,7 +151,7 @@ export function PaymentCard({ handle, orderId, orderName, payment, canWrite }: {
                 act();
               }}
             >
-              {confirm === "capture" ? "Capture payment" : "Mark as paid"}
+              {confirm === "capture" ? (pending ? "Capturing…" : "Capture payment") : pending ? "Marking as paid…" : "Mark as paid"}
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>

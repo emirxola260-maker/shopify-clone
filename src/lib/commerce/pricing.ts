@@ -3,16 +3,35 @@
  *
  * Pure: plain data in, plain data out; no database, clock or randomness (the caller passes `now`).
  * Composes the engines in a fixed order:
- *   1. routing (Appendix D) decides where each line ships from and which lines are short;
- *   2. discounts (F) without a shipping price give the product and order discounts;
- *   3. delivery options (G) are priced on the discounted lines and the selection is revalidated;
- *   4. discounts run again with the selected shipping price so SHIPPING-class discounts apply
- *      (repeated once more if that changed the line totals the rates were based on);
- *   5. tax (H) is computed on lines net of every line-level discount and on discounted shipping,
+ *   1. routing (Appendix D) decides where each line ships from;
+ *   2. discounts (F) without a shipping price decide the PRODUCT and ORDER discounts (pass 1);
+ *   3. delivery options (G) are priced on those discounted lines and the selection is revalidated;
+ *   4. discounts run again with the selected shipping price so SHIPPING-class discounts apply (pass 2);
+ *   5. the fulfillment groups follow the selected pickup location, and line availability follows those groups;
+ *   6. tax (H) is computed on lines net of every line-level discount and on discounted shipping,
  *      using the pickup location's address for pickup orders.
- * Money is integer minor units. The result is JSON-serializable except the `now` echo is absent.
+ * Money is integer minor units. The result is plain JSON data (no Date, no class instances).
+ *
+ * Decisions where the spec is silent (what a Shopify merchant expects, written down):
+ * - Pass 2 never re-decides PRODUCT/ORDER discounts. Automatic discounts are ranked by value, and a free-shipping
+ *   discount is only worth something once a rate is chosen, so letting it compete in pass 2 made it silently knock
+ *   out an automatic product/order discount the buyer had already seen, which changed the subtotal the rates were
+ *   priced on, which changed the rate, which changed the winner again (an oscillation that could end with a capped
+ *   free-shipping code applied to a rate above its `maximumShippingPrice`). So pass 2 keeps the automatic PRODUCT/ORDER
+ *   discounts pass 1 applied and only adds the automatic free-shipping discounts that combine with every applied code and
+ *   every applied automatic PRODUCT/ORDER discount that changed the cart (one worth nothing binds nothing); among those,
+ *   the one worth most at the selected rate wins. Line results are then identical in both passes, so the delivery
+ *   options priced after pass 1 are final (there is no pass-2/3 loop left to oscillate).
+ * - Both passes see the same destination country (the shipping address in ship mode, none for pickup). With none in
+ *   pass 2, a destination-restricted free-shipping code rejected in pass 1 was provisionally accepted and could knock
+ *   out a product code on a cart with nothing to ship or an address the store does not ship to.
+ * - A line is out of stock when the fulfillment groups that will actually be reserved (the pickup location's for a
+ *   pickup order) are short of it, so a pickup at a store that has the stock but does not fulfil online orders works.
+ *   Known gap: routing places a whole line at one location, so a DENY line only several locations can cover together
+ *   is reported out of stock (Appendix D would sell it). Selling it anyway would reserve it all at one location and
+ *   oversell there, so this stays conservative until routing can split a line (see the KNOWN GAP test).
  */
-import { evaluateDiscounts, type DiscountCartLine, type DiscountDefinition, type DiscountEvaluation, type EnteredDiscountCode } from "./discounts";
+import { canCombine, evaluateDiscounts, type DiscountCartLine, type DiscountDefinition, type DiscountEvaluation, type EnteredDiscountCode } from "./discounts";
 import { canSupplyAll, indexStock, routeLines, type InventoryPolicy, type RoutedGroup, type RoutingLocation, type StockLevel, type StockMap } from "./routing";
 import { resolveDeliveryOptions, revalidateDeliveryOption, type DeliveryOption, type DeliveryProfileInput, type PickupAddress, type ShippableLineInput } from "./shipping";
 import { computeTax, pickTaxAddress, type ComputedTaxLine, type TaxAddress, type TaxOverrideInput, type TaxRateInput } from "./tax";
@@ -145,11 +164,11 @@ function discountLines(lines: readonly PricingLine[]): DiscountCartLine[] {
   return lines.map((l) => ({ id: l.id, productId: l.productId, variantId: l.variantId, collectionIds: l.collectionIds, quantity: l.quantity, unitPrice: l.unitPrice, isGiftCard: l.isGiftCard }));
 }
 
-function runDiscounts(input: PricingInput, selectedShippingPrice: number | null, shippingCountryCode: string | null) {
+function runDiscounts(input: PricingInput, automatic: readonly DiscountDefinition[], selectedShippingPrice: number | null, shippingCountryCode: string | null) {
   return evaluateDiscounts({
     lines: discountLines(input.lines),
     codes: input.codes,
-    automatic: input.automatic,
+    automatic,
     context: {
       now: input.now,
       customerId: input.customerId,
@@ -161,15 +180,56 @@ function runDiscounts(input: PricingInput, selectedShippingPrice: number | null,
   });
 }
 
+/**
+ * Automatic discounts for pass 2: the PRODUCT/ORDER ones pass 1 applied, plus the automatic free-shipping discounts that
+ * combine with every applied code and every applied automatic PRODUCT/ORDER discount that changed the cart. PRODUCT/ORDER
+ * values do not depend on the shipping price and codes are accepted exactly as in pass 1, so pass 2 applies the same
+ * PRODUCT/ORDER discounts in the same order; only the choice between free-shipping discounts uses the selected rate.
+ * Not `strict`, an automatic discount pass 1 applied but that was worth nothing (a 100% code already took everything)
+ * binds nothing, so it cannot win pass 1's 0-vs-0 tie and then lock out free shipping worth the whole rate; `strict`,
+ * every applied automatic discount binds, which guarantees identical line results (the caller's fallback).
+ */
+function shippingPassAutomatic(input: PricingInput, pass1: DiscountEvaluation, strict: boolean): DiscountDefinition[] {
+  const applied = pass1.applications.filter((a) => a.discountClass !== "SHIPPING");
+  const appliedAutomatic = new Set(applied.filter((a) => a.type === "AUTOMATIC").map((a) => a.discountId));
+  const bindingAutomatic = new Set(applied.filter((a) => a.type === "AUTOMATIC" && (strict || a.totalAllocated > 0)).map((a) => a.discountId));
+  const appliedCodes = new Set(applied.filter((a) => a.type === "DISCOUNT_CODE").map((a) => a.code));
+  const binding = [
+    ...input.codes.flatMap((c) => (c.discount && appliedCodes.has(c.code) ? [c.discount] : [])),
+    ...input.automatic.filter((d) => d.type !== "FREE_SHIPPING" && bindingAutomatic.has(d.id)),
+  ];
+  return input.automatic.filter((d) => (d.type === "FREE_SHIPPING" ? binding.every((x) => canCombine(x, d)) : appliedAutomatic.has(d.id)));
+}
+
+/**
+ * Pass 2: discounts at the selected shipping price with the PRODUCT/ORDER results of pass 1. The strict candidate list
+ * cannot change line results by construction; should a future engine change break that, pass 1 is kept (no shipping
+ * discount) rather than pairing shipping priced for one cart with line totals of another.
+ */
+function shippingPass(input: PricingInput, pass1: DiscountEvaluation, selectedShippingPrice: number | null, shippingCountryCode: string | null): DiscountEvaluation {
+  for (const strict of [false, true]) {
+    const pass2 = runDiscounts(input, shippingPassAutomatic(input, pass1, strict), selectedShippingPrice, shippingCountryCode);
+    if (sameLineResults(pass1, pass2)) return pass2;
+  }
+  return pass1;
+}
+
 /** Line totals net of product and order discounts, keyed by line id. */
 function netTotals(evaluation: DiscountEvaluation) {
   return new Map(evaluation.lines.map((l) => [l.lineId, l.discountedTotal - l.orderDiscountAllocated]));
 }
 
-function sameNetTotals(a: DiscountEvaluation, b: DiscountEvaluation) {
-  const x = netTotals(a);
-  const y = netTotals(b);
-  return x.size === y.size && [...x].every(([k, v]) => y.get(k) === v);
+/** Same PRODUCT and ORDER results on every line. */
+function sameLineResults(a: DiscountEvaluation, b: DiscountEvaluation) {
+  return a.lines.length === b.lines.length && a.lines.every((x, i) => {
+    const y = b.lines[i];
+    return x.lineId === y.lineId && x.discountedTotal === y.discountedTotal && x.productDiscount === y.productDiscount && x.orderDiscountAllocated === y.orderDiscountAllocated;
+  });
+}
+
+/** Lines the given fulfillment groups cannot supply although their variant does not allow overselling. */
+function shortLineIds(groups: readonly RoutedGroup<PricingLine>[]) {
+  return new Set(groups.flatMap((g) => g.lines.filter((l) => l.insufficientStock && l.tracked && l.inventoryPolicy === "DENY").map((l) => l.id)));
 }
 
 function deliveryFor(input: PricingInput, groups: RoutedGroup<PricingLine>[], stock: StockMap, evaluation: DiscountEvaluation) {
@@ -206,26 +266,23 @@ function deliveryFor(input: PricingInput, groups: RoutedGroup<PricingLine>[], st
 export function priceCart(input: PricingInput): PricingResult {
   const stock = indexStock(input.stock);
   const shipRouting = routeLines({ lines: input.lines, locations: input.locations, stock });
-  const shortIds = new Set(shipRouting.flatMap((g) => g.lines.filter((l) => l.insufficientStock && l.tracked && l.inventoryPolicy === "DENY").map((l) => l.id)));
+  // the same destination for both passes, so a destination-restricted code gets the same verdict in each
+  const shippingCountryCode = input.deliveryMode === "SHIP" ? (input.shippingAddress?.countryCode ?? null) : null;
 
-  // pass 1: product + order discounts, then delivery options priced on them
-  let evaluation = runDiscounts(input, null, input.deliveryMode === "SHIP" ? (input.shippingAddress?.countryCode ?? null) : null);
-  let delivery = deliveryFor(input, shipRouting, stock, evaluation);
-  // pass 2 (and a guarded 3rd): apply the selected shipping price for SHIPPING-class discounts
-  for (let i = 0; i < 2; i++) {
-    const next = runDiscounts(input, delivery.selected && delivery.selected.type !== "NONE" ? delivery.selected.price : null, delivery.selected?.type === "SHIPPING" ? (input.shippingAddress?.countryCode ?? null) : null);
-    const stable = sameNetTotals(evaluation, next);
-    evaluation = next;
-    if (stable) break;
-    delivery = deliveryFor(input, shipRouting, stock, evaluation);
-  }
+  // pass 1: PRODUCT + ORDER discounts decide the cart; delivery options are priced on them
+  const pass1 = runDiscounts(input, input.automatic, null, shippingCountryCode);
+  const delivery = deliveryFor(input, shipRouting, stock, pass1);
   const selected = delivery.selected;
 
-  // fulfillment groups follow the chosen pickup location
+  // pass 2: the selected price for SHIPPING-class discounts, with the pass-1 PRODUCT/ORDER results kept as they are
+  const evaluation = shippingPass(input, pass1, selected && selected.type !== "NONE" ? selected.price : null, shippingCountryCode);
+
+  // fulfillment groups follow the chosen pickup location, and so does what counts as out of stock
   const routing =
     selected?.type === "PICK_UP" && selected.pickupLocationId
       ? routeLines({ lines: input.lines, locations: input.locations, stock, pickupLocationId: selected.pickupLocationId })
       : shipRouting;
+  const shortIds = shortLineIds(routing);
 
   const shippingBeforeDiscount = selected ? selected.price : null;
   const shippingDiscount = selected ? Math.min(evaluation.totals.shippingDiscount, selected.price) : 0;
@@ -251,8 +308,9 @@ export function priceCart(input: PricingInput): PricingResult {
     shipping: shipping && shipping > 0 ? { amount: shipping } : null,
   });
 
+  const byLine = new Map(evaluation.lines.map((x) => [x.lineId, x]));
   const lines: PricedLine[] = input.lines.map((l) => {
-    const d = evaluation.lines.find((x) => x.lineId === l.id);
+    const d = byLine.get(l.id);
     const originalTotal = l.unitPrice * l.quantity;
     return {
       id: l.id,
@@ -306,20 +364,31 @@ export function priceCart(input: PricingInput): PricingResult {
   };
 }
 
-/** Stable JSON (object keys sorted at every level) so equal snapshots hash equally. */
+/**
+ * Stable JSON (object keys sorted at every level) so equal snapshots hash equally. Otherwise it follows JSON.stringify:
+ * undefined properties are dropped and a value's own `toJSON` is used (a Date becomes its ISO string, a Decimal its
+ * string), so the hash always describes the JSON that is stored, never a class instance's internal fields.
+ */
 export function canonicalJson(value: unknown): string {
-  return JSON.stringify(sortKeys(value));
+  return JSON.stringify(sortKeys(value, ""));
 }
 
-function sortKeys(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(sortKeys);
-  if (value && typeof value === "object" && !(value instanceof Date)) {
+function hasToJSON(value: unknown): value is { toJSON: (key: string) => unknown } {
+  return value !== null && typeof value === "object" && typeof (value as { toJSON?: unknown }).toJSON === "function";
+}
+
+function sortKeys(value: unknown, key: string): unknown {
+  // like JSON.stringify, toJSON is called once per value and its result is serialised as is (never called again)
+  const v = hasToJSON(value) ? value.toJSON(key) : value;
+  if (Array.isArray(v)) return v.map((x, i) => sortKeys(x, String(i)));
+  if (v !== null && typeof v === "object") {
+    const obj = v as Record<string, unknown>;
     return Object.fromEntries(
-      Object.keys(value as Record<string, unknown>)
+      Object.keys(obj)
         .sort()
-        .filter((k) => (value as Record<string, unknown>)[k] !== undefined)
-        .map((k) => [k, sortKeys((value as Record<string, unknown>)[k])]),
+        .filter((k) => obj[k] !== undefined)
+        .map((k) => [k, sortKeys(obj[k], k)]),
     );
   }
-  return value;
+  return v;
 }

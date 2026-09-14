@@ -28,9 +28,10 @@ class FieldError extends UserError {
 }
 
 /**
- * guarded() for this page, so an action never crashes the page: user errors (inline for FieldError),
- * AuthError (its `name` isn't "AuthError", so guarded() would rethrow it), rows that changed
- * underneath the form, and values the database rejects all become { ok: false }.
+ * guarded() plus what these dialogs need, so an action never crashes the page: a FieldError also
+ * comes back as a field error (shown inline), an expired session gets a readable message instead of
+ * the bare "UNAUTHENTICATED" code, and rows that changed underneath the form or ids/values the
+ * database rejects become { ok: false } too.
  */
 async function run<T>(fn: () => Promise<T>): Promise<ActionResult<T>> {
   try {
@@ -166,7 +167,11 @@ export async function setProfileProductsAction(handle: string, profileId: string
   });
 }
 
-export async function searchProfileProductsAction(handle: string, q: string): Promise<ProfileProduct[]> {
-  const { store } = await requireStore(handle, { settings: ["read"] });
-  return searchProfileProducts(store.id, String(q ?? ""));
+export async function searchProfileProductsAction(handle: string, q: string): Promise<ActionResult<ProfileProduct[]>> {
+  const parsed = parseInput(z.string().transform((s) => s.slice(0, 100)), q ?? "");
+  if (!parsed.ok) return fail(parsed.error);
+  return run(async () => {
+    const { store } = await requireStore(handle, { settings: ["read"] });
+    return searchProfileProducts(store.id, parsed.data);
+  });
 }

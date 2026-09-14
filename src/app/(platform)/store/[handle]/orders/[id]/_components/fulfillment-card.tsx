@@ -8,29 +8,17 @@ import { Input } from "@/components/ui/input";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
+import { NAMED_CARRIERS, carrierTrackingUrl } from "../../_lib/carriers";
+import { DELIVERY_STATUS_LABELS, DeliveryStatusBadge, ProgressBadge } from "../../_lib/status-badges";
+import { useOrderAction } from "../../_lib/use-order-action";
 import { addFulfillmentEventAction, cancelFulfillmentAction, updateTrackingAction } from "../actions";
 import { CheckRow } from "./check-row";
 import { LineItemList } from "./line-items";
-import { DeliveryBadge, DISPLAY_STATUS_LABELS, ProgressBadge } from "./status-badges";
-import { useOrderAction } from "./use-order-action";
 import type { DeliveryEventStatus, FulfillmentView } from "./types";
-
-const CARRIERS: { name: string; url: (n: string) => string }[] = [
-  { name: "UPS", url: (n) => `https://www.ups.com/track?tracknum=${n}` },
-  { name: "USPS", url: (n) => `https://tools.usps.com/go/TrackConfirmAction?tLabels=${n}` },
-  { name: "FedEx", url: (n) => `https://www.fedex.com/fedextrack/?trknbr=${n}` },
-  { name: "DHL Express", url: (n) => `https://www.dhl.com/global-en/home/tracking/tracking-express.html?submit=1&tracking-id=${n}` },
-  { name: "Canada Post", url: (n) => `https://www.canadapost-postescanada.ca/track-reperage/en#/search?searchFor=${n}` },
-  { name: "Royal Mail", url: (n) => `https://www.royalmail.com/track-your-item#/tracking-results/${n}` },
-  { name: "Australia Post", url: (n) => `https://auspost.com.au/mypost/track/#/details/${n}` },
-];
 
 /** Tracking link: the saved URL, or the carrier's public tracking page for known carriers. */
 function trackingHref(t: NonNullable<FulfillmentView["tracking"]>) {
-  if (t.url) return t.url;
-  if (!t.number || !t.company) return null;
-  const carrier = CARRIERS.find((c) => c.name.toLowerCase() === t.company!.trim().toLowerCase());
-  return carrier ? carrier.url(encodeURIComponent(t.number)) : null;
+  return t.url || carrierTrackingUrl(t.company, t.number);
 }
 
 const SHIPPING_EVENTS: { status: DeliveryEventStatus; label: string }[] = [
@@ -57,7 +45,7 @@ export function FulfillmentCard({ handle, fulfillment: f, currency, canWrite, ha
   );
 
   const mark = (status: DeliveryEventStatus) =>
-    run(() => addFulfillmentEventAction(handle, f.id, status), { success: `${f.name} marked as ${DISPLAY_STATUS_LABELS[status].toLowerCase()}` });
+    run(() => addFulfillmentEventAction(handle, f.id, status), { success: `${f.name} marked as ${DELIVERY_STATUS_LABELS[status].toLowerCase()}` });
 
   return (
     <section className="p-card" aria-label={`${heading} ${f.name}`}>
@@ -134,7 +122,7 @@ export function FulfillmentCard({ handle, fulfillment: f, currency, canWrite, ha
           )}
           <p className="flex flex-wrap items-center gap-2">
             <span className="text-[var(--p-text-subdued)]">Delivery status:</span>
-            <DeliveryBadge status={f.displayStatus} />
+            <DeliveryStatusBadge status={f.displayStatus} />
             {f.deliveredAtLabel && <span className="text-xs text-[var(--p-text-subdued)]">{f.deliveredAtLabel}</span>}
           </p>
         </div>
@@ -168,7 +156,7 @@ export function FulfillmentCard({ handle, fulfillment: f, currency, canWrite, ha
                 run(() => cancelFulfillmentAction(handle, f.id), { success: "Fulfillment cancelled", onSuccess: () => setCancelOpen(false) });
               }}
             >
-              Cancel fulfillment
+              {pending ? "Cancelling…" : "Cancel fulfillment"}
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
@@ -213,7 +201,7 @@ function TrackingDialog({ handle, fulfillment: f, hasEmail, onClose }: { handle:
             <Input id={id("number")} value={number} onChange={(e) => setNumber(e.target.value)} autoComplete="off" />
           </Field>
           <Field label="Shipping carrier" htmlFor={id("company")} error={errors.company?.[0]}>
-            <SuggestInput id={id("company")} value={company} onChange={setCompany} suggestions={CARRIERS.map((c) => c.name)} placeholder="UPS, USPS, FedEx…" />
+            <SuggestInput id={id("company")} value={company} onChange={setCompany} suggestions={[...NAMED_CARRIERS]} placeholder="UPS, USPS, FedEx…" />
           </Field>
           <Field label="Tracking URL" htmlFor={id("url")} error={errors.url?.[0]} help="Optional. Known carriers link to their tracking page automatically.">
             <Input id={id("url")} value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://" inputMode="url" />

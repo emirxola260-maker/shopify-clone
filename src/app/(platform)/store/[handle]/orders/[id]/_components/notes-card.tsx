@@ -8,7 +8,7 @@ import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { updateNoteAction } from "../actions";
-import { useOrderAction } from "./use-order-action";
+import { useOrderAction } from "../../_lib/use-order-action";
 
 const MAX = 5000;
 

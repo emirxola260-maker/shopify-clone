@@ -70,8 +70,9 @@ export async function removeDiscountCodeAction(storeId: string, code: string) {
   return run(storeId, (cartId) => removeDiscountCode(storeId, cartId, z.string().max(255).parse(code)));
 }
 
-export async function completeManualAction(storeId: string, providerId: string) {
-  const res = await run(storeId, (cartId) => completeWithManualPayment(storeId, cartId, idSchema.parse(providerId)));
+export async function completeManualAction(storeId: string, providerId: string, paymentKey?: string | null) {
+  const key = z.string().max(128).nullish().parse(paymentKey);
+  const res = await run(storeId, (cartId) => completeWithManualPayment(storeId, cartId, idSchema.parse(providerId), key));
   if (res.ok) refresh();
   return res;
 }

@@ -3,6 +3,9 @@ import { render } from "react-email";
 import { db } from "@/server/db";
 import { sendEmail } from "@/server/email";
 import { platformUrl, storefrontUrl } from "@/lib/hosts";
+import { getDraftInvoice } from "@/server/modules/draft-orders";
+import { carrierTrackingUrl } from "@/lib/carriers";
+import { readCheckoutSettings } from "@/lib/schemas/checkout-settings";
 import type { EmailOrder } from "@/emails/components";
 import {
   AbandonedCheckoutEmail,
@@ -45,6 +48,10 @@ const addressLines = (a: { firstName: string | null; lastName: string | null; co
       ].filter((x): x is string => Boolean(x && x.trim()))
     : null;
 
+/** A store location's address, laid out like a shipping address (pickup and ready-for-pickup emails). */
+const locationLines = (l: { address1: string | null; address2: string | null; city: string | null; provinceCode: string | null; zip: string | null; countryCode: string }) =>
+  [l.address1, l.address2, [l.city, l.provinceCode, l.zip].filter(Boolean).join(" "), l.countryCode].filter((x): x is string => Boolean(x && x.trim()));
+
 async function storeContext(storeId: string) {
   const store = await db.store.findUniqueOrThrow({ where: { id: storeId }, include: { organization: { select: { slug: true } } } });
   const url = storefrontUrl(store.organization.slug);
@@ -56,7 +63,7 @@ async function loadOrder(orderId: string) {
     where: { id: orderId },
     include: {
       lineItems: { orderBy: { createdAt: "asc" } },
-      shippingLines: true,
+      shippingLines: { include: { pickupLocation: { select: { name: true, address1: true, address2: true, city: true, provinceCode: true, zip: true, countryCode: true } } } },
       shippingAddress: true,
       customer: { select: { firstName: true } },
       transactions: { where: { kind: { in: ["SALE", "AUTHORIZATION"] } }, orderBy: { createdAt: "asc" } },
@@ -71,6 +78,10 @@ async function toEmailOrder(order: LoadedOrder): Promise<EmailOrder> {
   const manual = order.transactions.find((t) => t.manualPaymentGateway && t.status === "PENDING");
   const provider = manual?.paymentProviderId ? await db.paymentProvider.findUnique({ where: { id: manual.paymentProviderId } }) : null;
   const shipping = order.shippingLines[0];
+  const pickup = shipping?.deliveryMethodType === "PICK_UP" ? shipping.pickupLocation : null;
+  // the checkout's convention: the discount line is item and order discounts; shipping is what was
+  // charged after its own discount (order.totalDiscounts counts the shipping discount as well)
+  const shippingDiscount = order.shippingLines.reduce((s, l) => s + Math.max(0, l.originalPrice - l.discountedPrice), 0);
   return {
     storeName: store.name,
     storeUrl: url,
@@ -78,17 +89,18 @@ async function toEmailOrder(order: LoadedOrder): Promise<EmailOrder> {
     orderName: order.name,
     statusUrl: `${url.replace(/\/$/, "")}/orders/${order.statusPageToken}`,
     customerFirstName: order.customer?.firstName ?? order.shippingAddress?.firstName ?? null,
-    lines: order.lineItems.map((l) => ({ title: l.title, variantTitle: l.variantTitle, quantity: l.quantity, total: l.discountedTotal, imageUrl: l.imageUrl && /^https?:/.test(l.imageUrl) ? l.imageUrl : null })),
+    lines: order.lineItems.map((l) => ({ title: l.title, variantTitle: l.variantTitle, quantity: l.quantity, total: l.discountedTotal, originalTotal: l.originalTotal, imageUrl: l.imageUrl && /^https?:/.test(l.imageUrl) ? l.imageUrl : null })),
     subtotal: order.totalLineItemsPrice,
-    discount: order.totalDiscounts,
-    shipping: order.totalShippingPrice,
+    discount: Math.max(0, order.totalDiscounts - shippingDiscount),
+    shipping: order.shippingLines.reduce((s, l) => s + l.discountedPrice, 0),
     shippingTitle: shipping?.title ?? null,
+    pickupLocation: pickup ? { name: pickup.name, address: locationLines(pickup) } : null,
     tax: order.totalTax,
     taxesIncluded: order.taxesIncluded,
     total: order.totalPrice,
     shippingAddress: addressLines(order.shippingAddress),
     paymentMethod: order.transactions[0]?.formattedGateway ?? null,
-    paymentInstructions: manual ? (provider?.additionalDetails ?? provider?.instructions ?? "We'll confirm your order when payment is received.") : null,
+    paymentInstructions: manual ? (provider?.instructions || provider?.additionalDetails || "We'll confirm your order when payment is received.") : null,
   };
 }
 
@@ -112,8 +124,8 @@ export async function sendNotification(payload: EmailJobPayload) {
     case "STAFF_NEW_ORDER": {
       const order = await loadOrder(payload.orderId);
       const { store, handle } = await storeContext(order.storeId);
-      const settings = (store.checkoutSettings ?? {}) as { staffNotificationEmails?: string[] };
-      const recipients = settings.staffNotificationEmails?.length ? settings.staffNotificationEmails : [store.email];
+      const { staffNotificationEmails } = readCheckoutSettings(store.checkoutSettings);
+      const recipients = staffNotificationEmails.length ? staffNotificationEmails : [store.email];
       const data = await toEmailOrder(order);
       return deliver(order.storeId, recipients.join(","), `[${store.name}] Order ${order.name} placed by ${order.email ?? "a customer"}`, <StaffNewOrderEmail order={data} adminUrl={platformUrl(`/store/${handle}/orders/${order.id}`)} />);
     }
@@ -128,16 +140,17 @@ export async function sendNotification(payload: EmailJobPayload) {
       const items = fulfillment.lineItems.map((fl) => ({ title: fl.lineItem.title, variantTitle: fl.lineItem.variantTitle, quantity: fl.quantity, total: Math.round((fl.lineItem.discountedTotal / fl.lineItem.quantity) * fl.quantity), imageUrl: data.lines.find((l) => l.title === fl.lineItem.title)?.imageUrl ?? null }));
       if (payload.kind === "READY_FOR_PICKUP") {
         const loc = fulfillment.location;
-        return deliver(order.storeId, order.email, `Order ${order.name} is ready for pickup`, <ReadyForPickupEmail order={data} location={{ name: loc.name, address: [loc.address1, loc.city, loc.zip, loc.countryCode].filter((x): x is string => Boolean(x)), instructions: loc.localPickupInstructions }} />);
+        return deliver(order.storeId, order.email, `Order ${order.name} is ready for pickup`, <ReadyForPickupEmail order={data} location={{ name: loc.name, address: locationLines(loc), instructions: loc.localPickupInstructions }} />);
       }
       const t = fulfillment.trackingInfo[0];
-      return deliver(order.storeId, order.email, `A shipment from order ${order.name} is on the way`, <ShippingConfirmationEmail order={data} items={items} tracking={t ? { company: t.company, number: t.number, url: t.url } : null} />);
+      return deliver(order.storeId, order.email, `A shipment from order ${order.name} is on the way`, <ShippingConfirmationEmail order={data} items={items} tracking={t ? { company: t.company, number: t.number, url: t.url ?? carrierTrackingUrl(t.company, t.number) } : null} />);
     }
     case "ORDER_REFUND": {
       const order = await loadOrder(payload.orderId);
       const refund = await db.refund.findUniqueOrThrow({ where: { id: payload.refundId }, include: { lineItems: { include: { lineItem: true } } } });
       const data = await toEmailOrder(order);
-      const items = refund.lineItems.map((rl) => ({ title: rl.lineItem.title, variantTitle: rl.lineItem.variantTitle, quantity: rl.quantity, total: rl.subtotal + rl.totalTax, imageUrl: null }));
+      // with tax-inclusive prices the refunded subtotal already contains its tax (totalTax is the included part)
+      const items = refund.lineItems.map((rl) => ({ title: rl.lineItem.title, variantTitle: rl.lineItem.variantTitle, quantity: rl.quantity, total: rl.subtotal + (order.taxesIncluded ? 0 : rl.totalTax), imageUrl: null }));
       return deliver(order.storeId, order.email, `Refund notification for order ${order.name}`, <RefundEmail order={data} amount={refund.totalRefunded} items={items} />);
     }
     case "ORDER_CANCELLED": {
@@ -160,7 +173,10 @@ export async function sendNotification(payload: EmailJobPayload) {
     case "DRAFT_ORDER_INVOICE": {
       const draft = await db.draftOrder.findUniqueOrThrow({ where: { id: payload.draftOrderId }, include: { lineItems: { orderBy: { position: "asc" } } } });
       const { store, url } = await storeContext(draft.storeId);
-      const subtotal = draft.lineItems.reduce((s, l) => s + l.originalUnitPrice * l.quantity, 0);
+      // the same pricing the invoice page shows: order discount, shipping and taxes included
+      const invoice = await getDraftInvoice(draft.storeId, draft.invoiceToken);
+      const priced = invoice && !invoice.completed ? invoice.pricing : null;
+      const subtotal = priced?.lineItemsTotal ?? draft.lineItems.reduce((s, l) => s + l.originalUnitPrice * l.quantity, 0);
       const data: EmailOrder = {
         storeName: store.name,
         storeUrl: url,
@@ -170,12 +186,13 @@ export async function sendNotification(payload: EmailJobPayload) {
         customerFirstName: null,
         lines: draft.lineItems.map((l) => ({ title: l.title, variantTitle: l.variantTitle, quantity: l.quantity, total: l.originalUnitPrice * l.quantity, imageUrl: null })),
         subtotal,
-        discount: 0,
-        shipping: draft.shippingLinePrice ?? 0,
+        discount: priced?.discountAmount ?? 0,
+        shipping: priced?.shippingPrice ?? draft.shippingLinePrice ?? 0,
         shippingTitle: draft.shippingLineTitle,
-        tax: 0,
-        taxesIncluded: store.taxesIncluded,
-        total: subtotal + (draft.shippingLinePrice ?? 0),
+        pickupLocation: null,
+        tax: priced?.totalTax ?? 0,
+        taxesIncluded: priced?.taxesIncluded ?? store.taxesIncluded,
+        total: priced?.totalPrice ?? subtotal + (draft.shippingLinePrice ?? 0),
         shippingAddress: null,
         paymentMethod: null,
         paymentInstructions: null,

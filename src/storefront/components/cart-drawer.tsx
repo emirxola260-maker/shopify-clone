@@ -18,8 +18,11 @@ export function CartDrawer() {
     const onKey = (e: KeyboardEvent) => e.key === "Escape" && closeDrawer();
     window.addEventListener("keydown", onKey);
     document.body.style.overflow = "hidden";
-    // make sure the drawer shows the latest server cart
-    fetchCartAction(storeId).then((c) => setCart(c));
+    // make sure the drawer shows the latest server cart (offline, it keeps showing what it has)
+    fetchCartAction(storeId).then(
+      (c) => setCart(c),
+      () => {},
+    );
     return () => {
       window.removeEventListener("keydown", onKey);
       document.body.style.overflow = "";
@@ -31,9 +34,14 @@ export function CartDrawer() {
   const update = (lineId: string, quantity: number) =>
     start(async () => {
       setError(null);
-      const res = await updateCartLineAction(storeId, lineId, quantity);
-      setCart(res.cart);
-      if (!res.ok) setError(res.error);
+      try {
+        const res = await updateCartLineAction(storeId, lineId, quantity);
+        setCart(res.cart);
+        if (!res.ok) setError(res.error);
+      } catch {
+        // a request that never got an answer is a message, not an error page
+        setError("We couldn't update your cart. Check your connection and try again.");
+      }
     });
 
   return (
@@ -67,7 +75,8 @@ export function CartDrawer() {
                 <span className="font-medium">{money(cart.subtotal)}</span>
               </div>
               <p className="text-xs opacity-70">Taxes, discounts and shipping calculated at checkout.</p>
-              <Link href={href("/checkout")} className="sf-button w-full">
+              {/* the drawer's open state outlives the shop pages: close it so it isn't open again after checkout */}
+              <Link href={href("/checkout")} onClick={closeDrawer} className="sf-button w-full">
                 Check out
               </Link>
               <Link href={href("/cart")} onClick={closeDrawer} className="block text-center text-sm underline underline-offset-4">

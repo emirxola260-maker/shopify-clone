@@ -1,5 +1,6 @@
 import "server-only";
 import { db } from "@/server/db";
+import { discountStatus } from "@/lib/schemas/discount";
 
 /**
  * Small read helpers for the discounts admin that the discounts service does not
@@ -8,6 +9,21 @@ import { db } from "@/server/db";
 
 export async function countDiscounts(storeId: string) {
   return db.discount.count({ where: { storeId } });
+}
+
+export async function discountExists(storeId: string, discountId: string) {
+  return (await db.discount.count({ where: { storeId, id: discountId } })) > 0;
+}
+
+/**
+ * The discounts an activate/deactivate would actually change. setDiscountsActive rewrites the
+ * dates of every id it gets, so activating an already active discount would move its start to
+ * now, and deactivating an expired one would move its end date.
+ */
+export async function discountsToToggle(storeId: string, discountIds: string[], activate: boolean) {
+  const now = new Date();
+  const rows = await db.discount.findMany({ where: { storeId, id: { in: discountIds } }, select: { id: true, startsAt: true, endsAt: true } });
+  return rows.filter((d) => discountStatus(d, now) !== (activate ? "ACTIVE" : "EXPIRED")).map((d) => d.id);
 }
 
 /** Number of entitled/prerequisite products and collections per discount (for list summaries). */
@@ -58,19 +74,18 @@ export async function searchCollectionsLite(storeId: string, q: string, take = 3
 }
 
 export async function searchCustomersLite(storeId: string, q: string, take = 30) {
-  const term = q.trim();
+  // every word has to match the email or a name, so "Ada Lovelace" finds Ada Lovelace
+  const words = q.trim().split(/\s+/).filter(Boolean).slice(0, 5);
   const rows = await db.customer.findMany({
     where: {
       storeId,
-      ...(term
-        ? {
-            OR: [
-              { email: { contains: term, mode: "insensitive" } },
-              { firstName: { contains: term, mode: "insensitive" } },
-              { lastName: { contains: term, mode: "insensitive" } },
-            ],
-          }
-        : {}),
+      AND: words.map((word) => ({
+        OR: [
+          { email: { contains: word, mode: "insensitive" as const } },
+          { firstName: { contains: word, mode: "insensitive" as const } },
+          { lastName: { contains: word, mode: "insensitive" as const } },
+        ],
+      })),
     },
     orderBy: { createdAt: "desc" },
     take,

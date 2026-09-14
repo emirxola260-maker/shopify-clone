@@ -1,17 +1,17 @@
 import Link from "next/link";
 import { CalendarClock, MapPin, PauseCircle, Truck } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { fulfillmentStatusLabel } from "@/lib/commerce/order-status";
+import { FulfillmentStatusBadge, fulfillmentOrderBadgeStatus } from "../../_lib/status-badges";
 import { LineItemList } from "./line-items";
-import { ProgressBadge } from "./status-badges";
 import type { FulfillmentOrderView } from "./types";
-
-const DELIVERY: Record<FulfillmentOrderView["deliveryMethod"], string> = { SHIPPING: "Shipping", PICK_UP: "Local pickup", LOCAL: "Local delivery", NONE: "No delivery required" };
 
 /** One open / on-hold / scheduled fulfillment order with its remaining items and the Fulfill action. */
 export function FulfillmentOrderCard({ handle, orderId, fo, currency, canWrite, cancelled }: { handle: string; orderId: string; fo: FulfillmentOrderView; currency: string; canWrite: boolean; cancelled: boolean }) {
   const onHold = fo.status === "ON_HOLD";
   const scheduled = fo.status === "SCHEDULED";
-  const label = onHold ? "On hold" : scheduled ? "Scheduled" : "Unfulfilled";
+  const badgeStatus = fulfillmentOrderBadgeStatus(fo.status);
+  const label = fulfillmentStatusLabel(badgeStatus);
   const pickup = fo.deliveryMethod === "PICK_UP";
   const actionLabel = pickup ? "Mark as ready for pickup" : "Fulfill items";
   const blocked = onHold || scheduled || cancelled || !canWrite;
@@ -20,9 +20,7 @@ export function FulfillmentOrderCard({ handle, orderId, fo, currency, canWrite, 
     <section className="p-card" aria-label={`${label} (${fo.itemCount})`}>
       <header className="flex flex-wrap items-center gap-2 px-4 pt-4 pb-2">
         <h2 className="flex items-center gap-2 text-sm font-semibold">
-          <ProgressBadge tone={onHold ? "warning" : scheduled ? "info" : "warning"} progress="incomplete">
-            {label}
-          </ProgressBadge>
+          <FulfillmentStatusBadge status={badgeStatus} />
           <span>({fo.itemCount})</span>
         </h2>
       </header>
@@ -39,7 +37,7 @@ export function FulfillmentOrderCard({ handle, orderId, fo, currency, canWrite, 
             <Truck className="size-4 shrink-0 text-[var(--p-text-subdued)]" aria-hidden />
             <span>
               <span className="text-[var(--p-text-subdued)]">Delivery method: </span>
-              {fo.deliveryMethodName ? `${DELIVERY[fo.deliveryMethod]} · ${fo.deliveryMethodName}` : DELIVERY[fo.deliveryMethod]}
+              {fo.deliveryMethodLabel}
             </span>
           </p>
           {onHold &&

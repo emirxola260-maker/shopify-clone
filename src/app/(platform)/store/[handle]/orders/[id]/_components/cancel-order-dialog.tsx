@@ -6,29 +6,19 @@ import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { formatMoney } from "@/lib/money";
+import { CANCEL_REASONS, type CancelReason } from "../../_lib/format";
+import { useOrderAction } from "../../_lib/use-order-action";
 import { cancelOrderAction } from "../actions";
-import { useOrderAction } from "./use-order-action";
 import { CheckRow } from "./check-row";
 import type { OrderHeaderView } from "./types";
 
-const REASONS = [
-  { value: "CUSTOMER", label: "Customer changed/cancelled order" },
-  { value: "FRAUD", label: "Fraudulent order" },
-  { value: "INVENTORY", label: "Items unavailable" },
-  { value: "DECLINED", label: "Payment declined" },
-  { value: "STAFF", label: "Staff error" },
-  { value: "OTHER", label: "Other" },
-] as const;
-
-type Reason = (typeof REASONS)[number]["value"];
-
 /** Cancel-order modal; mounted fresh for every open so it always starts from the defaults. */
-export function CancelOrderDialog({ handle, header, onClose }: { handle: string; header: OrderHeaderView; onClose: () => void }) {
-  const canRefundMoney = header.refundableAmount > 0;
+export function CancelOrderDialog({ handle, header, canRefund, onClose }: { handle: string; header: OrderHeaderView; canRefund: boolean; onClose: () => void }) {
+  const canRefundMoney = header.refundableAmount > 0 && canRefund;
   const [refund, setRefund] = useState(canRefundMoney);
   const [restock, setRestock] = useState(true);
   const [notify, setNotify] = useState(header.hasEmail);
-  const [reason, setReason] = useState<Reason>("CUSTOMER");
+  const [reason, setReason] = useState<CancelReason>("CUSTOMER");
   const [staffNote, setStaffNote] = useState("");
   const { pending, run } = useOrderAction();
   const uid = useId();
@@ -56,7 +46,13 @@ export function CancelOrderDialog({ handle, header, onClose }: { handle: string;
               checked={canRefundMoney && refund}
               disabled={!canRefundMoney || pending}
               onChange={setRefund}
-              help={canRefundMoney ? `Refund ${formatMoney(header.refundableAmount, header.currency)} to the original payment method` : "No payment has been received, so there's nothing to refund"}
+              help={
+                canRefundMoney
+                  ? `Refund ${formatMoney(header.refundableAmount, header.currency)} to the original payment method`
+                  : header.refundableAmount > 0
+                    ? "You don't have permission to refund payments"
+                    : "No payment has been received, so there's nothing to refund"
+              }
             />
             <CheckRow id={id("restock")} label="Restock items" checked={restock} disabled={pending} onChange={setRestock} help="Put the unfulfilled items back into available inventory" />
           </div>
@@ -67,9 +63,9 @@ export function CancelOrderDialog({ handle, header, onClose }: { handle: string;
               className="h-9 w-full rounded-md border border-[var(--p-border-strong)] bg-white px-2 text-sm"
               value={reason}
               disabled={pending}
-              onChange={(e) => setReason(e.target.value as Reason)}
+              onChange={(e) => setReason(e.target.value as CancelReason)}
             >
-              {REASONS.map((r) => (
+              {CANCEL_REASONS.map((r) => (
                 <option key={r.value} value={r.value}>
                   {r.label}
                 </option>

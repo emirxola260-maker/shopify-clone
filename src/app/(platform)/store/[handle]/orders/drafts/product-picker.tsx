@@ -10,6 +10,7 @@ import { formatMoney } from "@/lib/money";
 import { cn } from "@/lib/utils";
 import type { DraftPickerProduct } from "@/server/modules/draft-orders/types";
 import { searchDraftProductsAction } from "./actions";
+import { QuantityInput } from "./quantity-input";
 
 export type PickedVariant = { product: DraftPickerProduct; variant: DraftPickerProduct["variants"][number]; quantity: number };
 
@@ -67,16 +68,7 @@ export function ProductPicker({ handle, currency, initialQuery, onClose, onAdd }
   const quantityInput = (p: DraftPickerProduct, v: DraftPickerProduct["variants"][number]) => {
     const cur = picked.get(v.id);
     if (!cur) return null;
-    return (
-      <Input
-        type="number"
-        min={1}
-        aria-label={`Quantity for ${variantLabel(p, v)}`}
-        className="h-7 w-16 px-2 text-right"
-        value={cur.quantity}
-        onChange={(e) => setQuantity(v.id, Math.max(1, Math.floor(Number(e.target.value) || 1)))}
-      />
-    );
+    return <QuantityInput label={`Quantity to add for ${variantLabel(p, v)}`} className="h-7 w-16" value={cur.quantity} onChange={(n) => setQuantity(v.id, n)} />;
   };
 
   return (
@@ -87,7 +79,7 @@ export function ProductPicker({ handle, currency, initialQuery, onClose, onAdd }
           <DialogDescription className="sr-only">Search products by title or SKU and choose the variants to add to this order.</DialogDescription>
         </DialogHeader>
         <div className="relative">
-          <Search className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-[var(--p-text-subdued)]" />
+          <Search className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-[var(--p-text-subdued)]" aria-hidden />
           <Input autoFocus aria-label="Search products" placeholder="Search products by title or SKU" value={q} onChange={(e) => setQ(e.target.value)} className="pl-8" />
         </div>
         <div className="max-h-[26rem] overflow-y-auto rounded-md border border-[var(--p-border)]">
@@ -107,7 +99,7 @@ export function ProductPicker({ handle, currency, initialQuery, onClose, onAdd }
                 const image = (
                   <span className="grid size-9 shrink-0 place-items-center overflow-hidden rounded-md border border-[var(--p-border)] bg-[var(--p-surface-secondary)]">
                     {/* eslint-disable-next-line @next/next/no-img-element */}
-                    {p.imageUrl ? <img src={p.imageUrl} alt="" className="h-full w-full object-cover" /> : <ImageIcon className="size-4 text-[var(--p-text-subdued)]" />}
+                    {p.imageUrl ? <img src={p.imageUrl} alt="" className="h-full w-full object-cover" /> : <ImageIcon className="size-4 text-[var(--p-text-subdued)]" aria-hidden />}
                   </span>
                 );
                 if (single) {

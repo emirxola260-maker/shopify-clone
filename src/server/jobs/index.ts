@@ -91,23 +91,27 @@ export async function runJobs({ maxJobs = 50, budgetMs = 20_000 } = {}) {
     try {
       if (!handler) throw new Error(`No handler registered for ${job.type}`);
       await handler(job);
-      await db.job.update({ where: { id: job.id }, data: { status: "SUCCEEDED", finishedAt: new Date(), lockedAt: null, lockedBy: null } });
+      // updateMany: a job deleted meanwhile (its store was removed) is simply gone, not an error
+      await db.job.updateMany({ where: { id: job.id }, data: { status: "SUCCEEDED", finishedAt: new Date(), lockedAt: null, lockedBy: null } });
     } catch (e) {
       failed++;
       const message = e instanceof Error ? e.message : String(e);
       const exhausted = job.attempts >= job.maxAttempts;
       const backoffMs = Math.min(30_000 * 2 ** (job.attempts - 1), 6 * 3600_000);
-      await db.job.update({
-        where: { id: job.id },
-        data: {
-          status: exhausted ? "FAILED" : "PENDING",
-          lastError: message.slice(0, 2000),
-          runAt: exhausted ? undefined : new Date(Date.now() + backoffMs),
-          finishedAt: exhausted ? new Date() : null,
-          lockedAt: null,
-          lockedBy: null,
-        },
-      });
+      // one job's bookkeeping must never stop the rest of the run
+      await db.job
+        .updateMany({
+          where: { id: job.id },
+          data: {
+            status: exhausted ? "FAILED" : "PENDING",
+            lastError: message.slice(0, 2000),
+            runAt: exhausted ? undefined : new Date(Date.now() + backoffMs),
+            finishedAt: exhausted ? new Date() : null,
+            lockedAt: null,
+            lockedBy: null,
+          },
+        })
+        .catch((err) => console.error(`[jobs] could not record the failure of ${job.id}`, err));
       console.error(`[jobs] ${job.type} ${job.id} failed (attempt ${job.attempts}/${job.maxAttempts}): ${message}`);
     }
   }

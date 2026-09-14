@@ -11,8 +11,10 @@ import { enqueue } from "@/server/jobs";
 import { kickJobs } from "@/server/jobs/kick";
 import { getStripe } from "@/server/payments/stripe";
 import { logOrderEvent } from "./core";
+import { carrierTrackingUrl } from "@/lib/carriers";
 import {
   IllegalFulfillmentOrderTransitionError,
+  OrderStatusInputError,
   financialAggregates,
   fulfillEventFor,
   fulfillmentStatus as deriveFulfillmentStatus,
@@ -31,21 +33,44 @@ async function lockOrder(tx: Tx, storeId: string, orderId: string) {
   if (!rows[0]) throw new UserError("Order not found");
 }
 
-/** Re-derive payment/fulfillment status, money aggregates and closing from source rows. */
+/**
+ * Re-derive payment/fulfillment status, money aggregates and closing from source rows, and keep
+ * Customer.amountSpent in step (Appendix E).
+ */
 export async function recomputeOrder(tx: Tx, orderId: string) {
   const order = await tx.order.findUniqueOrThrow({
     where: { id: orderId },
     include: { transactions: true, fulfillmentOrders: { include: { lineItems: true } }, lineItems: true },
   });
+  // A refund for more or less than the items it covers (goodwill money, a restocking fee) records the
+  // difference as a REFUND_DISCREPANCY; it changes what the buyer owes without touching the items.
+  const discrepancy = await tx.orderAdjustment.aggregate({ where: { refund: { orderId }, kind: "REFUND_DISCREPANCY" }, _sum: { amount: true } });
+  const owed = Math.max(0, order.currentTotalPrice - (discrepancy._sum.amount ?? 0));
+  const cancelled = Boolean(order.cancelledAt);
+  // nothing is owed any more on an unpaid order (every item taken off): its pending manual payment is moot
+  const received = order.transactions.some((t) => (t.kind === "SALE" || t.kind === "CAPTURE") && t.status === "SUCCESS");
+  if (!cancelled && owed === 0 && !received) {
+    const moot = order.transactions.filter((t) => t.kind === "SALE" && t.status === "PENDING");
+    if (moot.length) {
+      await tx.orderTransaction.updateMany({ where: { id: { in: moot.map((t) => t.id) } }, data: { status: "FAILURE", message: "No payment is due any more" } });
+      for (const t of moot) t.status = "FAILURE";
+    }
+  }
   const fin = financialAggregates(
     order.transactions.map((t) => ({ id: t.id, kind: t.kind, status: t.status, amount: t.amount, parentTransactionId: t.parentTransactionId, authorizationExpiresAt: t.authorizationExpiresAt })),
-    { totalPrice: order.totalPrice, currentTotalPrice: order.currentTotalPrice, cancelled: Boolean(order.cancelledAt) },
+    // totalPrice is the order's original total (0 marks a free order); the engine compares an open
+    // order's payments with what is still owed and a cancelled one with the original total
+    { totalPrice: order.totalPrice, currentTotalPrice: owed, cancelled },
+    new Date(),
   );
+  // what the buyer spent on this order = money kept + money still owed; follow its change
+  const spentDelta = fin.netPayment + fin.totalOutstanding - (order.netPayment + order.totalOutstanding);
+  if (order.customerId && spentDelta !== 0) await tx.customer.update({ where: { id: order.customerId }, data: { amountSpent: { increment: spentDelta } } });
   const ful = deriveFulfillmentStatus(
     order.fulfillmentOrders.map((fo) => ({ status: fo.status, lineItems: fo.lineItems.map((l) => ({ remainingQuantity: l.remainingQuantity })) })),
     order.lineItems.map((l) => ({ fulfilledQuantity: l.fulfilledQuantity })),
   );
-  const close = orderShouldClose({ fulfillmentStatus: ful, totalOutstanding: fin.totalOutstanding, lineItems: order.lineItems.map((l) => ({ currentQuantity: l.currentQuantity })), cancelled: Boolean(order.cancelledAt) });
+  const close = orderShouldClose({ fulfillmentStatus: ful, totalOutstanding: fin.totalOutstanding, lineItems: order.lineItems.map((l) => ({ currentQuantity: l.currentQuantity })), cancelled });
   return tx.order.update({
     where: { id: orderId },
     data: {
@@ -59,6 +84,11 @@ export async function recomputeOrder(tx: Tx, orderId: string) {
       closedAt: close ? (order.closedAt ?? new Date()) : null,
     },
   });
+}
+
+/** Σ of captures (succeeded or still pending) recorded against one authorization. */
+function sumCaptures(transactions: { kind: string; status: string; amount: number; parentTransactionId: string | null }[], authId: string) {
+  return transactions.filter((t) => t.kind === "CAPTURE" && t.parentTransactionId === authId && (t.status === "SUCCESS" || t.status === "PENDING")).reduce((s, t) => s + t.amount, 0);
 }
 
 function done(storeId: string, orderId: string) {
@@ -75,6 +105,8 @@ export async function markAsPaid(storeId: string, orderId: string, userId: strin
     await lockOrder(tx, storeId, orderId);
     const order = await tx.order.findUniqueOrThrow({ where: { id: orderId }, include: { transactions: true, fulfillmentOrders: { include: { holds: { where: { releasedAt: null } } } } } });
     if (order.cancelledAt) throw new UserError("Cancelled orders can't be marked as paid");
+    // recording cash on top of an open card authorization would let the buyer pay twice
+    if (order.totalCapturable > 0) throw new UserError("This order has an authorized card payment. Capture it instead of marking the order as paid");
     if (order.totalOutstanding <= 0) throw new UserError("This order has no outstanding balance");
     const pending = order.transactions.find((t) => t.kind === "SALE" && t.status === "PENDING" && t.manualPaymentGateway);
     if (pending) {
@@ -106,20 +138,42 @@ export async function capturePayment(storeId: string, orderId: string, amount: n
   for (const t of order.transactions) if (t.parentTransactionId && t.status === "SUCCESS" && (t.kind === "CAPTURE" || t.kind === "VOID")) children.set(t.parentTransactionId, (children.get(t.parentTransactionId) ?? 0) + t.amount);
   const auth = order.transactions.find((t) => t.kind === "AUTHORIZATION" && t.status === "SUCCESS" && t.amount - (children.get(t.id) ?? 0) > 0);
   if (!auth?.stripePaymentIntentId) throw new UserError("There's no authorized payment to capture");
+  if (auth.authorizationExpiresAt && auth.authorizationExpiresAt <= new Date()) throw new UserError("This card authorization has expired. Ask the customer to pay again.");
+  if (order.cancelledAt) throw new UserError("Cancelled orders can't be captured");
+  // items taken off an authorized order lower what is owed: never capture more than that
+  if (order.totalOutstanding <= 0) throw new UserError("Nothing is owed on this order any more. Cancel it to release the card authorization.");
   const capturable = auth.amount - (children.get(auth.id) ?? 0);
-  const toCapture = amount ?? capturable;
-  if (toCapture <= 0 || toCapture > capturable) throw new UserError(`You can capture up to ${formatMoney(capturable, order.currencyCode)}`);
+  const max = Math.min(capturable, order.totalOutstanding);
+  const toCapture = amount ?? max;
+  if (toCapture <= 0 || toCapture > max) throw new UserError(`You can capture up to ${formatMoney(max, order.currencyCode)}`);
+  const capturedBefore = sumCaptures(order.transactions, auth.id);
   const pi = await getStripe().paymentIntents.capture(auth.stripePaymentIntentId, { amount_to_capture: toCapture, final_capture: true }, { idempotencyKey: `capture:${auth.id}:${toCapture}` });
+  const succeeded = pi.status === "succeeded";
   await db.$transaction(async (tx) => {
     await lockOrder(tx, storeId, orderId);
-    await tx.orderTransaction.create({
-      data: {
-        storeId, orderId, kind: "CAPTURE", status: pi.status === "succeeded" ? "SUCCESS" : "PENDING", amount: toCapture, currencyCode: order.currencyCode,
-        gateway: "stripe", formattedGateway: auth.formattedGateway, parentTransactionId: auth.id, stripePaymentIntentId: pi.id,
-        stripeChargeId: typeof pi.latest_charge === "string" ? pi.latest_charge : (pi.latest_charge?.id ?? null), test: auth.test, createdByUserId: userId,
-      },
-    });
-    await logOrderEvent(tx, storeId, orderId, "capture", `Captured ${formatMoney(toCapture, order.currencyCode)}`, { userId });
+    const siblings = await tx.orderTransaction.findMany({ where: { orderId, parentTransactionId: auth.id } });
+    // the payment_intent.succeeded webhook may have recorded this capture while Stripe was answering
+    if (sumCaptures(siblings, auth.id) <= capturedBefore) {
+      await tx.orderTransaction.create({
+        data: {
+          storeId, orderId, kind: "CAPTURE", status: succeeded ? "SUCCESS" : "PENDING", amount: toCapture, currencyCode: order.currencyCode,
+          gateway: "stripe", formattedGateway: auth.formattedGateway, parentTransactionId: auth.id, stripePaymentIntentId: pi.id,
+          stripeChargeId: typeof pi.latest_charge === "string" ? pi.latest_charge : (pi.latest_charge?.id ?? null), test: auth.test, createdByUserId: userId,
+        },
+      });
+      await logOrderEvent(tx, storeId, orderId, "capture", `Captured ${formatMoney(toCapture, order.currencyCode)}`, { userId });
+    }
+    // final_capture releases the rest of the authorization in Stripe: record it as a VOID so it
+    // no longer counts as capturable (and a later cancel does not try to void a captured intent)
+    const released = auth.amount - capturedBefore - toCapture;
+    if (succeeded && released > 0 && !siblings.some((t) => t.kind === "VOID" && t.status === "SUCCESS")) {
+      await tx.orderTransaction.create({
+        data: {
+          storeId, orderId, kind: "VOID", status: "SUCCESS", amount: released, currencyCode: order.currencyCode, gateway: "stripe", formattedGateway: auth.formattedGateway,
+          parentTransactionId: auth.id, stripePaymentIntentId: pi.id, test: auth.test, createdByUserId: userId, message: "Released by a partial capture",
+        },
+      });
+    }
     await recomputeOrder(tx, orderId);
   }, TX_OPTIONS);
   return done(storeId, orderId);
@@ -127,11 +181,14 @@ export async function capturePayment(storeId: string, orderId: string, amount: n
 
 // ───────────────────────── fulfillment ─────────────────────────
 
+/** Tracking links end up as hrefs for buyers and staff, so only web addresses are allowed. */
+const trackingUrlSchema = z.url({ protocol: /^https?$/, error: "Tracking links must start with http:// or https://" });
+
 export const fulfillmentInputSchema = z.object({
   fulfillmentOrderId: z.string().min(1),
   lines: z.array(z.object({ fulfillmentOrderLineItemId: z.string().min(1), quantity: z.number().int().min(0) })).min(1),
   tracking: z
-    .object({ company: z.string().trim().max(100).nullish(), number: z.string().trim().max(100).nullish(), url: z.url().or(z.literal("")).nullish() })
+    .object({ company: z.string().trim().max(100).nullish(), number: z.string().trim().max(100).nullish(), url: trackingUrlSchema.or(z.literal("")).nullish() })
     .nullish(),
   notifyCustomer: z.boolean().default(true),
 });
@@ -147,6 +204,7 @@ export async function createFulfillment(storeId: string, orderId: string, raw: u
     if (!fo) throw new UserError("Fulfillment order not found");
     const requested = input.lines.filter((l) => l.quantity > 0);
     if (!requested.length) throw new UserError("Choose at least one item to fulfill");
+    if (new Set(requested.map((r) => r.fulfillmentOrderLineItemId)).size !== requested.length) throw new UserError("An item is listed more than once");
     let total = 0;
     const remainingTotal = fo.lineItems.reduce((s, l) => s + l.remainingQuantity, 0);
     for (const r of requested) {
@@ -157,9 +215,10 @@ export async function createFulfillment(storeId: string, orderId: string, raw: u
     }
     let status;
     try {
-      status = nextFulfillmentOrderStatus(fo.status, fulfillEventFor(remainingTotal, total));
+      status = nextFulfillmentOrderStatus(fo.status, fulfillEventFor(remainingTotal, total), { orderCancelled: Boolean(order.cancelledAt) });
     } catch (e) {
       if (e instanceof IllegalFulfillmentOrderTransitionError) throw new UserError(fo.status === "ON_HOLD" ? "Release the hold before fulfilling these items" : "These items can't be fulfilled right now");
+      if (e instanceof OrderStatusInputError) throw new UserError("These quantities can't be fulfilled");
       throw e;
     }
     const pickup = fo.deliveryMethodType === "PICK_UP";
@@ -181,7 +240,9 @@ export async function createFulfillment(storeId: string, orderId: string, raw: u
       }
     }
     if (input.tracking && (input.tracking.number || input.tracking.url)) {
-      await tx.fulfillmentTrackingInfo.create({ data: { storeId, fulfillmentId: fulfillment.id, company: input.tracking.company || null, number: input.tracking.number || null, url: input.tracking.url || null } });
+      await tx.fulfillmentTrackingInfo.create({
+        data: { storeId, fulfillmentId: fulfillment.id, company: input.tracking.company || null, number: input.tracking.number || null, url: input.tracking.url || carrierTrackingUrl(input.tracking.company, input.tracking.number) },
+      });
     }
     await tx.fulfillmentOrder.update({ where: { id: fo.id }, data: { status } });
     await logOrderEvent(tx, storeId, orderId, "fulfilled", `${total} item${total === 1 ? "" : "s"} ${pickup ? "marked ready for pickup" : "fulfilled"}${input.tracking?.number ? ` (tracking ${input.tracking.number})` : ""}`, { userId });
@@ -197,11 +258,23 @@ export async function createFulfillment(storeId: string, orderId: string, raw: u
 
 /** Undo a fulfillment: quantities go back to the fulfillment order and stock back to committed. */
 export async function cancelFulfillment(storeId: string, fulfillmentId: string, userId: string | null) {
-  const f = await db.fulfillment.findFirst({ where: { id: fulfillmentId, storeId }, include: { lineItems: true, fulfillmentOrder: { include: { lineItems: true } } } });
-  if (!f) throw new UserError("Fulfillment not found");
-  if (f.status === "CANCELLED") throw new UserError("This fulfillment is already cancelled");
+  const found = await db.fulfillment.findFirst({ where: { id: fulfillmentId, storeId }, select: { orderId: true } });
+  if (!found) throw new UserError("Fulfillment not found");
   await db.$transaction(async (tx) => {
-    await lockOrder(tx, storeId, f.orderId);
+    await lockOrder(tx, storeId, found.orderId);
+    // re-read under the lock: a concurrent request may have cancelled it a moment ago
+    const f = await tx.fulfillment.findUniqueOrThrow({
+      where: { id: fulfillmentId },
+      include: { lineItems: true, fulfillmentOrder: { include: { lineItems: true, holds: { where: { releasedAt: null }, select: { id: true } } } }, order: { select: { cancelledAt: true } } },
+    });
+    if (f.status === "CANCELLED") throw new UserError("This fulfillment is already cancelled");
+    if (f.order.cancelledAt) throw new UserError("Fulfillments of a cancelled order can't be cancelled");
+    for (const fl of f.lineItems) {
+      const li = await tx.lineItem.findUniqueOrThrow({ where: { id: fl.lineItemId }, select: { currentQuantity: true, fulfilledQuantity: true } });
+      const open = await tx.fulfillmentOrderLineItem.aggregate({ where: { lineItemId: fl.lineItemId, fulfillmentOrder: { status: { notIn: ["CLOSED", "CANCELLED"] } } }, _sum: { remainingQuantity: true } });
+      // units already refunded from this line would come back as unfulfilled items
+      if (li.fulfilledQuantity + (open._sum.remainingQuantity ?? 0) > li.currentQuantity) throw new UserError("Some items in this fulfillment were refunded, so it can't be cancelled");
+    }
     const groupId = randomUUID();
     for (const fl of f.lineItems) {
       const foLine = f.fulfillmentOrder.lineItems.find((l) => l.lineItemId === fl.lineItemId);
@@ -214,19 +287,25 @@ export async function cancelFulfillment(storeId: string, fulfillmentId: string, 
     }
     await tx.fulfillment.update({ where: { id: f.id }, data: { status: "CANCELLED", displayStatus: "CANCELED" } });
     const otherActive = await tx.fulfillment.count({ where: { fulfillmentOrderId: f.fulfillmentOrderId, status: "SUCCESS" } });
-    await tx.fulfillmentOrder.update({ where: { id: f.fulfillmentOrderId }, data: { status: nextFulfillmentOrderStatus(f.fulfillmentOrder.status, "CANCEL_FULFILLMENT", { hasFulfillments: otherActive > 0 }) } });
+    await tx.fulfillmentOrder.update({
+      where: { id: f.fulfillmentOrderId },
+      data: { status: nextFulfillmentOrderStatus(f.fulfillmentOrder.status, "CANCEL_FULFILLMENT", { hasFulfillments: otherActive > 0, activeHoldsAfter: f.fulfillmentOrder.holds.length, orderCancelled: false }) },
+    });
     await logOrderEvent(tx, storeId, f.orderId, "fulfillment_cancelled", `Fulfillment ${f.name} was cancelled`, { userId });
     await recomputeOrder(tx, f.orderId);
   }, TX_OPTIONS);
-  return done(storeId, f.orderId);
+  return done(storeId, found.orderId);
 }
 
 export async function updateTracking(storeId: string, fulfillmentId: string, tracking: { company?: string | null; number?: string | null; url?: string | null }, notify: boolean, userId: string | null) {
   const f = await db.fulfillment.findFirst({ where: { id: fulfillmentId, storeId } });
   if (!f) throw new UserError("Fulfillment not found");
+  if (tracking.url && !trackingUrlSchema.safeParse(tracking.url).success) throw new UserError("Tracking links must start with http:// or https://");
   await db.$transaction(async (tx) => {
     await tx.fulfillmentTrackingInfo.deleteMany({ where: { fulfillmentId } });
-    if (tracking.number || tracking.url) await tx.fulfillmentTrackingInfo.create({ data: { storeId, fulfillmentId, company: tracking.company || null, number: tracking.number || null, url: tracking.url || null } });
+    if (tracking.number || tracking.url) {
+      await tx.fulfillmentTrackingInfo.create({ data: { storeId, fulfillmentId, company: tracking.company || null, number: tracking.number || null, url: tracking.url || carrierTrackingUrl(tracking.company, tracking.number) } });
+    }
     await logOrderEvent(tx, storeId, f.orderId, "tracking_updated", `Tracking updated${tracking.number ? ` to ${tracking.number}` : ""}`, { userId });
     if (notify) await enqueue(tx, "SEND_EMAIL", { kind: "SHIPPING_CONFIRMATION", orderId: f.orderId, fulfillmentId }, { storeId });
   });
@@ -250,9 +329,11 @@ export async function addFulfillmentEvent(storeId: string, fulfillmentId: string
 export const refundInputSchema = z.object({
   lines: z.array(z.object({ lineItemId: z.string().min(1), quantity: z.number().int().min(0), restockType: z.enum(["CANCEL", "RETURN", "NO_RESTOCK"]).default("NO_RESTOCK"), locationId: z.string().nullish() })).default([]),
   shipping: z.union([z.object({ fullRefund: z.literal(true) }), z.object({ amount: z.number().int().min(0) })]).nullish(),
-  amount: z.number().int().min(1).nullish(),
+  amount: z.number().int().min(0).nullish(),
   reason: z.string().trim().max(500).nullish(),
   notifyCustomer: z.boolean().default(true),
+  /** one per submission (the refund form generates it): a repeated submit returns the first refund */
+  idempotencyKey: z.uuid().nullish(),
 });
 export type RefundInput = z.infer<typeof refundInputSchema>;
 
@@ -287,7 +368,8 @@ function toRefundState(order: Awaited<ReturnType<typeof loadRefundState>>) {
       alreadyRefunded: s.refundShippingLines.reduce((sum, r) => sum + r.subtotalAmount, 0),
     })),
     totalReceived: order.totalReceived,
-    totalRefunded: order.totalRefunded,
+    // refunds Stripe is still processing are already promised back: never offer that money twice
+    totalRefunded: order.totalRefunded + order.transactions.filter((t) => t.kind === "REFUND" && t.status === "PENDING").reduce((sum, t) => sum + t.amount, 0),
     taxesIncluded: order.taxesIncluded,
   };
 }
@@ -297,6 +379,56 @@ function toRefundRequest(input: RefundInput): RefundRequest {
     refundLineItems: input.lines.filter((l) => l.quantity > 0).map((l) => ({ lineItemId: l.lineItemId, quantity: l.quantity })),
     shipping: input.shipping ? ("fullRefund" in input.shipping ? { fullRefund: true } : { amount: input.shipping.amount }) : null,
   };
+}
+
+/** Stripe errors that prove no refund was created (anything else — network, 5xx — has an unknown outcome). */
+function isDefiniteStripeRejection(e: unknown) {
+  const type = (e as { type?: unknown } | null)?.type;
+  return type === "StripeCardError" || type === "StripeInvalidRequestError" || type === "StripePermissionError" || type === "StripeAuthenticationError";
+}
+
+/**
+ * Ask Stripe for each card refund part (idempotent per refund + parent payment) and record the answer.
+ * A definite rejection marks the row FAILURE; an unknown outcome leaves it PENDING for the refund.*
+ * webhook (it carries refundId/parentTransactionId metadata) so money is never refunded twice.
+ */
+async function pushStripeRefunds(storeId: string, orderId: string, refundId: string, parts: { parentId: string; amount: number; paymentIntentId: string }[], currency: string) {
+  for (const part of parts) {
+    try {
+      const r = await getStripe().refunds.create(
+        { payment_intent: part.paymentIntentId, amount: part.amount, metadata: { refundId, orderId, parentTransactionId: part.parentId } },
+        { idempotencyKey: `refund:${refundId}:${part.parentId}` },
+      );
+      const status = r.status === "succeeded" ? "SUCCESS" : r.status === "failed" || r.status === "canceled" ? "FAILURE" : "PENDING";
+      await db.$transaction(async (tx) => {
+        await lockOrder(tx, storeId, orderId);
+        // the refund.* webhook may already have settled this row: only move it forward
+        await tx.orderTransaction.updateMany({ where: { refundId, parentTransactionId: part.parentId, kind: "REFUND", status: "PENDING" }, data: { status, stripeRefundId: r.id, stripeChargeId: typeof r.charge === "string" ? r.charge : (r.charge?.id ?? null) } });
+        await settleRefundTotal(tx, refundId);
+        await recomputeOrder(tx, orderId);
+      }, TX_OPTIONS);
+    } catch (e) {
+      const message = e instanceof Error ? e.message.slice(0, 500) : "Refund failed";
+      const definite = isDefiniteStripeRejection(e);
+      await db.$transaction(async (tx) => {
+        await lockOrder(tx, storeId, orderId);
+        if (definite) {
+          await tx.orderTransaction.updateMany({ where: { refundId, parentTransactionId: part.parentId, kind: "REFUND", status: "PENDING" }, data: { status: "FAILURE", errorCode: "stripe_error", message } });
+          await logOrderEvent(tx, storeId, orderId, "refund_failed", `Card refund of ${formatMoney(part.amount, currency)} failed: ${message}`, { critical: true });
+        } else {
+          await tx.orderTransaction.updateMany({ where: { refundId, parentTransactionId: part.parentId, kind: "REFUND", status: "PENDING" }, data: { message: "Waiting for Stripe to confirm this refund" } });
+          await logOrderEvent(tx, storeId, orderId, "refund_pending", `Stripe didn't confirm a card refund of ${formatMoney(part.amount, currency)} (${message}). It will update when Stripe reports it; check the Stripe dashboard before refunding again.`, { critical: true });
+        }
+        await recomputeOrder(tx, orderId);
+      }, TX_OPTIONS);
+    }
+  }
+}
+
+/** Refund.totalRefunded = what its successful REFUND transactions actually returned (idempotent). */
+export async function settleRefundTotal(tx: Tx, refundId: string) {
+  const ok = await tx.orderTransaction.aggregate({ where: { refundId, kind: "REFUND", status: "SUCCESS" }, _sum: { amount: true } });
+  await tx.refund.update({ where: { id: refundId }, data: { totalRefunded: ok._sum.amount ?? 0 } });
 }
 
 /** Preview for the refund screen (amounts, tax and the maximum refundable). */
@@ -314,14 +446,21 @@ export async function previewRefund(storeId: string, orderId: string, raw: unkno
  */
 export async function createRefund(storeId: string, orderId: string, raw: unknown, userId: string | null) {
   const input = refundInputSchema.parse(raw);
-  const refundId = randomUUID();
+  const refundId = input.idempotencyKey ?? randomUUID();
 
   // 1) compute and persist the refund skeleton inside a lock, deciding what each gateway owes
   const plan = await db.$transaction(async (tx) => {
     await lockOrder(tx, storeId, orderId);
+    const already = await tx.refund.findUnique({ where: { id: refundId }, select: { orderId: true } });
+    if (already) {
+      if (already.orderId !== orderId) throw new UserError("This refund belongs to another order");
+      return { replay: true as const };
+    }
     const order = await loadRefundState(tx, orderId);
     const suggested = suggestRefund(toRefundState(order), toRefundRequest(input));
     if (suggested.errors.length) throw new UserError(suggested.errors[0].message);
+    const restockAt = [...new Set(input.lines.filter((l) => l.quantity > 0 && l.locationId).map((l) => l.locationId!))];
+    if (restockAt.length && (await tx.location.count({ where: { storeId, id: { in: restockAt } } })) !== restockAt.length) throw new UserError("Choose one of your store's locations to restock at");
     const amount = input.amount ?? suggested.total;
     if (amount <= 0 && suggested.lineItems.length === 0) throw new UserError("Select items or enter an amount to refund");
     if (amount > suggested.maxRefundable) throw new UserError(`You can refund up to ${formatMoney(suggested.maxRefundable, order.currencyCode)}`);
@@ -397,14 +536,23 @@ export async function createRefund(storeId: string, orderId: string, raw: unknow
     const lineSubtotal = suggested.lineItems.reduce((s, l) => s + l.subtotal, 0);
     const lineTax = suggested.lineItems.reduce((s, l) => s + l.totalTax, 0);
     const orderLevel = suggested.lineItems.reduce((s, l) => s + l.orderLevelDiscount, 0);
+    const productLevel = suggested.lineItems.reduce((s, l) => {
+      const li = order.lineItems.find((x) => x.id === l.lineItemId)!;
+      return s + (li.originalUnitPrice * l.quantity - l.discountedSubtotal);
+    }, 0);
     await tx.order.update({
       where: { id: orderId },
       data: {
-        currentSubtotalPrice: { decrement: lineSubtotal },
-        currentTotalTax: { decrement: lineTax + suggested.shipping.tax },
-        currentShippingPrice: { decrement: suggested.shipping.subtotal },
-        currentTotalDiscounts: { decrement: orderLevel },
-        currentTotalPrice: { decrement: lineSubtotal + suggested.shipping.subtotal + (order.taxesIncluded ? 0 : lineTax + suggested.shipping.tax) },
+        // cancelling already zeroed the current totals of a cancelled order
+        ...(order.cancelledAt
+          ? {}
+          : {
+              currentSubtotalPrice: { decrement: lineSubtotal },
+              currentTotalTax: { decrement: lineTax + suggested.shipping.tax },
+              currentShippingPrice: { decrement: suggested.shipping.subtotal },
+              currentTotalDiscounts: { decrement: orderLevel + productLevel },
+              currentTotalPrice: { decrement: lineSubtotal + suggested.shipping.subtotal + (order.taxesIncluded ? 0 : lineTax + suggested.shipping.tax) },
+            }),
         totalRefundedShipping: { increment: suggested.shipping.subtotal },
       },
     });
@@ -424,36 +572,42 @@ export async function createRefund(storeId: string, orderId: string, raw: unknow
         });
       }
     }
-    await logOrderEvent(tx, storeId, orderId, "refunded", `Refunded ${formatMoney(amount, order.currencyCode)}${input.reason ? `: ${input.reason}` : ""}`, { userId });
+    const units = suggested.lineItems.reduce((s, l) => s + l.quantity, 0);
+    const restocked = suggested.lineItems.some((l) => input.lines.find((r) => r.lineItemId === l.lineItemId)?.restockType !== "NO_RESTOCK");
+    const message =
+      amount > 0
+        ? `Refunded ${formatMoney(amount, order.currencyCode)}${input.reason ? `: ${input.reason}` : ""}`
+        : `${units} item${units === 1 ? " was" : "s were"} removed from the order${restocked ? " and restocked" : ""}${input.reason ? `: ${input.reason}` : ""}`;
+    await logOrderEvent(tx, storeId, orderId, "refunded", message, { userId });
     await tx.refund.update({ where: { id: refundId }, data: { totalRefunded: amount - stripeParts.reduce((s, p) => s + p.amount, 0), processedAt: new Date() } });
     await recomputeOrder(tx, orderId);
-    return { stripeParts, currency: order.currencyCode };
+    return { replay: false as const, stripeParts, currency: order.currencyCode, amount };
   }, TX_OPTIONS);
+  if (plan.replay) {
+    // a repeated submission: finish any card refund whose Stripe call never got an answer (same keys)
+    const unanswered = await db.orderTransaction.findMany({ where: { refundId, kind: "REFUND", status: "PENDING", stripeRefundId: null, stripePaymentIntentId: { not: null } }, select: { parentTransactionId: true, amount: true, stripePaymentIntentId: true, currencyCode: true } });
+    await pushStripeRefunds(storeId, orderId, refundId, unanswered.filter((t) => t.parentTransactionId).map((t) => ({ parentId: t.parentTransactionId!, amount: t.amount, paymentIntentId: t.stripePaymentIntentId! })), unanswered[0]?.currencyCode ?? "USD");
+    return { refundId };
+  }
 
   // 2) talk to Stripe outside the DB transaction; each call is idempotent per refund+parent
-  for (const part of plan.stripeParts) {
-    try {
-      const r = await getStripe().refunds.create({ payment_intent: part.paymentIntentId, amount: part.amount, metadata: { refundId, orderId } }, { idempotencyKey: `refund:${refundId}:${part.parentId}` });
-      const status = r.status === "succeeded" ? "SUCCESS" : r.status === "failed" || r.status === "canceled" ? "FAILURE" : "PENDING";
-      await db.$transaction(async (tx) => {
-        await tx.orderTransaction.updateMany({ where: { refundId, parentTransactionId: part.parentId, kind: "REFUND" }, data: { status, stripeRefundId: r.id, stripeChargeId: typeof r.charge === "string" ? r.charge : (r.charge?.id ?? null) } });
-        if (status === "SUCCESS") await tx.refund.update({ where: { id: refundId }, data: { totalRefunded: { increment: part.amount } } });
-        await recomputeOrder(tx, orderId);
-      });
-    } catch (e) {
-      await db.$transaction(async (tx) => {
-        await tx.orderTransaction.updateMany({ where: { refundId, parentTransactionId: part.parentId, kind: "REFUND" }, data: { status: "FAILURE", errorCode: "stripe_error", message: e instanceof Error ? e.message.slice(0, 500) : "Refund failed" } });
-        await logOrderEvent(tx, storeId, orderId, "refund_failed", `Card refund of ${formatMoney(part.amount, plan.currency)} failed: ${e instanceof Error ? e.message : "unknown error"}`, { critical: true });
-        await recomputeOrder(tx, orderId);
-      });
-    }
-  }
-  if (input.notifyCustomer) await enqueue(db, "SEND_EMAIL", { kind: "ORDER_REFUND", orderId, refundId }, { storeId });
+  await pushStripeRefunds(storeId, orderId, refundId, plan.stripeParts, plan.currency);
+  // no "refund of $0.00" email when no money moves (items taken off an unpaid order)
+  if (input.notifyCustomer && plan.amount > 0) await enqueue(db, "SEND_EMAIL", { kind: "ORDER_REFUND", orderId, refundId }, { storeId });
   done(storeId, orderId);
   return { refundId };
 }
 
 // ───────────────────────── cancel ─────────────────────────
+
+const CANCEL_REASON_TEXT: Record<"CUSTOMER" | "DECLINED" | "FRAUD" | "INVENTORY" | "OTHER" | "STAFF", string> = {
+  CUSTOMER: "customer changed or cancelled the order",
+  DECLINED: "payment declined",
+  FRAUD: "fraudulent order",
+  INVENTORY: "items unavailable",
+  STAFF: "staff error",
+  OTHER: "other reason",
+};
 
 export const cancelInputSchema = z.object({
   reason: z.enum(["CUSTOMER", "DECLINED", "FRAUD", "INVENTORY", "OTHER", "STAFF"]).default("CUSTOMER"),
@@ -492,7 +646,12 @@ export async function cancelOrder(storeId: string, orderId: string, raw: unknown
 
   await db.$transaction(async (tx) => {
     await lockOrder(tx, storeId, orderId);
-    if (openAuth) {
+    // a concurrent cancel may have won while this request was refunding or voiding
+    const locked = await tx.order.findUniqueOrThrow({ where: { id: orderId }, select: { cancelledAt: true, lineItems: { select: { fulfilledQuantity: true, currentQuantity: true } } } });
+    if (locked.cancelledAt) throw new UserError("This order is already cancelled");
+    if (locked.lineItems.some((l) => l.fulfilledQuantity > 0 && l.currentQuantity > 0)) throw new UserError("Cancel or refund the fulfilled items first; fulfilled orders can't be cancelled");
+    const alreadyVoided = openAuth ? await tx.orderTransaction.findFirst({ where: { parentTransactionId: openAuth.id, kind: "VOID", status: "SUCCESS" }, select: { id: true } }) : null;
+    if (openAuth && !alreadyVoided) {
       await tx.orderTransaction.create({ data: { storeId, orderId, kind: "VOID", status: "SUCCESS", amount: openAuth.amount - (children.get(openAuth.id) ?? 0), currencyCode: fresh.currencyCode, gateway: openAuth.gateway, formattedGateway: openAuth.formattedGateway, parentTransactionId: openAuth.id, stripePaymentIntentId: openAuth.stripePaymentIntentId, test: openAuth.test, createdByUserId: userId } });
     }
     await tx.orderTransaction.updateMany({ where: { orderId, kind: "SALE", status: "PENDING" }, data: { status: "FAILURE", message: "Order cancelled" } });
@@ -514,8 +673,22 @@ export async function cancelOrder(storeId: string, orderId: string, raw: unknown
       }
       await tx.fulfillmentOrder.update({ where: { id: fo.id }, data: { status: nextFulfillmentOrderStatus(fo.status, "CANCEL_ORDER") } });
     }
-    await tx.order.update({ where: { id: orderId }, data: { cancelledAt: new Date(), cancelReason: input.reason, cancellationStaffNote: input.staffNote ?? null } });
-    await logOrderEvent(tx, storeId, orderId, "cancelled", `Order was cancelled (${input.reason.toLowerCase()})${input.restock ? " and items were restocked" : ""}`, { userId });
+    // a cancelled order no longer contains any items, so it owes nothing
+    await tx.lineItem.updateMany({ where: { orderId }, data: { currentQuantity: 0 } });
+    await tx.order.update({
+      where: { id: orderId },
+      data: {
+        cancelledAt: new Date(),
+        cancelReason: input.reason,
+        cancellationStaffNote: input.staffNote ?? null,
+        currentSubtotalPrice: 0,
+        currentTotalDiscounts: 0,
+        currentShippingPrice: 0,
+        currentTotalTax: 0,
+        currentTotalPrice: 0,
+      },
+    });
+    await logOrderEvent(tx, storeId, orderId, "cancelled", `Order was cancelled: ${CANCEL_REASON_TEXT[input.reason]}${input.restock ? ". Items were restocked" : ""}`, { userId });
     await recomputeOrder(tx, orderId);
     if (input.notifyCustomer) await enqueue(tx, "SEND_EMAIL", { kind: "ORDER_CANCELLED", orderId }, { storeId });
   }, TX_OPTIONS);
@@ -530,15 +703,25 @@ export async function updateOrderNote(storeId: string, orderId: string, note: st
   await logOrderEvent(db as unknown as Tx, storeId, orderId, "note", "Order note updated", { userId });
 }
 
-export async function updateOrderTags(storeId: string, orderId: string, list: string[]) {
+export async function updateOrderTags(storeId: string, orderId: string, list: string[], userId: string | null = null) {
   const seen = new Set<string>();
   const clean = list.map((t) => t.trim()).filter((t) => t && !seen.has(t.toLowerCase()) && seen.add(t.toLowerCase())).slice(0, 250);
-  const res = await db.order.updateMany({ where: { id: orderId, storeId }, data: { tags: clean } });
-  if (!res.count) throw new UserError("Order not found");
+  await db.$transaction(async (tx) => {
+    const res = await tx.order.updateMany({ where: { id: orderId, storeId }, data: { tags: clean } });
+    if (!res.count) throw new UserError("Order not found");
+    await logOrderEvent(tx, storeId, orderId, "tags", clean.length ? `Tags updated: ${clean.join(", ")}` : "Tags removed", { userId });
+  });
 }
 
-export async function setOrdersArchived(storeId: string, ids: string[], archived: boolean) {
-  await db.order.updateMany({ where: { storeId, id: { in: ids } }, data: { archivedAt: archived ? new Date() : null } });
+/** Archive or unarchive orders of this store; returns how many changed. */
+export async function setOrdersArchived(storeId: string, ids: string[], archived: boolean, userId: string | null = null) {
+  return db.$transaction(async (tx) => {
+    const targets = await tx.order.findMany({ where: { storeId, id: { in: ids }, archivedAt: archived ? null : { not: null } }, select: { id: true } });
+    if (!targets.length) return 0;
+    await tx.order.updateMany({ where: { id: { in: targets.map((o) => o.id) } }, data: { archivedAt: archived ? new Date() : null } });
+    for (const o of targets) await logOrderEvent(tx, storeId, o.id, archived ? "archived" : "unarchived", archived ? "Order was archived" : "Order was unarchived", { userId });
+    return targets.length;
+  });
 }
 
 export async function addTimelineComment(storeId: string, orderId: string, message: string, userId: string) {

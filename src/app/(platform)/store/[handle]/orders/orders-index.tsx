@@ -4,7 +4,6 @@ import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { useState, useTransition, type MouseEvent } from "react";
 import { ChevronDown, ChevronLeft, ChevronRight, Search, X } from "lucide-react";
-import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
@@ -14,13 +13,13 @@ import {
   FULFILLMENT_STATUS_LABELS,
   ORDER_FINANCIAL_STATUSES,
   ORDER_FULFILLMENT_STATUSES,
-  financialStatusLabel,
-  fulfillmentStatusLabel,
   type OrderFinancialStatus,
   type OrderFulfillmentStatus,
 } from "@/lib/commerce/order-status";
 import { formatMoney } from "@/lib/money";
 import { cn } from "@/lib/utils";
+import { Badge, FinancialStatusBadge, FulfillmentStatusBadge } from "./_lib/status-badges";
+import { useOrderAction } from "./_lib/use-order-action";
 import { setOrdersArchivedAction } from "./actions";
 
 export type OrdersTab = "all" | "unfulfilled" | "unpaid" | "open" | "archived";
@@ -52,74 +51,6 @@ const TABS: { key: OrdersTab; label: string }[] = [
   { key: "archived", label: "Archived" },
 ];
 
-// ───────────── status badges ─────────────
-
-type Tone = "yellow" | "orange" | "neutral" | "info";
-type Progress = "incomplete" | "partial" | "complete";
-
-const TONE_CLASS: Record<Tone, string> = {
-  yellow: "bg-[var(--p-warning-bg)] text-[#4f4700]",
-  orange: "bg-[#ffd6a4] text-[#5e4200]",
-  neutral: "bg-[#ebebeb] text-[var(--p-text)]",
-  info: "bg-[var(--p-info-bg)] text-[#00527c]",
-};
-
-const PAYMENT_BADGE: Record<OrderFinancialStatus, [Tone, Progress]> = {
-  PENDING: ["orange", "partial"],
-  AUTHORIZED: ["orange", "partial"],
-  PARTIALLY_PAID: ["orange", "partial"],
-  PAID: ["neutral", "complete"],
-  PARTIALLY_REFUNDED: ["neutral", "partial"],
-  REFUNDED: ["neutral", "complete"],
-  VOIDED: ["neutral", "incomplete"],
-};
-
-const FULFILLMENT_BADGE: Record<OrderFulfillmentStatus, [Tone, Progress]> = {
-  UNFULFILLED: ["yellow", "incomplete"],
-  PARTIALLY_FULFILLED: ["yellow", "partial"],
-  FULFILLED: ["neutral", "complete"],
-  ON_HOLD: ["orange", "incomplete"],
-  SCHEDULED: ["info", "incomplete"],
-};
-
-/** Small circle that fills up as the status progresses (empty ring → half → full). */
-function ProgressMark({ progress }: { progress: Progress }) {
-  return (
-    <svg viewBox="0 0 12 12" className="size-3 shrink-0" aria-hidden="true">
-      <circle cx="6" cy="6" r="4.25" fill="none" stroke="currentColor" strokeWidth="1.5" strokeDasharray={progress === "incomplete" ? "2.2 1.35" : undefined} />
-      {progress === "partial" && <path d="M6 3a3 3 0 0 1 0 6z" fill="currentColor" />}
-      {progress === "complete" && <circle cx="6" cy="6" r="3" fill="currentColor" />}
-    </svg>
-  );
-}
-
-function OrderBadge({ tone, progress, children }: { tone: Tone; progress: Progress; children: React.ReactNode }) {
-  return (
-    <span className={cn("inline-flex items-center gap-1 whitespace-nowrap rounded-lg py-0.5 pl-1.5 pr-2 text-xs font-medium", TONE_CLASS[tone])}>
-      <ProgressMark progress={progress} />
-      {children}
-    </span>
-  );
-}
-
-function PaymentBadge({ status }: { status: OrderFinancialStatus }) {
-  const [tone, progress] = PAYMENT_BADGE[status] ?? ["neutral", "incomplete"];
-  return (
-    <OrderBadge tone={tone} progress={progress}>
-      {financialStatusLabel(status)}
-    </OrderBadge>
-  );
-}
-
-function FulfillmentBadge({ status }: { status: OrderFulfillmentStatus }) {
-  const [tone, progress] = FULFILLMENT_BADGE[status] ?? ["neutral", "incomplete"];
-  return (
-    <OrderBadge tone={tone} progress={progress}>
-      {fulfillmentStatusLabel(status)}
-    </OrderBadge>
-  );
-}
-
 // ───────────── filter chips ─────────────
 
 function FilterChip<T extends string>({ label, value, options, labels, onChange }: { label: string; value: T | null; options: readonly T[]; labels: Readonly<Record<T, string>>; onChange: (v: T | null) => void }) {
@@ -133,7 +64,11 @@ function FilterChip<T extends string>({ label, value, options, labels, onChange 
     >
       <DropdownMenu>
         <DropdownMenuTrigger asChild>
-          <button type="button" className="inline-flex items-center gap-1 px-2.5 font-medium text-[var(--p-text)] hover:bg-[var(--p-surface-hover)]">
+          <button
+            type="button"
+            aria-label={active ? `${label}: ${labels[value]}` : label}
+            className="inline-flex items-center gap-1 px-2.5 font-medium text-[var(--p-text)] hover:bg-[var(--p-surface-hover)]"
+          >
             {label}
             {active && <span className="font-normal text-[var(--p-text-subdued)]">: {labels[value]}</span>}
             <ChevronDown className="size-3.5 text-[var(--p-text-subdued)]" aria-hidden="true" />
@@ -176,6 +111,8 @@ function FilterChip<T extends string>({ label, value, options, labels, onChange 
 
 export function OrdersIndex(props: {
   handle: string;
+  /** Bulk archive needs the orders write permission (the action re-checks it). */
+  canWrite: boolean;
   rows: OrderRow[];
   total: number;
   page: number;
@@ -185,10 +122,12 @@ export function OrdersIndex(props: {
   payment: OrderFinancialStatus | null;
   fulfillment: OrderFulfillmentStatus | null;
 }) {
-  const { handle, rows, total, page, pageSize, tab, payment, fulfillment } = props;
+  const { handle, canWrite, rows, total, page, pageSize, tab, payment, fulfillment } = props;
   const router = useRouter();
   const pathname = usePathname();
-  const [pending, start] = useTransition();
+  const [navigating, start] = useTransition();
+  const { pending: saving, run } = useOrderAction();
+  const pending = navigating || saving;
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [q, setQ] = useState(props.q);
   // keep the search box in sync when the URL changes from outside (back/forward, tab links)
@@ -226,13 +165,9 @@ export function OrdersIndex(props: {
     });
 
   const setArchived = (archived: boolean) =>
-    start(async () => {
-      const res = await setOrdersArchivedAction(handle, ids, archived);
-      if (!res.ok) return void toast.error(res.error);
-      const noun = `${res.data} order${res.data === 1 ? "" : "s"}`;
-      toast.success(archived ? `Archived ${noun}` : `Unarchived ${noun}`);
-      setSelected(new Set());
-      router.refresh();
+    run(() => setOrdersArchivedAction(handle, ids, archived), {
+      success: (count) => `${archived ? "Archived" : "Unarchived"} ${count} order${count === 1 ? "" : "s"}`,
+      onSuccess: () => setSelected(new Set()),
     });
 
   const openRow = (e: MouseEvent<HTMLTableRowElement>, id: string) => {
@@ -288,7 +223,7 @@ export function OrdersIndex(props: {
               }}
               className="absolute right-2 top-1/2 grid size-5 -translate-y-1/2 place-items-center rounded text-[var(--p-text-subdued)] hover:bg-[var(--p-surface-hover)]"
             >
-              <X className="size-3.5" />
+              <X className="size-3.5" aria-hidden="true" />
             </button>
           )}
         </form>
@@ -318,12 +253,12 @@ export function OrdersIndex(props: {
       {ids.length > 0 && (
         <div className="flex flex-wrap items-center gap-2 border-b border-[var(--p-border)] bg-[var(--p-surface-secondary)] px-3 py-2 text-[13px]">
           <span className="font-medium">{ids.length} selected</span>
-          {selectedRows.some((r) => !r.archived) && (
+          {canWrite && selectedRows.some((r) => !r.archived) && (
             <Button size="sm" variant="outline" disabled={pending} onClick={() => setArchived(true)}>
               Archive orders
             </Button>
           )}
-          {selectedRows.some((r) => r.archived) && (
+          {canWrite && selectedRows.some((r) => r.archived) && (
             <Button size="sm" variant="outline" disabled={pending} onClick={() => setArchived(false)}>
               Unarchive orders
             </Button>
@@ -364,8 +299,8 @@ export function OrdersIndex(props: {
                     <Link href={`/store/${handle}/orders/${r.id}`} className={cn("font-semibold hover:underline", r.cancelled && "text-[var(--p-text-subdued)] line-through")}>
                       {r.name}
                     </Link>
-                    {r.archived && <span className="rounded-md bg-[var(--p-surface-selected)] px-1.5 text-[11px] text-[var(--p-text-subdued)]">Archived</span>}
-                    {r.cancelled && <span className="rounded-md bg-[var(--p-surface-selected)] px-1.5 text-[11px] text-[var(--p-text-subdued)]">Cancelled</span>}
+                    {r.archived && <Badge>Archived</Badge>}
+                    {r.cancelled && <Badge tone="critical">Cancelled</Badge>}
                   </span>
                 </td>
                 <td className="whitespace-nowrap px-2 py-2 text-[var(--p-text-subdued)]" title={r.dateTitle}>
@@ -378,10 +313,10 @@ export function OrdersIndex(props: {
                   {formatMoney(r.total, r.currency)}
                 </td>
                 <td className="px-2 py-2">
-                  <PaymentBadge status={r.financialStatus} />
+                  <FinancialStatusBadge status={r.financialStatus} />
                 </td>
                 <td className="px-2 py-2">
-                  <FulfillmentBadge status={r.fulfillmentStatus} />
+                  <FulfillmentStatusBadge status={r.fulfillmentStatus} />
                 </td>
                 <td className="whitespace-nowrap px-2 py-2 text-[var(--p-text-subdued)]">
                   {r.items} item{r.items === 1 ? "" : "s"}

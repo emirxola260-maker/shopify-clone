@@ -99,20 +99,40 @@ function allocationsOf(r: DiscountEvaluation, applicationIndex: number) {
 
 /** Invariants every evaluation must satisfy. */
 function expectConsistent(r: DiscountEvaluation) {
+  r.applications.forEach((a, i) => expect(a.index).toBe(i));
+  // DiscountAllocation is unique per (application, line | shipping line); shipping targets belong to SHIPPING applications only
+  const seen = new Set<string>();
+  for (const a of r.allocations) {
+    const key = `${a.applicationIndex}:${a.target}`;
+    expect(seen.has(key)).toBe(false);
+    seen.add(key);
+    const app = r.applications[a.applicationIndex];
+    expect(app).toBeDefined();
+    expect(a.target === SHIPPING_TARGET).toBe(app.discountClass === "SHIPPING");
+  }
   for (const app of r.applications) {
     const sum = allocationsOf(r, app.index).reduce((s, a) => s + a.amount, 0);
     expect(sum).toBe(app.totalAllocated);
   }
+  const classSum = (cls: string, target?: string) =>
+    r.allocations
+      .filter((a) => r.applications[a.applicationIndex].discountClass === cls && (target === undefined || a.target === target))
+      .reduce((s, a) => s + a.amount, 0);
   for (const l of r.lines) {
     expect(l.discountedTotal).toBe(l.originalTotal - l.productDiscount);
     expect(l.discountedTotal).toBeGreaterThanOrEqual(0);
     expect(l.orderDiscountAllocated).toBeLessThanOrEqual(l.discountedTotal);
+    expect(l.productDiscount).toBe(classSum("PRODUCT", l.lineId));
+    expect(l.orderDiscountAllocated).toBe(classSum("ORDER", l.lineId));
   }
   const t = r.totals;
+  expect(t.subtotalBeforeDiscounts).toBe(r.lines.reduce((s, l) => s + l.originalTotal, 0));
+  expect(t.productDiscountTotal).toBe(classSum("PRODUCT"));
+  expect(t.orderDiscountTotal).toBe(classSum("ORDER"));
+  expect(t.shippingDiscount).toBe(classSum("SHIPPING"));
   expect(t.subtotal).toBe(t.subtotalBeforeDiscounts - t.productDiscountTotal - t.orderDiscountTotal);
   expect(t.totalDiscounts).toBe(t.productDiscountTotal + t.orderDiscountTotal + t.shippingDiscount);
   expect(r.allocations.every((a) => Number.isInteger(a.amount) && a.amount > 0)).toBe(true);
-  r.applications.forEach((a, i) => expect(a.index).toBe(i));
 }
 
 describe("helpers", () => {
@@ -475,7 +495,7 @@ describe("combinations", () => {
     expect(r.rejected).toEqual([]);
   });
 
-  it("picks the automatic discount with the highest estimated value, ties by input order", () => {
+  it("picks the automatic discount with the highest estimated value, ties by id", () => {
     const pct = disc({ id: "pct", method: "AUTOMATIC" });
     const fixed = disc({ id: "fixed", method: "AUTOMATIC", discountClass: "ORDER", valueType: "FIXED_AMOUNT", percentageBps: null, amount: 700 });
     const r = run({ lines: cart, automatic: [pct, fixed] });
@@ -768,6 +788,8 @@ describe("properties", () => {
       const result = run({ lines, codes, automatic, context: { selectedShippingPrice: shipping } });
 
       expectConsistent(result);
+      // the automatic list comes from an unordered DB query: its order must never matter
+      expect(run({ lines, codes, automatic: [...automatic].reverse(), context: { selectedShippingPrice: shipping } })).toEqual(result);
       expect(result.totals.shippingDiscount).toBeLessThanOrEqual(shipping ?? 0);
       const ranks = result.applications.map((a) => ["PRODUCT", "ORDER", "SHIPPING"].indexOf(a.discountClass));
       expect(ranks).toEqual([...ranks].sort((x, y) => x - y));
@@ -815,5 +837,535 @@ describe("properties", () => {
       }
       expect(previous).toBe(unlimited);
     }
+  });
+});
+
+// ───────────────────────── adversarial review ─────────────────────────
+
+describe("review: BXGY never wastes or earns rewards through zero-priced units", () => {
+  it("a free sample in the get set does not take the reward from a paid unit", () => {
+    const r = run({ lines: [line("sample", 0, 1, inSale), line("a", 1000, 2, inSale)], codes: [code("B1G1", bxgy({ id: "x", customerBuysQuantity: 1 }))] });
+    expect(r.rejected).toEqual([]);
+    expect(r.allocations).toEqual([{ applicationIndex: 0, target: "a", amount: 1000 }]);
+    expectConsistent(r);
+  });
+
+  it("a free sample is not a unit the customer buys", () => {
+    const d = bxgy({ id: "x", customerBuysQuantity: 1, items: [{ role: "CUSTOMER_BUYS", collectionId: "all" }, { role: "CUSTOMER_GETS", collectionId: "sale" }] });
+    const sample = line("sample", 0, 1, { collectionIds: ["all"] });
+    const shirt = (quantity: number) => line("a", 1000, quantity, { collectionIds: ["all", "sale"] });
+    expect(run({ lines: [sample, shirt(1)], codes: [code("X", d)] }).rejected).toEqual([{ code: "X", discountId: "x", reason: "BXGY_PREREQ" }]);
+    const two = run({ lines: [sample, shirt(2)], codes: [code("X", d)] });
+    expect(two.allocations).toEqual([{ applicationIndex: 0, target: "a", amount: 1000 }]);
+    // same collection on both sides: one paid unit plus a sample is not "buy one, get one"
+    expect(run({ lines: [line("s", 0, 1, inSale), line("b", 1000, 1, inSale)], codes: [code("B", bxgy({ id: "b", customerBuysQuantity: 1 }))] }).rejected[0].reason).toBe("BXGY_PREREQ");
+  });
+
+  it("purchase-amount offers reward a paid unit rather than a free one", () => {
+    const d = bxgy({
+      id: "spend",
+      customerBuysItemsType: "COLLECTIONS",
+      customerBuysValueType: "PURCHASE_AMOUNT",
+      customerBuysQuantity: null,
+      customerBuysAmount: 5000,
+      customerGetsItemsType: "PRODUCTS",
+      items: [{ role: "CUSTOMER_BUYS", collectionId: "shoes" }, { role: "CUSTOMER_GETS", productId: "socks" }],
+    });
+    const r = run({
+      lines: [line("shoe", 5000, 1, { collectionIds: ["shoes"] }), line("free", 0, 1, { productId: "socks" }), line("paid", 500, 1, { productId: "socks" })],
+      codes: [code("S", d)],
+    });
+    expect(r.allocations).toEqual([{ applicationIndex: 0, target: "paid", amount: 500 }]);
+  });
+});
+
+describe("review: automatic discount ties are independent of the caller's order", () => {
+  it("equal-value automatic discounts resolve by id whatever order they arrive in", () => {
+    const a = disc({ id: "0190a", method: "AUTOMATIC" });
+    const b = disc({ id: "0190b", method: "AUTOMATIC" });
+    const cart = [line("x", 1000)];
+    expect(run({ lines: cart, automatic: [a, b] }).applications.map((x) => x.discountId)).toEqual(["0190a"]);
+    expect(run({ lines: cart, automatic: [b, a] }).applications.map((x) => x.discountId)).toEqual(["0190a"]);
+  });
+
+  it("a higher value still beats a smaller id", () => {
+    const small = disc({ id: "0001", method: "AUTOMATIC", percentageBps: 500 });
+    const big = disc({ id: "0002", method: "AUTOMATIC", percentageBps: 600 });
+    expect(run({ lines: [line("x", 1000)], automatic: [small, big] }).applications.map((x) => x.discountId)).toEqual(["0002"]);
+  });
+});
+
+describe("review: identity for once-per-customer and customer-specific discounts", () => {
+  const lines = [line("a", 5000)];
+
+  it("a blank email or customer id is not an identity", () => {
+    const once = disc({ id: "once", appliesOncePerCustomer: true });
+    for (const context of [{ email: "   " }, { email: "" }, { customerId: "  " }, { customerId: " ", email: "\t" }]) {
+      expect(run({ lines, codes: [code("ONCE", once)], context }).rejected).toEqual([{ code: "ONCE", discountId: "once", reason: "CUSTOMER_REQUIRED" }]);
+    }
+    const vip = disc({ id: "vip", customerSelectionType: "CUSTOMERS", customerIds: ["c1"] });
+    expect(run({ lines, codes: [code("VIP", vip)], context: { customerId: "  " } }).rejected[0].reason).toBe("CUSTOMER_REQUIRED");
+  });
+
+  it("customer-specific discounts still check prior use", () => {
+    const vipOnce = disc({ id: "v", customerSelectionType: "CUSTOMERS", customerIds: ["c1"], appliesOncePerCustomer: true });
+    expect(run({ lines, codes: [code("V", vipOnce)], context: { customerId: "c1" } }).rejected).toEqual([]);
+    expect(run({ lines, codes: [code("V", vipOnce)], context: { customerId: "c1", usedDiscountIds: ["v"] } }).rejected[0].reason).toBe("ALREADY_USED");
+    expect(run({ lines, codes: [code("V", vipOnce)], context: { customerId: "c2" } }).rejected[0].reason).toBe("CUSTOMER_NOT_ELIGIBLE");
+  });
+
+  it("a usage count already past the limit is still USAGE_LIMIT_REACHED", () => {
+    expect(run({ lines, codes: [code("L", disc({ id: "l", usageLimit: 5, usageCount: 9 }))] }).rejected[0].reason).toBe("USAGE_LIMIT_REACHED");
+  });
+
+  it("an automatic once-per-customer discount waits for an identity and disappears once used", () => {
+    const auto = disc({ id: "auto", method: "AUTOMATIC", appliesOncePerCustomer: true });
+    expect(run({ lines, automatic: [auto] }).applications).toEqual([]);
+    expect(run({ lines, automatic: [auto], context: { email: "a@b.c" } }).applications).toHaveLength(1);
+    expect(run({ lines, automatic: [auto], context: { email: "a@b.c", usedDiscountIds: ["auto"] } }).applications).toEqual([]);
+    expect(run({ lines, automatic: [auto], context: { email: "a@b.c", usedDiscountIds: ["auto"] } }).rejected).toEqual([]);
+  });
+});
+
+describe("review: invalid line totals never inflate a discount", () => {
+  it("negative lines receive nothing and fixed amounts are never exceeded", () => {
+    const fixed = disc({ id: "f", valueType: "FIXED_AMOUNT", percentageBps: null, amount: 400, ...combinesAll });
+    const order = disc({ id: "o", discountClass: "ORDER", valueType: "FIXED_AMOUNT", percentageBps: null, amount: 300, ...combinesAll });
+    const r = run({ lines: [line("a", 1000), line("neg", -500)], codes: [code("F", fixed), code("O", order)] });
+    expect(r.applications.map((a) => a.totalAllocated)).toEqual([400, 300]);
+    expect(r.allocations.map((a) => a.target)).toEqual(["a", "a"]);
+    const byQty = run({ lines: [line("a", 1000), line("negq", 500, -1)], codes: [code("F", fixed)] });
+    expect(byQty.allocations).toEqual([{ applicationIndex: 0, target: "a", amount: 400 }]);
+    const pct = run({ lines: [line("a", 1000), line("neg", -500)], codes: [code("O", disc({ id: "o", discountClass: "ORDER" }))] });
+    expect(pct.allocations).toEqual([{ applicationIndex: 0, target: "a", amount: 100 }]);
+  });
+
+  it("zero-quantity lines receive nothing from any kind of discount", () => {
+    const perItem = disc({ id: "e", valueType: "FIXED_AMOUNT", percentageBps: null, amount: 100, appliesOnEachItem: true, ...combinesAll });
+    const order = disc({ id: "o", discountClass: "ORDER", valueType: "FIXED_AMOUNT", percentageBps: null, amount: 250, ...combinesAll });
+    const b = bxgy({ id: "b", customerBuysQuantity: 1, ...combinesAll });
+    const r = run({ lines: [line("z", 700, 0, inSale), line("a", 1000, 2, inSale)], codes: [code("E", perItem), code("O", order), code("B", b)] });
+    expect(r.allocations.some((a) => a.target === "z")).toBe(false);
+    expect(lineOf(r, "z")).toEqual({ lineId: "z", originalTotal: 0, productDiscount: 0, discountedTotal: 0, orderDiscountAllocated: 0 });
+    expect(r.applications.map((a) => [a.discountId, a.totalAllocated])).toEqual([["e", 200], ["b", 900], ["o", 250]]);
+    expectConsistent(r);
+  });
+});
+
+describe("review: rounding and caps", () => {
+  it("a fixed amount across lines already reduced by a percentage still sums exactly", () => {
+    const pct = disc({ id: "p", percentageBps: 3333, customerGetsItemsType: "PRODUCTS", items: [{ role: "CUSTOMER_GETS", productId: "p-a" }], ...combinesAll });
+    const fixed = disc({ id: "f", valueType: "FIXED_AMOUNT", percentageBps: null, amount: 1001, ...combinesAll });
+    const r = run({ lines: [line("a", 997, 3), line("b", 331, 7), line("c", 1)], codes: [code("P", pct), code("F", fixed)] });
+    expect(r.applications.map((a) => a.totalAllocated)).toEqual([997, 1001]);
+    expectConsistent(r);
+  });
+
+  it("an order discount larger than what product discounts left takes only the remainder, later ones get nothing", () => {
+    const product = disc({ id: "p", percentageBps: 5000, ...combinesAll });
+    const bigOrder = disc({ id: "o1", discountClass: "ORDER", valueType: "FIXED_AMOUNT", percentageBps: null, amount: 5000, ...combinesAll });
+    const pctOrder = disc({ id: "o2", discountClass: "ORDER", ...combinesAll });
+    const r = run({ lines: [line("a", 1000), line("b", 999)], codes: [code("P", product), code("O1", bigOrder), code("O2", pctOrder)] });
+    expect(r.applications.map((a) => [a.discountId, a.totalAllocated])).toEqual([["p", 1000], ["o1", 999], ["o2", 0]]);
+    expect(r.totals.subtotal).toBe(0);
+    expectConsistent(r);
+  });
+
+  it("appliesOnEachItem does not change a percentage (EACH either way)", () => {
+    const cart = [line("a", 333, 3), line("b", 125, 2)];
+    const plain = run({ lines: cart, codes: [code("P", disc({ id: "p", percentageBps: 1500 }))] });
+    const each = run({ lines: cart, codes: [code("P", disc({ id: "p", percentageBps: 1500, appliesOnEachItem: true }))] });
+    expect(each.allocations).toEqual(plain.allocations);
+    expect(each.applications[0].allocationMethod).toBe("EACH");
+  });
+
+  it("an order-level fixed amount is taken once and spread ACROSS even if flagged per item", () => {
+    const d = disc({ id: "o", discountClass: "ORDER", valueType: "FIXED_AMOUNT", percentageBps: null, amount: 100, appliesOnEachItem: true });
+    const r = run({ lines: [line("a", 1000, 3), line("b", 1000, 2)], codes: [code("O", d)] });
+    expect(r.applications[0]).toMatchObject({ allocationMethod: "ACROSS", totalAllocated: 100 });
+    expectConsistent(r);
+  });
+
+  it("a fixed amount per item hits only entitled lines, never gift cards", () => {
+    const d = disc({ id: "e", valueType: "FIXED_AMOUNT", percentageBps: null, amount: 150, appliesOnEachItem: true });
+    const r = run({ lines: [line("a", 1000, 2), line("g", 5000, 1, { isGiftCard: true }), line("b", 100, 3)], codes: [code("E", d)] });
+    expect(r.allocations.map((a) => [a.target, a.amount])).toEqual([["a", 300], ["b", 300]]);
+    expectConsistent(r);
+  });
+
+  it("within a class, codes apply before automatic discounts, each on what is left", () => {
+    const fixed = disc({ id: "f", valueType: "FIXED_AMOUNT", percentageBps: null, amount: 500, ...combinesAll });
+    const auto = disc({ id: "auto", method: "AUTOMATIC", ...combinesAll });
+    const r = run({ lines: [line("a", 2000)], codes: [code("F", fixed)], automatic: [auto] });
+    expect(r.applications.map((a) => [a.discountId, a.totalAllocated])).toEqual([["f", 500], ["auto", 150]]);
+  });
+});
+
+describe("review: minimum requirements", () => {
+  it("minimum quantity counts entitled, non-gift-card lines only", () => {
+    const d = (min: number) =>
+      disc({ id: "q", customerGetsItemsType: "PRODUCTS", items: [{ role: "CUSTOMER_GETS", productId: "shirt" }], minimumRequirementType: "QUANTITY", minimumQuantity: min });
+    const cart = [line("a", 1000, 2, { productId: "shirt" }), line("b", 500, 5), line("g", 2500, 3, { isGiftCard: true, productId: "shirt" })];
+    expect(run({ lines: cart, codes: [code("Q", d(2))] }).rejected).toEqual([]);
+    expect(run({ lines: cart, codes: [code("Q", d(3))] }).rejected[0].reason).toBe("MIN_QUANTITY");
+  });
+
+  it("a BXGY minimum is measured on the customer-buys lines, not the rewarded ones", () => {
+    const d = (min: number) =>
+      bxgy({
+        id: "m",
+        customerBuysItemsType: "PRODUCTS",
+        customerBuysQuantity: 1,
+        customerGetsItemsType: "PRODUCTS",
+        items: [{ role: "CUSTOMER_BUYS", productId: "pa" }, { role: "CUSTOMER_GETS", productId: "pb" }],
+        minimumRequirementType: "SUBTOTAL",
+        minimumSubtotal: min,
+      });
+    const cart = [line("a", 2000, 1, { productId: "pa" }), line("b", 5000, 1, { productId: "pb" })];
+    expect(run({ lines: cart, codes: [code("M", d(2000))] }).rejected).toEqual([]);
+    expect(run({ lines: cart, codes: [code("M", d(2001))] }).rejected[0].reason).toBe("MIN_SUBTOTAL");
+  });
+
+  it("minimums are measured before other discounts, so a product code never voids a combinable order code", () => {
+    const pct = disc({ id: "p", percentageBps: 5000, ...combinesAll });
+    const order = disc({ id: "o", discountClass: "ORDER", minimumRequirementType: "SUBTOTAL", minimumSubtotal: 1000, ...combinesAll });
+    const r = run({ lines: [line("a", 1000)], codes: [code("P", pct), code("O", order)] });
+    expect(r.rejected).toEqual([]);
+    expect(r.applications.map((a) => a.totalAllocated)).toEqual([500, 50]);
+  });
+});
+
+describe("review: buy X get Y", () => {
+  const spend = (o: Partial<DiscountDefinition> = {}) =>
+    bxgy({
+      id: "s",
+      customerBuysValueType: "PURCHASE_AMOUNT",
+      customerBuysQuantity: null,
+      customerBuysAmount: 5000,
+      items: [{ role: "CUSTOMER_BUYS", collectionId: "x" }, { role: "CUSTOMER_GETS", collectionId: "x" }],
+      ...o,
+    });
+  const inX = { collectionIds: ["x"] };
+
+  it("purchase amount: a rewarded unit that is also bought does not count toward the amount", () => {
+    expect(run({ lines: [line("a", 5000, 1, inX), line("b", 1000, 1, inX)], codes: [code("S", spend())] }).allocations).toEqual([{ applicationIndex: 0, target: "b", amount: 1000 }]);
+    expect(run({ lines: [line("a", 4500, 1, inX), line("b", 1000, 1, inX)], codes: [code("S", spend())] }).rejected[0].reason).toBe("BXGY_PREREQ");
+  });
+
+  it("purchase amount: repeats per multiple while leaving enough paid, capped by usesPerOrderLimit", () => {
+    const cart = [line("a", 20000, 1, inX), line("b", 1000, 5, inX)];
+    expect(run({ lines: cart, codes: [code("S", spend())] }).allocations).toEqual([{ applicationIndex: 0, target: "b", amount: 4000 }]);
+    expect(run({ lines: cart, codes: [code("S", spend({ usesPerOrderLimit: 1 }))] }).allocations).toEqual([{ applicationIndex: 0, target: "b", amount: 1000 }]);
+  });
+
+  it("the customer needs the full get quantity in the cart (DiscountOnQuantity semantics)", () => {
+    const d = bxgy({
+      id: "g2",
+      customerBuysItemsType: "PRODUCTS",
+      customerBuysQuantity: 1,
+      customerGetsItemsType: "PRODUCTS",
+      customerGetsQuantity: 2,
+      items: [{ role: "CUSTOMER_BUYS", productId: "shirt" }, { role: "CUSTOMER_GETS", productId: "socks" }],
+    });
+    const shirt = line("s", 3000, 1, { productId: "shirt" });
+    expect(run({ lines: [shirt, line("k", 500, 1, { productId: "socks" })], codes: [code("G", d)] }).rejected[0].reason).toBe("BXGY_PREREQ");
+    expect(run({ lines: [shirt, line("k", 500, 2, { productId: "socks" })], codes: [code("G", d)] }).totals.productDiscountTotal).toBe(1000);
+  });
+
+  it("gift cards in the get collection are never rewarded nor counted", () => {
+    const r = run({ lines: [line("g", 100, 5, { isGiftCard: true, collectionIds: ["sale"] }), line("a", 1000, 3, inSale)], codes: [code("X", bxgy({ id: "x" }))] });
+    expect(r.allocations).toEqual([{ applicationIndex: 0, target: "a", amount: 1000 }]);
+  });
+
+  /** Exhaustive oracle: most sets first, then the cheapest rewards; zero-priced units neither bought nor rewarded. */
+  function oracle(units: { price: number; buys: boolean; gets: boolean }[], byAmount: boolean, perSet: number, getQty: number, limit: number): number | null {
+    const paid = units.filter((u) => u.price > 0);
+    let best: { sets: number; value: number } | null = null;
+    for (let mask = 1; mask < 1 << paid.length; mask++) {
+      const rewards = paid.filter((_, k) => mask & (1 << k));
+      if (rewards.some((u) => !u.gets) || rewards.length % getQty !== 0) continue;
+      const sets = rewards.length / getQty;
+      if (sets > limit) continue;
+      const bought = paid.filter((u, k) => u.buys && !(mask & (1 << k)));
+      if ((byAmount ? bought.reduce((s, u) => s + u.price, 0) : bought.length) < sets * perSet) continue;
+      const value = rewards.reduce((s, u) => s + u.price, 0);
+      if (!best || sets > best.sets || (sets === best.sets && value < best.value)) best = { sets, value };
+    }
+    return best?.value ?? null;
+  }
+
+  it("matches an exhaustive search for the most sets and the cheapest rewards", () => {
+    const r = prng(424242);
+    for (let iteration = 0; iteration < 400; iteration++) {
+      const byAmount = r.int(0, 2) === 0;
+      const lines = Array.from({ length: r.int(1, 4) }, (_, i) =>
+        line(`l${i}`, r.pick([0, 300, 500, 500, 800, 1200]), r.int(0, 3), { productId: r.pick(["pa", "pb"]), collectionIds: r.bool() ? ["c"] : [] }),
+      );
+      const perSet = byAmount ? r.pick([500, 1000, 1500]) : r.int(1, 3);
+      const getQty = r.int(1, 2);
+      const limit = r.bool() ? null : r.int(1, 3);
+      const buysProduct = r.bool();
+      const d = bxgy({
+        id: "o",
+        customerBuysItemsType: buysProduct ? "PRODUCTS" : "COLLECTIONS",
+        customerBuysValueType: byAmount ? "PURCHASE_AMOUNT" : "QUANTITY",
+        customerBuysQuantity: byAmount ? null : perSet,
+        customerBuysAmount: byAmount ? perSet : null,
+        customerGetsQuantity: getQty,
+        usesPerOrderLimit: limit,
+        items: [buysProduct ? { role: "CUSTOMER_BUYS", productId: "pa" } : { role: "CUSTOMER_BUYS", collectionId: "c" }, { role: "CUSTOMER_GETS", collectionId: "c" }],
+      });
+      const units = lines.flatMap((l) =>
+        Array.from({ length: l.quantity }, () => ({ price: l.unitPrice, buys: buysProduct ? l.productId === "pa" : l.collectionIds.includes("c"), gets: l.collectionIds.includes("c") })),
+      );
+      const expected = oracle(units, byAmount, perSet, getQty, limit ?? Number.POSITIVE_INFINITY);
+      const result = run({ lines, codes: [code("O", d)] });
+      expectConsistent(result);
+      if (expected === null) expect(result.applications).toEqual([]);
+      else expect(result.totals.productDiscountTotal).toBe(expected);
+    }
+  });
+});
+
+describe("review: free shipping", () => {
+  const cart = [line("a", 5000)];
+
+  it("a maximumShippingPrice of 0 only covers free rates", () => {
+    const d = freeShip({ id: "s", maximumShippingPrice: 0 });
+    expect(run({ lines: cart, codes: [code("S", d)], context: { selectedShippingPrice: 1 } }).totals.shippingDiscount).toBe(0);
+    expect(run({ lines: cart, codes: [code("S", d)], context: { selectedShippingPrice: 0 } }).allocations).toEqual([]);
+  });
+
+  it("compares destination countries ignoring case and whitespace on both sides", () => {
+    const d = freeShip({ id: "s", destinationSelectionType: "COUNTRIES", destinationCountryCodes: [" us", "ca "] });
+    expect(run({ lines: cart, codes: [code("S", d)], context: { shippingCountryCode: " US ", selectedShippingPrice: 700 } }).totals.shippingDiscount).toBe(700);
+    expect(run({ lines: cart, codes: [code("S", d)], context: { shippingCountryCode: "   " } }).rejected).toEqual([]);
+  });
+
+  it("includeRestOfWorld needs the caller to flag the destination as rest-of-world", () => {
+    const d = freeShip({ id: "s", destinationSelectionType: "COUNTRIES", destinationCountryCodes: ["US"], includeRestOfWorld: true });
+    expect(run({ lines: cart, codes: [code("S", d)], context: { shippingCountryCode: "DE" } }).rejected[0].reason).toBe("DESTINATION");
+    expect(run({ lines: cart, codes: [code("S", d)], context: { shippingCountryCode: "DE", shippingCountryIsRestOfWorld: false } }).rejected[0].reason).toBe("DESTINATION");
+  });
+
+  it("an automatic free shipping that the entered code does not combine with is dropped", () => {
+    const productCode = disc({ id: "p", combinesWithOrderDiscounts: true, combinesWithProductDiscounts: true });
+    const autoShip = freeShip({ id: "ship", method: "AUTOMATIC", ...combinesAll });
+    const r = run({ lines: cart, codes: [code("P", productCode)], automatic: [autoShip], context: { selectedShippingPrice: 900 } });
+    expect(r.applications.map((a) => a.discountId)).toEqual(["p"]);
+    expect(r.totals.shippingDiscount).toBe(0);
+  });
+});
+
+describe("review: combinations", () => {
+  const FLAGS = Array.from({ length: 8 }, (_, m) => ({
+    combinesWithProductDiscounts: Boolean(m & 1),
+    combinesWithOrderDiscounts: Boolean(m & 2),
+    combinesWithShippingDiscounts: Boolean(m & 4),
+  }));
+  type Flags = (typeof FLAGS)[number];
+  const KINDS: { cls: "PRODUCT" | "ORDER" | "SHIPPING"; make: (id: string, f: Flags) => DiscountDefinition }[] = [
+    { cls: "PRODUCT", make: (id, f) => disc({ id, ...f }) },
+    { cls: "PRODUCT", make: (id, f) => bxgy({ id, ...f }) },
+    { cls: "ORDER", make: (id, f) => disc({ id, discountClass: "ORDER", ...f }) },
+    { cls: "SHIPPING", make: (id, f) => freeShip({ id, ...f }) },
+  ];
+  const allows = (f: Flags, cls: string) => (cls === "PRODUCT" ? f.combinesWithProductDiscounts : cls === "ORDER" ? f.combinesWithOrderDiscounts : f.combinesWithShippingDiscounts);
+  const cart = [line("a", 1000, 3, inSale), line("b", 2000, 1, inSale)];
+
+  it("two codes coexist iff each allows the other's class, whichever is entered first", () => {
+    for (const ka of KINDS)
+      for (const fa of FLAGS)
+        for (const kb of KINDS)
+          for (const fb of FLAGS) {
+            const a = ka.make("a", fa);
+            const b = kb.make("b", fb);
+            const expected = allows(fa, kb.cls) && allows(fb, ka.cls);
+            expect(canCombine(a, b)).toBe(expected);
+            expect(canCombine(b, a)).toBe(expected);
+            for (const [first, second] of [[a, b], [b, a]]) {
+              const r = run({ lines: cart, codes: [code(first.id.toUpperCase(), first), code(second.id.toUpperCase(), second)], context: { selectedShippingPrice: 500 } });
+              expect(r.applications.map((x) => x.discountId).sort()).toEqual(expected ? ["a", "b"] : [first.id]);
+              expect(r.rejected).toEqual(expected ? [] : [{ code: second.id.toUpperCase(), discountId: second.id, reason: "NOT_COMBINABLE" }]);
+            }
+          }
+  });
+
+  it("an automatic discount joins an entered code iff they are mutually combinable; the code always stays", () => {
+    for (const ka of KINDS)
+      for (const fa of FLAGS)
+        for (const kb of KINDS)
+          for (const fb of FLAGS) {
+            const a = ka.make("a", fa);
+            const b = { ...kb.make("b", fb), method: "AUTOMATIC" as const };
+            const r = run({ lines: cart, codes: [code("A", a)], automatic: [b], context: { selectedShippingPrice: 500 } });
+            expect(r.applications.map((x) => x.discountId).sort()).toEqual(allows(fa, kb.cls) && allows(fb, ka.cls) ? ["a", "b"] : ["a"]);
+            expect(r.rejected).toEqual([]);
+          }
+  });
+
+  it("the class comes from the type, whatever discountClass says", () => {
+    // as PRODUCT (its type) it combines with a product-only discount; read as ORDER it would not
+    const mislabelled = bxgy({ id: "b", discountClass: "ORDER", combinesWithProductDiscounts: true });
+    const productOnly = disc({ id: "p", combinesWithProductDiscounts: true });
+    expect(canCombine(mislabelled, productOnly)).toBe(true);
+    const r = run({ lines: [line("a", 1000, 3, inSale)], codes: [code("B", mislabelled)] });
+    expect(r.applications[0].discountClass).toBe("PRODUCT");
+  });
+
+  it("a discount is applied at most once even when it also arrives as an automatic discount", () => {
+    const d = disc({ id: "dup", ...combinesAll });
+    const r = run({ lines: [line("a", 1000)], codes: [code("DUP", d)], automatic: [{ ...d, method: "AUTOMATIC" }, { ...d, method: "AUTOMATIC" }] });
+    expect(r.applications.map((a) => [a.discountId, a.type])).toEqual([["dup", "DISCOUNT_CODE"]]);
+    expect(r.totals.productDiscountTotal).toBe(100);
+    const autoTwice = run({ lines: [line("a", 1000)], automatic: [{ ...d, method: "AUTOMATIC" }, { ...d, method: "AUTOMATIC" }] });
+    expect(autoTwice.applications).toHaveLength(1);
+  });
+});
+
+describe("review: date window for automatic discounts", () => {
+  const cart = [line("a", 1000)];
+  const auto = (o: Partial<DiscountDefinition>) => disc({ id: "a", method: "AUTOMATIC", ...o });
+
+  it("startsAt is inclusive and endsAt exclusive, also for automatic discounts", () => {
+    expect(run({ lines: cart, automatic: [auto({ startsAt: NOW })] }).applications).toHaveLength(1);
+    expect(run({ lines: cart, automatic: [auto({ startsAt: new Date(NOW.getTime() + 1) })] }).applications).toHaveLength(0);
+    expect(run({ lines: cart, automatic: [auto({ endsAt: NOW })] }).applications).toHaveLength(0);
+    expect(run({ lines: cart, automatic: [auto({ endsAt: new Date(NOW.getTime() + 1) })] }).applications).toHaveLength(1);
+    expect(run({ lines: cart, automatic: [auto({ startsAt: NOW, endsAt: NOW })] }).applications).toHaveLength(0);
+  });
+});
+
+describe("review: determinism", () => {
+  function deepFreeze<T>(value: T): T {
+    if (value && typeof value === "object" && !(value instanceof Date)) {
+      Object.values(value).forEach(deepFreeze);
+      Object.freeze(value);
+    }
+    return value;
+  }
+
+  it("does not mutate its input and returns the same result twice", () => {
+    const input = deepFreeze({
+      lines: [line("a", 1000, 3, inSale), line("b", 499, 2, inSale), line("g", 2500, 1, { isGiftCard: true })],
+      codes: [code("B", bxgy({ id: "b", customerBuysQuantity: 1, ...combinesAll })), code("F", disc({ id: "f", valueType: "FIXED_AMOUNT", percentageBps: null, amount: 777, ...combinesAll }))],
+      automatic: [disc({ id: "o", method: "AUTOMATIC", discountClass: "ORDER", ...combinesAll }), freeShip({ id: "s", method: "AUTOMATIC", ...combinesAll })],
+      context: { now: NOW, customerId: null, email: null, usedDiscountIds: [] as string[], shippingCountryCode: "US", selectedShippingPrice: 900 },
+    });
+    const first = evaluateDiscounts(input);
+    expect(evaluateDiscounts(input)).toEqual(first);
+    expectConsistent(first);
+  });
+});
+
+// ───────────────────────── adversarial review 2 ─────────────────────────
+
+describe("review 2: per-unit discounts after a BXGY reward stay on their own units", () => {
+  const perItem = (o: Partial<DiscountDefinition> & { id: string }) =>
+    disc({ valueType: "FIXED_AMOUNT", percentageBps: null, amount: 300, appliesOnEachItem: true, ...combinesAll, ...o });
+  const b1g1 = (id: string, o: Partial<DiscountDefinition> = {}) => bxgy({ id, customerBuysQuantity: 1, ...combinesAll, ...o });
+
+  it("$3 off each item takes $3 from the paid unit only, not $6 because the free unit had nothing left", () => {
+    const cart = [line("a", 1000, 2, inSale)];
+    const bogoFirst = run({ lines: cart, codes: [code("B", b1g1("b")), code("E", perItem({ id: "e" }))] });
+    expect(bogoFirst.applications.map((a) => [a.discountId, a.totalAllocated])).toEqual([["b", 1000], ["e", 300]]);
+    expect(lineOf(bogoFirst, "a").discountedTotal).toBe(700);
+    expectConsistent(bogoFirst);
+    // same two discounts entered the other way round: same price for the buyer
+    const perItemFirst = run({ lines: cart, codes: [code("E", perItem({ id: "e" })), code("B", b1g1("b"))] });
+    expect(perItemFirst.applications.map((a) => [a.discountId, a.totalAllocated])).toEqual([["e", 600], ["b", 700]]);
+    expect(lineOf(perItemFirst, "a").discountedTotal).toBe(700);
+  });
+
+  it("a second overlapping BXGY cannot re-reward a unit that is already free by moving its value onto a paid unit", () => {
+    for (const quantity of [2, 3]) {
+      const r = run({ lines: [line("a", 1000, quantity, inSale)], codes: [code("A", b1g1("a")), code("B", b1g1("b"))] });
+      expect(r.applications.map((a) => [a.discountId, a.totalAllocated])).toEqual([["a", 1000], ["b", 0]]);
+      expect(lineOf(r, "a").discountedTotal).toBe(1000 * (quantity - 1));
+      expectConsistent(r);
+    }
+    const fixedEach = run({ lines: [line("a", 1000, 2, inSale)], codes: [code("A", b1g1("a")), code("B", b1g1("b", { valueType: "FIXED_AMOUNT", percentageBps: null, amount: 500 }))] });
+    expect(fixedEach.applications.map((a) => a.totalAllocated)).toEqual([1000, 0]);
+  });
+
+  it("a partial BXGY reward compounds on the rewarded unit itself", () => {
+    // 50% off the reward twice: the reward unit goes 1000 → 500 → 250, the paid unit keeps its price
+    const half = (id: string) => b1g1(id, { percentageBps: 5000 });
+    const r = run({ lines: [line("a", 1000, 2, inSale)], codes: [code("A", half("a")), code("B", half("b"))] });
+    expect(r.applications.map((a) => a.totalAllocated)).toEqual([500, 250]);
+    expect(lineOf(r, "a").discountedTotal).toBe(1250);
+    expectConsistent(r);
+  });
+
+  it("percentage and split-across discounts after a BXGY keep treating the line's remaining value proportionally", () => {
+    const pct = disc({ id: "p", ...combinesAll });
+    const across = disc({ id: "f", valueType: "FIXED_AMOUNT", percentageBps: null, amount: 900, ...combinesAll });
+    const r = run({ lines: [line("a", 1000, 2, inSale), line("b", 2000)], codes: [code("B", b1g1("bx")), code("P", pct), code("F", across)] });
+    expect(r.applications.map((a) => [a.discountId, a.totalAllocated])).toEqual([["bx", 1000], ["p", 300], ["f", 900]]);
+    expect(allocationsOf(r, 2).map((a) => [a.target, a.amount])).toEqual([["a", 300], ["b", 600]]);
+    expectConsistent(r);
+  });
+
+  it("a 100% BXGY and a fixed amount per item give the same price in either order (random carts)", () => {
+    const g = prng(9001);
+    for (let iteration = 0; iteration < 300; iteration++) {
+      const lines = Array.from({ length: g.int(1, 4) }, (_, i) => line(`l${i}`, g.pick([0, 150, 400, 400, 900]), g.int(1, 5), { collectionIds: g.bool() ? ["sale"] : [] }));
+      const b = bxgy({ id: "b", customerBuysQuantity: g.int(1, 2), customerGetsQuantity: g.int(1, 2), usesPerOrderLimit: g.bool() ? null : g.int(1, 2), ...combinesAll });
+      const e = perItem({ id: "e", amount: g.pick([100, 300, 1000]), customerGetsItemsType: g.bool() ? "ALL" : "COLLECTIONS", items: [{ role: "CUSTOMER_GETS", collectionId: "sale" }] });
+      const one = run({ lines, codes: [code("B", b), code("E", e)] });
+      const two = run({ lines, codes: [code("E", e), code("B", b)] });
+      expectConsistent(one);
+      expectConsistent(two);
+      expect(two.lines).toEqual(one.lines);
+    }
+  });
+});
+
+describe("review 2: a purchase-amount BXGY without an amount still needs a purchase", () => {
+  it("a missing or zero customerBuysAmount counts as one minor unit, so one paid unit is always bought", () => {
+    for (const customerBuysAmount of [null, 0]) {
+      const d = bxgy({ id: "s", customerBuysValueType: "PURCHASE_AMOUNT", customerBuysQuantity: null, customerBuysAmount });
+      const r = run({ lines: [line("a", 1000, 3, inSale)], codes: [code("S", d)] });
+      expect(r.totals.productDiscountTotal).toBe(2000);
+      expect(lineOf(r, "a").discountedTotal).toBe(1000);
+      expectConsistent(r);
+    }
+  });
+});
+
+describe("review 2: automatic discounts are ranked by what they add to the entered codes", () => {
+  it("an automatic free shipping made redundant by a free-shipping code does not knock out an automatic percentage", () => {
+    const codeShip = freeShip({ id: "code-ship", ...combinesAll });
+    const autoShip = freeShip({ id: "auto-ship", method: "AUTOMATIC", combinesWithShippingDiscounts: true });
+    const autoPct = disc({ id: "auto-pct", method: "AUTOMATIC", ...combinesAll });
+    const r = run({ lines: [line("a", 5000)], codes: [code("FREESHIP", codeShip)], automatic: [autoShip, autoPct], context: { selectedShippingPrice: 800 } });
+    expect(r.applications.map((a) => [a.discountId, a.totalAllocated])).toEqual([["auto-pct", 500], ["code-ship", 800]]);
+    expect(r.totals).toMatchObject({ productDiscountTotal: 500, shippingDiscount: 800 });
+    expectConsistent(r);
+    // without the code the automatic free shipping is worth more than the percentage and wins as before
+    const alone = run({ lines: [line("a", 5000)], automatic: [autoShip, autoPct], context: { selectedShippingPrice: 800 } });
+    expect(alone.applications.map((a) => [a.discountId, a.totalAllocated])).toEqual([["auto-ship", 800]]);
+  });
+
+  it("an automatic order discount with nothing left after an order code does not knock out automatic free shipping", () => {
+    const big = disc({ id: "big", discountClass: "ORDER", valueType: "FIXED_AMOUNT", percentageBps: null, amount: 5000, ...combinesAll });
+    const autoOrder = disc({ id: "auto-order", method: "AUTOMATIC", discountClass: "ORDER", combinesWithOrderDiscounts: true });
+    const autoShip = freeShip({ id: "auto-ship", method: "AUTOMATIC", ...combinesAll });
+    const r = run({ lines: [line("a", 4000)], codes: [code("BIG", big)], automatic: [autoOrder, autoShip], context: { selectedShippingPrice: 300 } });
+    expect(r.applications.map((a) => [a.discountId, a.totalAllocated])).toEqual([["big", 4000], ["auto-ship", 300]]);
+    expectConsistent(r);
+  });
+
+  it("automatic discounts are valued on the lines a product code already reduced", () => {
+    // code: 50% off shirts. Automatic A: 40% off shirts. Automatic B: 15% off the order. A refuses order discounts, so only one of them applies.
+    // Alone: A = 400 > B = 300. After the code: A = 40% of 500 = 200 < B = 15% of (500 + 1000) = 225, so B gives the buyer more.
+    const onShirts = { customerGetsItemsType: "PRODUCTS" as const, items: [{ role: "CUSTOMER_GETS" as const, productId: "shirt" }] };
+    const codeHalf = disc({ id: "half", percentageBps: 5000, ...onShirts, ...combinesAll });
+    const autoA = disc({ id: "auto-a", method: "AUTOMATIC", percentageBps: 4000, ...onShirts, combinesWithProductDiscounts: true });
+    const autoB = disc({ id: "auto-b", method: "AUTOMATIC", discountClass: "ORDER", percentageBps: 1500, combinesWithProductDiscounts: true });
+    expect(canCombine(autoA, autoB)).toBe(false);
+    const r = run({ lines: [line("s", 1000, 1, { productId: "shirt" }), line("o", 1000)], codes: [code("HALF", codeHalf)], automatic: [autoA, autoB] });
+    expect(r.applications.map((a) => [a.discountId, a.totalAllocated])).toEqual([["half", 500], ["auto-b", 225]]);
+    expectConsistent(r);
   });
 });

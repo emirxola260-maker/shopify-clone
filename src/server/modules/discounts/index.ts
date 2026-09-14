@@ -177,10 +177,19 @@ export async function getDiscountForEdit(storeId: string, discountId: string) {
   };
 }
 
+/**
+ * Activate: a scheduled discount starts now and an expired one loses its past end date; a planned
+ * future end date is kept. Deactivate: it ends now (a scheduled one also "starts" now so its end is
+ * never before its start).
+ */
 export async function setDiscountsActive(storeId: string, ids: string[], active: boolean) {
   const now = new Date();
-  if (active) await db.discount.updateMany({ where: { storeId, id: { in: ids } }, data: { endsAt: null, startsAt: now } });
-  else await db.discount.updateMany({ where: { storeId, id: { in: ids } }, data: { endsAt: now } });
+  const where = { storeId, id: { in: ids } };
+  await db.$transaction(async (tx) => {
+    await tx.discount.updateMany({ where: { ...where, startsAt: { gt: now } }, data: { startsAt: now } });
+    if (active) await tx.discount.updateMany({ where: { ...where, endsAt: { lte: now } }, data: { endsAt: null } });
+    else await tx.discount.updateMany({ where: { ...where, OR: [{ endsAt: null }, { endsAt: { gt: now } }] }, data: { endsAt: now } });
+  });
   invalidate(tags.store(storeId));
 }
 

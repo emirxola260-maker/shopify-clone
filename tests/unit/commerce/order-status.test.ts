@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
   FINANCIAL_STATUS_LABELS,
+  FULFILLMENT_ORDER_EVENTS,
+  FULFILLMENT_ORDER_STATUSES,
   FULFILLMENT_STATUS_LABELS,
   IllegalFulfillmentOrderTransitionError,
   OrderStatusError,
@@ -1405,6 +1407,430 @@ describe("review 2: extra coverage (scenarios the earlier suites did not exercis
       expect(base.totalCapturable).toBeLessThanOrEqual(authorized);
       expect(base.totalOutstanding).toBeGreaterThanOrEqual(0);
       if (base.financialStatus === "AUTHORIZED") expect(base.totalCapturable).toBeGreaterThan(0);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Adversarial review 3 — bugs proven by failing tests, then fixed; plus a full lock-down of the state machine
+// ---------------------------------------------------------------------------
+
+describe("review 3: the PAID threshold follows what is currently owed on an open order", () => {
+  // Reachable flow: an unpaid manual order has a line removed on the refund screen (maxRefundable is 0, so the
+  // "refund" moves no money and only lowers currentTotalPrice), then "Mark as paid" records a SALE for the reduced
+  // totalOutstanding. Before the fix the order read "Partially paid" with nothing outstanding and stayed in the
+  // Unpaid tab forever. Shopify shows such an order as Paid.
+  it("an unpaid order whose line was removed is PAID once the reduced total is received", () => {
+    const r = financialAggregates([tx("m1", "SALE", "SUCCESS", 7_000)], totals(10_000, 7_000));
+    expect(r).toMatchObject({ financialStatus: "PAID", totalReceived: 7_000, totalOutstanding: 0 });
+  });
+
+  it("an authorized order whose line was removed before capture is PAID after a final capture of the reduced total", () => {
+    const rows = [
+      tx("a1", "AUTHORIZATION", "SUCCESS", 10_000),
+      tx("c1", "CAPTURE", "SUCCESS", 7_000, "a1"),
+      tx("v1", "VOID", "SUCCESS", 3_000, "a1"),
+    ];
+    expect(financialAggregates(rows, totals(10_000, 7_000))).toMatchObject({ financialStatus: "PAID", totalCapturable: 0, totalOutstanding: 0 });
+  });
+
+  it("boundary: one minor unit short of the current total is PARTIALLY_PAID", () => {
+    expect(financialAggregates([tx("m1", "SALE", "SUCCESS", 6_999)], totals(10_000, 7_000))).toMatchObject({
+      financialStatus: "PARTIALLY_PAID",
+      totalOutstanding: 1,
+    });
+  });
+
+  it("a current total above the original (order edit adding items) is PARTIALLY_PAID until the new total is received", () => {
+    const first = [tx("s1", "SALE", "SUCCESS", 10_000)];
+    expect(financialAggregates(first, totals(10_000, 12_000))).toMatchObject({ financialStatus: "PARTIALLY_PAID", totalOutstanding: 2_000 });
+    const second = [...first, tx("s2", "SALE", "SUCCESS", 2_000)];
+    expect(financialAggregates(second, totals(10_000, 12_000))).toMatchObject({ financialStatus: "PAID", totalOutstanding: 0 });
+  });
+
+  it("a cancelled order keeps the original total as threshold: cancelling without a refund does not move the status", () => {
+    // operations.cancelOrder zeroes currentTotalPrice; a deposit-only order must not turn "Paid" by being cancelled.
+    expect(financialAggregates([tx("s1", "SALE", "SUCCESS", 3_000)], totals(10_000, 0, true)).financialStatus).toBe("PARTIALLY_PAID");
+    expect(financialAggregates([tx("s1", "SALE", "SUCCESS", 10_000)], totals(10_000, 0, true)).financialStatus).toBe("PAID");
+  });
+
+  it("end to end: removed line, paid, fulfilled → PAID and closed as FULFILLED_AND_PAID", () => {
+    const money = financialAggregates([tx("m1", "SALE", "SUCCESS", 7_000)], totals(10_000, 7_000));
+    let foStatus = nextFulfillmentOrderStatus("OPEN", "REMOVE_UNFULFILLED"); // FO of the removed line
+    expect(foStatus).toBe("CLOSED");
+    foStatus = nextFulfillmentOrderStatus("OPEN", fulfillEventFor(1, 1)); // FO of the kept line
+    const orderFulfillment = fulfillmentStatus([fo("CLOSED", 0), fo(foStatus, 0)], lines(0, 1));
+    expect(money.financialStatus).toBe("PAID");
+    expect(orderCloseReason({ fulfillmentStatus: orderFulfillment, totalOutstanding: money.totalOutstanding, lineItems: qty(0, 1) })).toBe(
+      "FULFILLED_AND_PAID",
+    );
+  });
+
+  it("property: on an open order with money received and nothing refunded, PAID ⟺ nothing outstanding", () => {
+    const rand = seeded(7);
+    for (let round = 0; round < 500; round++) {
+      const totalPrice = rand(20_000);
+      const currentTotalPrice = rand(3) === 0 ? totalPrice : rand(25_000);
+      const rows = Array.from({ length: 1 + rand(3) }, (_, i) => tx(`s${round}-${i}`, "SALE", "SUCCESS", 1 + rand(9_000)));
+      const r = financialAggregates(rows, totals(totalPrice, currentTotalPrice));
+      expect(r.financialStatus === "PAID").toBe(r.totalOutstanding === 0);
+      expect(["PAID", "PARTIALLY_PAID"]).toContain(r.financialStatus);
+    }
+  });
+});
+
+describe("review 3: transition context is validated on every event, after the legality check", () => {
+  const bad = new Date("not a date");
+
+  it("a bad `now` or fulfillAt is rejected even on events that do not read it", () => {
+    expect(() => nextFulfillmentOrderStatus("OPEN", "FULFILL_ALL", { now: bad })).toThrow(OrderStatusInputError);
+    expect(() => nextFulfillmentOrderStatus("OPEN", "HOLD", { fulfillAt: bad })).toThrow(OrderStatusInputError);
+    expect(() => nextFulfillmentOrderStatus("SCHEDULED", "SCHEDULE_DUE", { now: bad })).toThrow(OrderStatusInputError);
+    expect(() => nextFulfillmentOrderStatus("OPEN", "CANCEL_ORDER", { fulfillAt: bad })).toThrow(OrderStatusInputError);
+  });
+
+  it("a bad `now` is rejected on RELEASE_HOLD even when another hold keeps the FO ON_HOLD", () => {
+    expect(() => nextFulfillmentOrderStatus("ON_HOLD", "RELEASE_HOLD", { activeHoldsAfter: 1, now: bad })).toThrow(OrderStatusInputError);
+    expect(() => nextFulfillmentOrderStatus("CLOSED", "CANCEL_FULFILLMENT", { hasFulfillments: true, now: bad })).toThrow(
+      OrderStatusInputError,
+    );
+  });
+
+  it("a bad activeHoldsAfter is rejected on events that do not read it", () => {
+    expect(() => nextFulfillmentOrderStatus("OPEN", "HOLD", { activeHoldsAfter: -1 })).toThrow(OrderStatusInputError);
+    expect(() => nextFulfillmentOrderStatus("OPEN", "REMOVE_UNFULFILLED", { activeHoldsAfter: 0.5 })).toThrow(OrderStatusInputError);
+  });
+
+  it("an illegal transition is still reported as illegal when the context is also bad", () => {
+    expect(() => nextFulfillmentOrderStatus("CLOSED", "FULFILL_ALL", { now: bad })).toThrow(IllegalFulfillmentOrderTransitionError);
+    expect(() => nextFulfillmentOrderStatus("OPEN", "RELEASE_HOLD", { fulfillAt: bad, activeHoldsAfter: -1 })).toThrow(
+      IllegalFulfillmentOrderTransitionError,
+    );
+  });
+
+  it("valid context on events that ignore it is accepted (boundary)", () => {
+    const ctx = { now: NOW, fulfillAt: at(DAY), activeHoldsAfter: 0, hasFulfillments: true };
+    expect(nextFulfillmentOrderStatus("OPEN", "FULFILL_ALL", ctx)).toBe("CLOSED");
+    expect(nextFulfillmentOrderStatus("OPEN", "HOLD", ctx)).toBe("ON_HOLD");
+    expect(nextFulfillmentOrderStatus("SCHEDULED", "SCHEDULE_DUE", ctx)).toBe("OPEN");
+  });
+});
+
+describe("review 3: the full status × event matrix (default context)", () => {
+  const ILLEGAL = "ILLEGAL" as const;
+  type Outcome = FulfillmentOrderStatus | typeof ILLEGAL;
+  const row = (
+    FULFILL_PARTIAL: Outcome,
+    FULFILL_ALL: Outcome,
+    HOLD: Outcome,
+    RELEASE_HOLD: Outcome,
+    CANCEL_FULFILLMENT: Outcome,
+    CANCEL_ORDER: Outcome,
+    SCHEDULE_DUE: Outcome,
+    REMOVE_UNFULFILLED: Outcome,
+  ): Record<FulfillmentOrderEvent, Outcome> => ({
+    FULFILL_PARTIAL,
+    FULFILL_ALL,
+    HOLD,
+    RELEASE_HOLD,
+    CANCEL_FULFILLMENT,
+    CANCEL_ORDER,
+    SCHEDULE_DUE,
+    REMOVE_UNFULFILLED,
+  });
+  // columns: FULFILL_PARTIAL, FULFILL_ALL, HOLD, RELEASE_HOLD, CANCEL_FULFILLMENT, CANCEL_ORDER, SCHEDULE_DUE, REMOVE_UNFULFILLED
+  const MATRIX: Record<FulfillmentOrderStatus, Record<FulfillmentOrderEvent, Outcome>> = {
+    OPEN: row("IN_PROGRESS", "CLOSED", "ON_HOLD", ILLEGAL, ILLEGAL, "CANCELLED", ILLEGAL, "CLOSED"),
+    IN_PROGRESS: row("IN_PROGRESS", "CLOSED", "ON_HOLD", ILLEGAL, "OPEN", "CANCELLED", ILLEGAL, "CLOSED"),
+    SCHEDULED: row(ILLEGAL, ILLEGAL, "ON_HOLD", ILLEGAL, ILLEGAL, "CANCELLED", "OPEN", "CLOSED"),
+    ON_HOLD: row(ILLEGAL, ILLEGAL, "ON_HOLD", "OPEN", "ON_HOLD", "CANCELLED", ILLEGAL, "CLOSED"),
+    INCOMPLETE: row(ILLEGAL, ILLEGAL, "ON_HOLD", ILLEGAL, ILLEGAL, "CANCELLED", ILLEGAL, "CLOSED"),
+    CLOSED: row(ILLEGAL, ILLEGAL, ILLEGAL, ILLEGAL, "OPEN", "CLOSED", ILLEGAL, ILLEGAL),
+    CANCELLED: row(ILLEGAL, ILLEGAL, ILLEGAL, ILLEGAL, ILLEGAL, "CANCELLED", ILLEGAL, ILLEGAL),
+  };
+
+  it("covers every status and every event the engine exports", () => {
+    expect(Object.keys(MATRIX).sort()).toEqual([...FULFILLMENT_ORDER_STATUSES].sort());
+    for (const s of FULFILLMENT_ORDER_STATUSES) expect(Object.keys(MATRIX[s]).sort()).toEqual([...FULFILLMENT_ORDER_EVENTS].sort());
+  });
+
+  for (const from of FULFILLMENT_ORDER_STATUSES) {
+    for (const event of FULFILLMENT_ORDER_EVENTS) {
+      const expected = MATRIX[from][event];
+      it(`${from} --${event}--> ${expected}`, () => {
+        if (expected === ILLEGAL) {
+          expect(() => nextFulfillmentOrderStatus(from, event)).toThrow(IllegalFulfillmentOrderTransitionError);
+        } else {
+          expect(nextFulfillmentOrderStatus(from, event)).toBe(expected);
+        }
+      });
+    }
+  }
+
+  it("CANCELLED is terminal and CLOSED only reopens through CANCEL_FULFILLMENT", () => {
+    const legal = (s: FulfillmentOrderStatus) => FULFILLMENT_ORDER_EVENTS.filter((e) => MATRIX[s][e] !== ILLEGAL);
+    expect(legal("CANCELLED")).toEqual(["CANCEL_ORDER"]);
+    expect(legal("CLOSED")).toEqual(["CANCEL_FULFILLMENT", "CANCEL_ORDER"]);
+  });
+
+  it("orderCancelled: false (and undefined) reproduce the default matrix exactly", () => {
+    for (const from of FULFILLMENT_ORDER_STATUSES) {
+      for (const event of FULFILLMENT_ORDER_EVENTS) {
+        const expected = MATRIX[from][event];
+        if (expected === ILLEGAL) {
+          expect(() => nextFulfillmentOrderStatus(from, event, { orderCancelled: false })).toThrow(IllegalFulfillmentOrderTransitionError);
+        } else {
+          expect(nextFulfillmentOrderStatus(from, event, { orderCancelled: false })).toBe(expected);
+        }
+      }
+    }
+  });
+});
+
+describe("review 3: holds", () => {
+  it("RELEASE_HOLD precedence: remaining holds > existing fulfillments > a future fulfillAt > OPEN", () => {
+    expect(nextFulfillmentOrderStatus("ON_HOLD", "RELEASE_HOLD", { activeHoldsAfter: 1, hasFulfillments: true, fulfillAt: at(-1), now: NOW })).toBe(
+      "ON_HOLD",
+    );
+    expect(nextFulfillmentOrderStatus("ON_HOLD", "RELEASE_HOLD", { activeHoldsAfter: 0, hasFulfillments: true, fulfillAt: at(DAY), now: NOW })).toBe(
+      "IN_PROGRESS",
+    );
+    expect(nextFulfillmentOrderStatus("ON_HOLD", "RELEASE_HOLD", { activeHoldsAfter: 0, hasFulfillments: false, fulfillAt: at(DAY), now: NOW })).toBe(
+      "SCHEDULED",
+    );
+    expect(nextFulfillmentOrderStatus("ON_HOLD", "RELEASE_HOLD", { activeHoldsAfter: 0, hasFulfillments: false, fulfillAt: at(-DAY), now: NOW })).toBe(
+      "OPEN",
+    );
+  });
+
+  it("a hold on a partly fulfilled FO: the order stays PARTIALLY_FULFILLED; release resumes IN_PROGRESS and the rest ships", () => {
+    let status = nextFulfillmentOrderStatus("OPEN", fulfillEventFor(3, 1));
+    status = nextFulfillmentOrderStatus(status, "HOLD");
+    expect(status).toBe("ON_HOLD");
+    expect(fulfillmentStatus([fo(status, 2)], lines(1))).toBe("PARTIALLY_FULFILLED");
+    expect(() => nextFulfillmentOrderStatus(status, fulfillEventFor(2, 2))).toThrow(IllegalFulfillmentOrderTransitionError);
+    status = nextFulfillmentOrderStatus(status, "RELEASE_HOLD", { activeHoldsAfter: 0, hasFulfillments: true });
+    expect(status).toBe("IN_PROGRESS");
+    status = nextFulfillmentOrderStatus(status, fulfillEventFor(2, 2));
+    expect(status).toBe("CLOSED");
+    expect(fulfillmentStatus([fo(status, 0)], lines(3))).toBe("FULFILLED");
+  });
+
+  it("order-level ON_HOLD needs every open FO held; releasing one of two makes the order UNFULFILLED", () => {
+    expect(fulfillmentStatus([fo("ON_HOLD", 1), fo("ON_HOLD", 2)], lines(0, 0))).toBe("ON_HOLD");
+    const released = nextFulfillmentOrderStatus("ON_HOLD", "RELEASE_HOLD", { activeHoldsAfter: 0 });
+    expect(fulfillmentStatus([fo(released, 1), fo("ON_HOLD", 2)], lines(0, 0))).toBe("UNFULFILLED");
+  });
+
+  it("an awaiting-payment hold created at placement is released by payment: ON_HOLD → OPEN, or SCHEDULED when fulfillAt is ahead", () => {
+    const held = initialFulfillmentOrderStatus({ onHold: true });
+    expect(held).toBe("ON_HOLD");
+    expect(nextFulfillmentOrderStatus(held, "RELEASE_HOLD", { activeHoldsAfter: 0, fulfillAt: null, now: NOW })).toBe("OPEN");
+    const heldScheduled = initialFulfillmentOrderStatus({ onHold: true, fulfillAt: at(DAY), now: NOW });
+    expect(nextFulfillmentOrderStatus(heldScheduled, "RELEASE_HOLD", { activeHoldsAfter: 0, fulfillAt: at(DAY), now: NOW })).toBe("SCHEDULED");
+  });
+
+  it("releasing a hold row left on a CLOSED FO is not a status transition (callers release the row without calling the engine)", () => {
+    const closedHeld = nextFulfillmentOrderStatus("ON_HOLD", "REMOVE_UNFULFILLED");
+    expect(closedHeld).toBe("CLOSED");
+    expect(() => nextFulfillmentOrderStatus(closedHeld, "RELEASE_HOLD", { activeHoldsAfter: 0 })).toThrow(IllegalFulfillmentOrderTransitionError);
+  });
+});
+
+describe("review 3: scheduled fulfillment", () => {
+  it("a scheduled FO cannot be fulfilled until SCHEDULE_DUE (job or 'fulfill now'), which cannot fire twice", () => {
+    let status = initialFulfillmentOrderStatus({ fulfillAt: at(DAY), now: NOW });
+    expect(status).toBe("SCHEDULED");
+    expect(fulfillmentStatus([fo(status, 2)], lines(0))).toBe("SCHEDULED");
+    expect(() => nextFulfillmentOrderStatus(status, fulfillEventFor(2, 1))).toThrow(IllegalFulfillmentOrderTransitionError);
+    status = nextFulfillmentOrderStatus(status, "SCHEDULE_DUE");
+    expect(status).toBe("OPEN");
+    expect(() => nextFulfillmentOrderStatus(status, "SCHEDULE_DUE")).toThrow(IllegalFulfillmentOrderTransitionError);
+    expect(nextFulfillmentOrderStatus(status, fulfillEventFor(2, 1))).toBe("IN_PROGRESS");
+  });
+
+  it("fulfillAt exactly at `now` is due (OPEN), one millisecond later is SCHEDULED", () => {
+    expect(initialFulfillmentOrderStatus({ fulfillAt: NOW, now: NOW })).toBe("OPEN");
+    expect(initialFulfillmentOrderStatus({ fulfillAt: at(1), now: NOW })).toBe("SCHEDULED");
+  });
+
+  it("a scheduled FO whose units are all removed closes; with nothing fulfilled the order reads UNFULFILLED", () => {
+    const status = nextFulfillmentOrderStatus("SCHEDULED", "REMOVE_UNFULFILLED");
+    expect(status).toBe("CLOSED");
+    expect(fulfillmentStatus([fo(status, 0)], lines(0))).toBe("UNFULFILLED");
+  });
+
+  it("the engine only knows fulfillAt: after 'fulfill now' a caller that keeps a future fulfillAt sends a released FO back to SCHEDULED", () => {
+    // Documented behaviour: the "fulfill now" writer must set fulfillAt to now (or null) when it opens the FO early.
+    const opened = nextFulfillmentOrderStatus("SCHEDULED", "SCHEDULE_DUE");
+    const held = nextFulfillmentOrderStatus(opened, "HOLD");
+    expect(nextFulfillmentOrderStatus(held, "RELEASE_HOLD", { fulfillAt: at(DAY), now: NOW })).toBe("SCHEDULED");
+    expect(nextFulfillmentOrderStatus(held, "RELEASE_HOLD", { fulfillAt: NOW, now: NOW })).toBe("OPEN");
+  });
+
+  it("a due job that read SCHEDULED before a concurrent cancel cannot open the FO once it passes orderCancelled", () => {
+    expect(() => nextFulfillmentOrderStatus("SCHEDULED", "SCHEDULE_DUE", { orderCancelled: true })).toThrow(IllegalFulfillmentOrderTransitionError);
+    expect(nextFulfillmentOrderStatus("SCHEDULED", "CANCEL_ORDER", { orderCancelled: true })).toBe("CANCELLED");
+  });
+});
+
+describe("review 3: cancelling freezes the order's fulfillment orders end to end", () => {
+  it("after the cancel flow maps every FO, nothing can reopen, fulfil, hold, release or schedule them", () => {
+    const before: FulfillmentOrderStatus[] = ["OPEN", "IN_PROGRESS", "SCHEDULED", "ON_HOLD", "CLOSED"];
+    const after = before.map((s) => nextFulfillmentOrderStatus(s, "CANCEL_ORDER", { orderCancelled: true }));
+    expect(after).toEqual(["CANCELLED", "CANCELLED", "CANCELLED", "CANCELLED", "CLOSED"]);
+    for (const s of after) {
+      for (const event of FULFILLMENT_ORDER_EVENTS.filter((e) => e !== "CANCEL_ORDER")) {
+        expect(() => nextFulfillmentOrderStatus(s, event, { orderCancelled: true, hasFulfillments: true })).toThrow(
+          IllegalFulfillmentOrderTransitionError,
+        );
+      }
+    }
+    expect(fulfillmentStatus(after.map((s) => fo(s, 0)), lines(0, 0, 0, 0, 2))).toBe("FULFILLED");
+  });
+
+  it("the cancelled-order check comes after input validation: unknown statuses and events stay input errors", () => {
+    expect(() => nextFulfillmentOrderStatus("WAITING" as FulfillmentOrderStatus, "HOLD", { orderCancelled: true })).toThrow(OrderStatusInputError);
+    expect(() => nextFulfillmentOrderStatus("OPEN", "SHIP" as FulfillmentOrderEvent, { orderCancelled: true })).toThrow(OrderStatusInputError);
+  });
+});
+
+describe("review 3: partial captures and voids", () => {
+  it("a pending second capture stays capturable (PARTIALLY_PAID) until it succeeds (PAID)", () => {
+    const base = [tx("a1", "AUTHORIZATION", "SUCCESS", 10_000), tx("c1", "CAPTURE", "SUCCESS", 4_000, "a1")];
+    expect(financialAggregates([...base, tx("c2", "CAPTURE", "PENDING", 6_000, "a1")], totals(10_000))).toMatchObject({
+      financialStatus: "PARTIALLY_PAID",
+      totalReceived: 4_000,
+      totalCapturable: 6_000,
+      totalOutstanding: 6_000,
+    });
+    expect(financialAggregates([...base, tx("c2", "CAPTURE", "SUCCESS", 6_000, "a1")], totals(10_000))).toMatchObject({
+      financialStatus: "PAID",
+      totalCapturable: 0,
+      totalOutstanding: 0,
+    });
+  });
+
+  it("a gift card plus a smaller card authorization is PAID once the card amount is captured", () => {
+    const rows = [tx("g1", "SALE", "SUCCESS", 2_000), tx("a1", "AUTHORIZATION", "SUCCESS", 8_000), tx("c1", "CAPTURE", "SUCCESS", 8_000, "a1")];
+    expect(financialAggregates(rows, totals(10_000))).toMatchObject({ financialStatus: "PAID", totalReceived: 10_000, totalCapturable: 0 });
+  });
+
+  it("refunding a final partial capture in full is REFUNDED with nothing capturable left", () => {
+    const rows = [
+      tx("a1", "AUTHORIZATION", "SUCCESS", 10_000),
+      tx("c1", "CAPTURE", "SUCCESS", 6_000, "a1"),
+      tx("v1", "VOID", "SUCCESS", 4_000, "a1"),
+      tx("r1", "REFUND", "SUCCESS", 6_000, "c1"),
+    ];
+    expect(financialAggregates(rows, totals(10_000, 0))).toEqual({
+      totalReceived: 6_000,
+      totalRefunded: 6_000,
+      totalCapturable: 0,
+      netPayment: 0,
+      totalOutstanding: 0,
+      financialStatus: "REFUNDED",
+    });
+  });
+
+  it("re-authorizing after a void: the new authorization makes the order AUTHORIZED again and its capture PAID", () => {
+    const voided = [tx("a1", "AUTHORIZATION", "SUCCESS", 10_000), tx("v1", "VOID", "SUCCESS", 10_000, "a1")];
+    expect(financialAggregates(voided, totals(10_000)).financialStatus).toBe("VOIDED");
+    const reauth = [...voided, tx("a2", "AUTHORIZATION", "SUCCESS", 10_000)];
+    expect(financialAggregates(reauth, totals(10_000))).toMatchObject({ financialStatus: "AUTHORIZED", totalCapturable: 10_000 });
+    expect(financialAggregates([...reauth, tx("c2", "CAPTURE", "SUCCESS", 10_000, "a2")], totals(10_000))).toMatchObject({
+      financialStatus: "PAID",
+      totalCapturable: 0,
+    });
+  });
+
+  it("a voided authorization followed by a manual payment for the full amount is PAID (VOIDED only holds while unpaid)", () => {
+    const rows = [tx("a1", "AUTHORIZATION", "SUCCESS", 10_000), tx("v1", "VOID", "SUCCESS", 10_000, "a1"), tx("m1", "SALE", "SUCCESS", 10_000)];
+    expect(financialAggregates(rows, totals(10_000))).toMatchObject({ financialStatus: "PAID", totalCapturable: 0, totalOutstanding: 0 });
+  });
+
+  it("totalCapturable is the authorization remainder, not capped by what is still owed", () => {
+    // A line removed before capture lowers currentTotalPrice, not the authorization; the capture amount is the caller's call.
+    const r = financialAggregates([tx("a1", "AUTHORIZATION", "SUCCESS", 10_000)], totals(10_000, 7_000));
+    expect(r).toMatchObject({ financialStatus: "AUTHORIZED", totalCapturable: 10_000, totalOutstanding: 7_000 });
+  });
+});
+
+describe("review 3: refunds larger than what was received", () => {
+  it("an over-refund is REFUNDED, netPayment goes negative and the excess shows as outstanding (spec formula)", () => {
+    const rows = [tx("s1", "SALE", "SUCCESS", 10_000), tx("r1", "REFUND", "SUCCESS", 10_000, "s1"), tx("r2", "REFUND", "SUCCESS", 500, "s1")];
+    expect(financialAggregates(rows, totals(10_000, 0))).toEqual({
+      totalReceived: 10_000,
+      totalRefunded: 10_500,
+      totalCapturable: 0,
+      netPayment: -500,
+      totalOutstanding: 500,
+      financialStatus: "REFUNDED",
+    });
+  });
+
+  it("a refund above a partial payment is REFUNDED; one minor unit below it is PARTIALLY_REFUNDED", () => {
+    const paid = tx("s1", "SALE", "SUCCESS", 3_000);
+    expect(financialAggregates([paid, tx("r1", "REFUND", "SUCCESS", 3_001, "s1")], totals(10_000, 0)).financialStatus).toBe("REFUNDED");
+    expect(financialAggregates([paid, tx("r1", "REFUND", "SUCCESS", 2_999, "s1")], totals(10_000, 0)).financialStatus).toBe(
+      "PARTIALLY_REFUNDED",
+    );
+  });
+
+  it("refund status ignores the PAID threshold: a partial refund of an underpaid order is PARTIALLY_REFUNDED, not PARTIALLY_PAID", () => {
+    const rows = [tx("s1", "SALE", "SUCCESS", 5_000), tx("r1", "REFUND", "SUCCESS", 1_000, "s1")];
+    expect(financialAggregates(rows, totals(10_000, 9_000))).toMatchObject({ financialStatus: "PARTIALLY_REFUNDED", totalOutstanding: 5_000 });
+  });
+
+  it("a cancelled order refunded in full is REFUNDED with nothing outstanding", () => {
+    const rows = [tx("s1", "SALE", "SUCCESS", 10_000), tx("r1", "REFUND", "SUCCESS", 10_000, "s1")];
+    expect(financialAggregates(rows, totals(10_000, 0, true))).toMatchObject({ financialStatus: "REFUNDED", totalOutstanding: 0 });
+  });
+});
+
+describe("review 3: closing rules", () => {
+  it("a fulfilled, paid order reopens (close reason null) when its fulfillment is cancelled", () => {
+    const money = financialAggregates([tx("s1", "SALE", "SUCCESS", 2_000)], totals(2_000));
+    expect(orderCloseReason({ fulfillmentStatus: fulfillmentStatus([fo("CLOSED", 0)], lines(2)), totalOutstanding: 0, lineItems: qty(2) })).toBe(
+      "FULFILLED_AND_PAID",
+    );
+    const reopened = nextFulfillmentOrderStatus("CLOSED", "CANCEL_FULFILLMENT", { hasFulfillments: false });
+    const status = fulfillmentStatus([fo(reopened, 2)], lines(0));
+    expect(status).toBe("UNFULFILLED");
+    expect(orderCloseReason({ fulfillmentStatus: status, totalOutstanding: money.totalOutstanding, lineItems: qty(2) })).toBeNull();
+  });
+
+  it("a fulfilled but PARTIALLY_PAID order stays open until the balance arrives", () => {
+    const partial = financialAggregates([tx("s1", "SALE", "SUCCESS", 4_000)], totals(10_000));
+    expect(partial.financialStatus).toBe("PARTIALLY_PAID");
+    expect(orderShouldClose({ fulfillmentStatus: "FULFILLED", totalOutstanding: partial.totalOutstanding, lineItems: qty(1) })).toBe(false);
+    const full = financialAggregates([tx("s1", "SALE", "SUCCESS", 4_000), tx("s2", "SALE", "SUCCESS", 6_000)], totals(10_000));
+    expect(orderShouldClose({ fulfillmentStatus: "FULFILLED", totalOutstanding: full.totalOutstanding, lineItems: qty(1) })).toBe(true);
+  });
+
+  it("a fulfilled order whose authorization lapsed stays open: the money is outstanding again", () => {
+    const rows = [tx("a1", "AUTHORIZATION", "SUCCESS", 10_000, null, { authorizationExpiresAt: at(-1) })];
+    const money = financialAggregates(rows, totals(10_000), NOW);
+    expect(money).toMatchObject({ financialStatus: "VOIDED", totalOutstanding: 10_000 });
+    expect(orderShouldClose({ fulfillmentStatus: "FULFILLED", totalOutstanding: money.totalOutstanding, lineItems: qty(1) })).toBe(false);
+  });
+
+  it("an overpaid fulfilled order (refund owed) closes: nothing is outstanding", () => {
+    const money = financialAggregates([tx("s1", "SALE", "SUCCESS", 12_000)], totals(10_000));
+    expect(orderCloseReason({ fulfillmentStatus: "FULFILLED", totalOutstanding: money.totalOutstanding, lineItems: qty(1) })).toBe(
+      "FULFILLED_AND_PAID",
+    );
+  });
+
+  it("the fulfillment status is validated before the cancelled shortcut", () => {
+    expect(() =>
+      orderCloseReason({ fulfillmentStatus: "DONE" as OrderFulfillmentStatus, totalOutstanding: 0, lineItems: qty(1), cancelled: true }),
+    ).toThrow(OrderStatusInputError);
+  });
+
+  it("every valid fulfillment status is accepted", () => {
+    for (const s of ["UNFULFILLED", "PARTIALLY_FULFILLED", "FULFILLED", "ON_HOLD", "SCHEDULED"] as const) {
+      expect(() => orderCloseReason({ fulfillmentStatus: s, totalOutstanding: 0, lineItems: qty(1) })).not.toThrow();
     }
   });
 });

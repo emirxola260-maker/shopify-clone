@@ -6,6 +6,8 @@ import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { ok, type ActionResult } from "@/lib/action";
+import { cn } from "@/lib/utils";
 import { searchProductsAction } from "../products/actions";
 import { searchCollectionsAction, searchCustomersAction } from "./actions";
 import { COUNTRIES } from "./countries";
@@ -13,17 +15,17 @@ import { COUNTRIES } from "./countries";
 export type PickerItem = { id: string; title: string; subtitle?: string | null; imageUrl?: string | null };
 export type PickerResource = "products" | "collections" | "customers";
 
-const COPY: Record<PickerResource, { title: string; search: string; empty: string }> = {
-  products: { title: "Add products", search: "Search products", empty: "No products found" },
-  collections: { title: "Add collections", search: "Search collections", empty: "No collections found" },
-  customers: { title: "Add customers", search: "Search customers", empty: "No customers found" },
+const COPY: Record<PickerResource, { title: string; search: string; empty: string; failed: string }> = {
+  products: { title: "Add products", search: "Search products", empty: "No products found", failed: "Couldn't load products. Try searching again." },
+  collections: { title: "Add collections", search: "Search collections", empty: "No collections found", failed: "Couldn't load collections. Try searching again." },
+  customers: { title: "Add customers", search: "Search customers", empty: "No customers found", failed: "Couldn't load customers. Try searching again." },
 };
 
-async function searchResource(handle: string, resource: PickerResource, q: string): Promise<PickerItem[]> {
+async function searchResource(handle: string, resource: PickerResource, q: string): Promise<ActionResult<PickerItem[]>> {
   if (resource === "collections") return searchCollectionsAction(handle, q);
   if (resource === "customers") return searchCustomersAction(handle, q);
   const rows = await searchProductsAction(handle, q);
-  return rows.map((p) => ({ id: p.id, title: p.title, subtitle: p.status === "ACTIVE" ? null : p.status === "DRAFT" ? "Draft" : "Archived", imageUrl: p.imageUrl }));
+  return ok(rows.map((p) => ({ id: p.id, title: p.title, subtitle: p.status === "ACTIVE" ? null : p.status === "DRAFT" ? "Draft" : "Archived", imageUrl: p.imageUrl })));
 }
 
 /** Resource picker dialog: search the store and tick the items to include. */
@@ -45,14 +47,25 @@ export function ResourcePicker({
   const copy = COPY[resource];
   const [q, setQ] = useState(initialQuery);
   const [results, setResults] = useState<PickerItem[] | null>(null);
+  // why the last search failed (permission, network...), shown in place of the results
+  const [failure, setFailure] = useState<string | null>(null);
   const [picked, setPicked] = useState<PickerItem[]>(selected);
 
   useEffect(() => {
     let cancelled = false;
     const t = setTimeout(() => {
-      searchResource(handle, resource, q)
-        .then((rows) => !cancelled && setResults(rows))
-        .catch(() => !cancelled && setResults([]));
+      searchResource(handle, resource, q).then(
+        (res) => {
+          if (cancelled) return;
+          setResults(res.ok ? res.data : []);
+          setFailure(res.ok ? null : res.error);
+        },
+        () => {
+          if (cancelled) return;
+          setResults([]);
+          setFailure(COPY[resource].failed);
+        },
+      );
     }, 150);
     return () => {
       cancelled = true;
@@ -91,7 +104,11 @@ export function ResourcePicker({
             </li>
           ))}
           {results === null && <li className="px-2 py-6 text-center text-[13px] text-[var(--p-text-subdued)]">Loading…</li>}
-          {results?.length === 0 && <li className="px-2 py-6 text-center text-[13px] text-[var(--p-text-subdued)]">{copy.empty}</li>}
+          {results?.length === 0 && (
+            <li role={failure ? "alert" : undefined} className={cn("px-2 py-6 text-center text-[13px]", failure ? "text-[var(--p-critical)]" : "text-[var(--p-text-subdued)]")}>
+              {failure ?? copy.empty}
+            </li>
+          )}
         </ul>
         <DialogFooter>
           <span className="mr-auto self-center text-xs text-[var(--p-text-subdued)]">{picked.length} selected</span>

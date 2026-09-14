@@ -7,6 +7,8 @@ import { db } from "@/server/db";
 import type { Permission } from "@/server/permissions";
 
 export class AuthError extends Error {
+  // guarded() in src/lib/action.ts recognises auth failures by name and returns { ok: false }
+  name = "AuthError";
   constructor(
     public code: "UNAUTHENTICATED" | "FORBIDDEN" | "NOT_FOUND",
     message?: string,

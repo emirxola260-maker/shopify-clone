@@ -2,7 +2,8 @@ import { execFileSync } from "node:child_process";
 import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { config as loadEnv } from "dotenv";
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type APIRequestContext, type Page } from "@playwright/test";
+import { APP_URL } from "./urls";
 
 /**
  * Orders › Fulfill items: a real order (placed through the order writer by
@@ -24,30 +25,51 @@ type MailFile = { to: string[]; subject: string; html: string; sentAt: string };
 
 /** Place an order in the demo store through the real order writer. */
 function createOrder(opts: { payment: "manual" | "paid"; lines: number; quantity: number }): PlacedOrder {
-  const out = execFileSync("pnpm", ["exec", "tsx", "--conditions=react-server", "scripts/create-test-order.ts", JSON.stringify({ handle: "demo", email: BUYER, ...opts })], {
-    cwd: ROOT,
-    encoding: "utf8",
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  return JSON.parse(out.trim().split("\n").filter(Boolean).at(-1)!) as PlacedOrder;
+  for (let attempt = 1; ; attempt++) {
+    try {
+      const out = execFileSync("pnpm", ["exec", "tsx", "--conditions=react-server", "scripts/create-test-order.ts", JSON.stringify({ handle: "demo", email: BUYER, ...opts })], {
+        cwd: ROOT,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      return JSON.parse(out.trim().split("\n").filter(Boolean).at(-1)!) as PlacedOrder;
+    } catch (e) {
+      // other runs order from the same demo catalog: the variant the fixture picked can sell out
+      // before its order commits. Retrying re-reads stock and picks a variant that's still available.
+      const stderr = String((e as { stderr?: unknown }).stderr ?? "");
+      if (attempt >= 5 || !stderr.includes("no longer available")) throw e;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 400 * attempt);
+    }
+  }
 }
 
-/** Test setup only: put every fulfillment order of an order on hold (a fraud hold staff would add). */
-function holdFulfillmentOrders(orderId: string, notes: string) {
+/** Test setup/inspection only: run a snippet against the database with `db` in scope; returns its last stdout line. */
+function withDb(snippet: string): string {
   const code = `import(${JSON.stringify(path.join(ROOT, "src/server/db.ts"))}).then(async ({ db }) => {
+    ${snippet}
+    await db.$disconnect();
+  });`;
+  const out = execFileSync("pnpm", ["exec", "tsx", "--conditions=react-server", "-e", code], { cwd: ROOT, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+  return out.trim().split("\n").filter(Boolean).at(-1) ?? "";
+}
+
+/** Put every fulfillment order of an order on hold (a fraud hold staff would add). */
+function holdFulfillmentOrders(orderId: string, notes: string) {
+  withDb(`
     const fos = await db.fulfillmentOrder.findMany({ where: { orderId: ${JSON.stringify(orderId)} } });
     for (const fo of fos) {
       await db.fulfillmentHold.create({ data: { storeId: fo.storeId, fulfillmentOrderId: fo.id, reason: "HIGH_RISK_OF_FRAUD", reasonNotes: ${JSON.stringify(notes)} } });
       await db.fulfillmentOrder.update({ where: { id: fo.id }, data: { status: "ON_HOLD" } });
-    }
-    await db.$disconnect();
-  });`;
-  execFileSync("pnpm", ["exec", "tsx", "--conditions=react-server", "-e", code], { cwd: ROOT, stdio: ["ignore", "pipe", "pipe"] });
+    }`);
 }
 
-/** Shipping confirmation emails (SHIPPING_CONFIRMATION) for an order, written since `since`. */
-function shippingEmails(orderName: string, since: number): MailFile[] {
-  const subject = `A shipment from order ${orderName} is on the way`;
+/** Turn an order's fulfillment orders into local pickup, as checkout does for a pickup rate. */
+function makePickup(orderId: string, methodName: string) {
+  withDb(`await db.fulfillmentOrder.updateMany({ where: { orderId: ${JSON.stringify(orderId)} }, data: { deliveryMethodType: "PICK_UP", deliveryMethodName: ${JSON.stringify(methodName)}, destinationId: null } });`);
+}
+
+/** Emails with this exact subject written since `since`. */
+function emailsWithSubject(subject: string, since: number): MailFile[] {
   let files: string[] = [];
   try {
     files = readdirSync(MAIL_DIR).filter((f) => f.endsWith(".json") && Number(f.split("-")[0]) >= since - 1000);
@@ -65,8 +87,19 @@ function shippingEmails(orderName: string, since: number): MailFile[] {
     .filter((m): m is MailFile => m?.subject === subject);
 }
 
+/** Shipping confirmation emails (SHIPPING_CONFIRMATION) for an order. */
+const shippingEmails = (orderName: string, since: number) => emailsWithSubject(`A shipment from order ${orderName} is on the way`, since);
+
+/** Drain the job queue the way Vercel Cron does. */
+async function runJobs(request: APIRequestContext) {
+  const secret = process.env.CRON_SECRET;
+  expect(secret, "CRON_SECRET in .env.local").toBeTruthy();
+  const res = await request.get(`${APP_URL}/api/cron/jobs`, { headers: { Authorization: `Bearer ${secret}` } });
+  expect(res.status()).toBe(200);
+}
+
 async function login(page: Page) {
-  await page.goto("/login");
+  await page.goto(`${APP_URL}/login`);
   await page.getByLabel("Email").fill(OWNER.email);
   await page.getByLabel("Password").fill(OWNER.password);
   await page.getByRole("button", { name: "Log in" }).click();
@@ -75,6 +108,15 @@ async function login(page: Page) {
 
 const visibleText = (page: Page, text: string, exact = false) => page.getByText(text, { exact }).filter({ visible: true }).first();
 
+/**
+ * Order page shows the order as fully fulfilled. Each fulfillment card is also headed
+ * "Fulfilled", so the partial badge disappearing is what proves the order status changed.
+ */
+async function expectOrderFulfilled(page: Page) {
+  await expect(visibleText(page, "Fulfilled", true)).toBeVisible();
+  await expect(page.getByText("Partially fulfilled", { exact: true }).filter({ visible: true })).toHaveCount(0);
+}
+
 test("fulfill items: partial with tracking, then the rest; order status, stale form, shipping emails", async ({ page, request }) => {
   test.setTimeout(240_000);
   const since = Date.now();
@@ -82,9 +124,11 @@ test("fulfill items: partial with tracking, then the rest; order status, stale f
   const firstTracking = `1ZE2E${run}A`;
   const secondTracking = `7788${since}`;
   const order = createOrder({ payment: "paid", lines: 2, quantity: 2 });
-  const orderUrl = `/store/demo/orders/${order.orderId}`;
-  const fulfillUrl = `${orderUrl}/fulfill`;
-  const onOrderPage = new RegExp(`${orderUrl}$`);
+  const orderPath = `/store/demo/orders/${order.orderId}`;
+  const fulfillPath = `${orderPath}/fulfill`;
+  const fulfillUrl = `${APP_URL}${fulfillPath}`;
+  const onOrderPage = new RegExp(`${orderPath}$`);
+  const onFulfillPage = new RegExp(`${fulfillPath}$`);
 
   await login(page);
 
@@ -119,11 +163,13 @@ test("fulfill items: partial with tracking, then the rest; order status, stale f
   await page.getByLabel("Tracking number", { exact: true }).fill(firstTracking);
   await page.getByLabel("Shipping carrier", { exact: true }).selectOption("UPS");
   await expect(visibleText(page, "Optional. Leave blank to link to the UPS tracking page.", true)).toBeVisible();
-  // an invalid tracking URL is reported next to the field and nothing is saved
-  await page.getByLabel("Tracking URL", { exact: true }).fill("not a url");
-  await fulfillButton.click();
-  await expect(visibleText(page, "Enter a valid URL, like https://example.com/track/123", true)).toBeVisible();
-  await expect(page).toHaveURL(new RegExp(`${fulfillUrl}$`));
+  // tracking URLs that aren't web addresses are reported next to the field and nothing is saved
+  for (const bad of ["not a url", "javascript:alert(1)"]) {
+    await page.getByLabel("Tracking URL", { exact: true }).fill(bad);
+    await fulfillButton.click();
+    await expect(visibleText(page, "Enter a valid URL starting with http:// or https://", true)).toBeVisible();
+    await expect(page).toHaveURL(onFulfillPage);
+  }
   await page.getByLabel("Tracking URL", { exact: true }).fill("");
   await fulfillButton.click();
 
@@ -144,7 +190,7 @@ test("fulfill items: partial with tracking, then the rest; order status, stale f
   await expect(visibleText(page, "1 of 2 already fulfilled or removed", true)).toBeVisible();
   await expect(page.getByLabel("Tracking number", { exact: true })).toHaveValue("");
 
-  // ── a second tab fulfills the rest first (FedEx, custom URL) ──
+  // ── a second tab fulfills the rest first (custom carrier and URL) ──
   const other = await page.context().newPage();
   await other.goto(fulfillUrl);
   await expect(other.getByRole("spinbutton", { name: /^Quantity to fulfill for / }).filter({ visible: true })).toHaveCount(2);
@@ -154,30 +200,27 @@ test("fulfill items: partial with tracking, then the rest; order status, stale f
   await other.getByLabel("Tracking URL", { exact: true }).fill(`https://track.example.com/${secondTracking}`);
   await other.getByRole("button", { name: "Fulfill items", exact: true }).click();
   await expect(other).toHaveURL(onOrderPage);
-  await expect(visibleText(other, "Fulfilled", true)).toBeVisible();
+  await expectOrderFulfilled(other);
   await expect(visibleText(other, secondTracking)).toBeVisible();
   await other.close();
 
   // ── the first tab is now stale: the service's error shows inline and nothing moves ──
   await fulfillButton.click();
   await expect(page.getByRole("alert").filter({ hasText: "left to fulfill" })).toBeVisible();
-  await expect(page).toHaveURL(new RegExp(`${fulfillUrl}$`));
+  await expect(page).toHaveURL(onFulfillPage);
   await page.reload();
   await expect(page.getByRole("heading", { name: "All items have been fulfilled" })).toBeVisible();
   await page.getByRole("link", { name: "Back to order" }).click();
   await expect(page).toHaveURL(onOrderPage);
-  await expect(visibleText(page, "Fulfilled", true)).toBeVisible();
+  await expectOrderFulfilled(page);
   await expect(visibleText(page, firstTracking)).toBeVisible();
   await expect(visibleText(page, secondTracking)).toBeVisible();
 
   // ── shipping confirmation emails (SHIPPING_CONFIRMATION), one per fulfillment ──
-  const secret = process.env.CRON_SECRET;
-  expect(secret, "CRON_SECRET in .env.local").toBeTruthy();
   await expect
     .poll(
       async () => {
-        const res = await request.get("/api/cron/jobs", { headers: { Authorization: `Bearer ${secret}` } });
-        expect(res.status()).toBe(200);
+        await runJobs(request);
         return shippingEmails(order.name, since).length;
       },
       { timeout: 60_000, intervals: [1_000, 2_000, 3_000] },
@@ -201,7 +244,7 @@ test("fulfill items: a held fulfillment shows the hold reason and can't be fulfi
   holdFulfillmentOrders(order.orderId, "Card flagged by the bank");
 
   await login(page);
-  await page.goto(`/store/demo/orders/${order.orderId}/fulfill`);
+  await page.goto(`${APP_URL}/store/demo/orders/${order.orderId}/fulfill`);
   await expect(page.getByRole("heading", { level: 1, name: "Fulfill items" })).toBeVisible();
   await expect(visibleText(page, "This fulfillment is on hold", true)).toBeVisible();
   await expect(visibleText(page, "Reason: High risk of fraud — Card flagged by the bank", true)).toBeVisible();
@@ -210,6 +253,45 @@ test("fulfill items: a held fulfillment shows the hold reason and can't be fulfi
   await expect(page.getByRole("button", { name: "Fulfill items", exact: true })).toBeDisabled();
 
   // an unknown fulfillment order id is a 404, not somebody else's items
-  await page.goto(`/store/demo/orders/${order.orderId}/fulfill?fo=00000000-0000-0000-0000-000000000000`);
+  await page.goto(`${APP_URL}/store/demo/orders/${order.orderId}/fulfill?fo=00000000-0000-0000-0000-000000000000`);
   await expect(page.getByText("This page could not be found.")).toBeVisible();
+});
+
+test("fulfill items: a pickup order is marked as ready for pickup, without tracking or a notification", async ({ page }) => {
+  test.setTimeout(120_000);
+  const order = createOrder({ payment: "paid", lines: 1, quantity: 1 });
+  makePickup(order.orderId, "In-store pickup");
+  const orderPath = `/store/demo/orders/${order.orderId}`;
+
+  await login(page);
+  await page.goto(`${APP_URL}${orderPath}/fulfill`);
+  await expect(page.getByRole("heading", { level: 1, name: "Fulfill items" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Pickup location" })).toBeVisible();
+  await expect(visibleText(page, "Pickup (In-store pickup)", true)).toBeVisible();
+  await expect(visibleText(page, "Ready for pickup at Shop location", true)).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Tracking information" })).toHaveCount(0);
+  await expect(page.getByLabel("Tracking number", { exact: true })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Fulfill items", exact: true })).toHaveCount(0);
+  await expect(visibleText(page, `We'll email ${BUYER} that the order is ready for pickup.`, true)).toBeVisible();
+
+  const notify = page.getByRole("checkbox", { name: "Send a notification to the customer" });
+  await notify.uncheck();
+  await expect(notify).not.toBeChecked();
+  await page.getByRole("button", { name: "Mark as ready for pickup", exact: true }).click();
+
+  await expect(page).toHaveURL(new RegExp(`${orderPath}$`));
+  await expect(visibleText(page, "Marked as ready for pickup", true)).toBeVisible(); // toast
+  await expect(visibleText(page, "Ready for pickup", true)).toBeVisible();
+  await page.reload();
+  await expect(visibleText(page, "Ready for pickup", true)).toBeVisible();
+
+  // saved as a pickup fulfillment with the notification off, so no pickup email was queued
+  const saved = JSON.parse(
+    withDb(`
+      const orderId = ${JSON.stringify(order.orderId)};
+      const f = await db.fulfillment.findMany({ where: { orderId }, select: { displayStatus: true, notifyCustomer: true, totalQuantity: true } });
+      const emails = await db.job.count({ where: { type: "SEND_EMAIL", AND: [{ payload: { path: ["orderId"], equals: orderId } }, { payload: { path: ["kind"], equals: "READY_FOR_PICKUP" } }] } });
+      console.log(JSON.stringify({ f, emails }));`),
+  ) as { f: { displayStatus: string; notifyCustomer: boolean; totalQuantity: number }[]; emails: number };
+  expect(saved).toEqual({ f: [{ displayStatus: "READY_FOR_PICKUP", notifyCustomer: false, totalQuantity: 1 }], emails: 0 });
 });

@@ -17,8 +17,8 @@ export async function releaseExpiredCheckoutReservations(now = new Date()) {
   return db.$transaction((tx) => releaseExpiredReservations(tx, now), { timeout: 60_000 });
 }
 
-export async function scheduleAbandonedCheckoutEmails(now = new Date()) {
-  const stores = await db.store.findMany({ where: { abandonedCheckoutEmailEnabled: true }, select: { id: true, abandonedCheckoutDelayMinutes: true } });
+export async function scheduleAbandonedCheckoutEmails(now = new Date(), opts: { storeId?: string } = {}) {
+  const stores = await db.store.findMany({ where: { abandonedCheckoutEmailEnabled: true, ...(opts.storeId ? { id: opts.storeId } : {}) }, select: { id: true, abandonedCheckoutDelayMinutes: true } });
   let queued = 0;
   for (const store of stores) {
     const cutoff = new Date(now.getTime() - store.abandonedCheckoutDelayMinutes * 60_000);

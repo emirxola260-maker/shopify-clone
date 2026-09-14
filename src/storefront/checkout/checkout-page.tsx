@@ -1,12 +1,11 @@
 "use client";
 
-import { useEffect, useMemo, useState, useTransition } from "react";
+import { useEffect, useRef, useState, useTransition } from "react";
 import { useRouter } from "next/navigation";
-import { loadStripe, type Stripe } from "@stripe/stripe-js";
-import { Elements, PaymentElement, useElements, useStripe } from "@stripe/react-stripe-js";
 import { ChevronDown, Lock, Package, Tag, Truck, X } from "lucide-react";
 import { formatMoney } from "@/lib/money";
 import { cn } from "@/lib/utils";
+import { findProvince, provinceLabel, provincesFor } from "@/lib/provinces";
 import type { CheckoutActionResult, CheckoutView } from "@/server/modules/checkout/types";
 import {
   applyDiscountCodeAction,
@@ -19,18 +18,51 @@ import {
   setDeliveryModeAction,
   setShippingAddressAction,
 } from "@/storefront/checkout-actions";
-
-const stripePromises = new Map<string, Promise<Stripe | null>>();
-const stripeFor = (key: string) => {
-  if (!stripePromises.has(key)) stripePromises.set(key, loadStripe(key));
-  return stripePromises.get(key)!;
-};
+import { CardPaymentForm } from "./card-payment";
 
 type Address = NonNullable<CheckoutView["shippingAddress"]>;
 const emptyAddress = (country: string): Address => ({ firstName: null, lastName: "", company: null, address1: "", address2: null, city: "", province: null, provinceCode: null, country: null, countryCode: country, zip: null, phone: null });
 
+/** The address the form edits: a saved state/province ("IL", "Illinois") is matched to the country's list. */
+function formAddress(saved: Address | null, defaultCountry: string): Address {
+  if (!saved) return emptyAddress(defaultCountry);
+  const match = findProvince(saved.countryCode, saved.provinceCode) ?? findProvince(saved.countryCode, saved.province);
+  return match ? { ...saved, provinceCode: match.code, province: match.name } : saved;
+}
+
+/** Consent to show: the cart's saved choice once it has an email, otherwise the store's default. */
+const consentFor = (v: CheckoutView) => v.settings.showMarketingOption && (v.email ? v.acceptsMarketing : v.settings.marketingConsentPrechecked);
+
+const blank = (v: string | null) => !v || !v.trim();
+
+/**
+ * What the server would reject in the address (same messages), plus the state/province the list
+ * requires, so every missing field is flagged at once instead of one round trip at a time.
+ */
+function addressErrors(a: Address, settings: CheckoutView["settings"]) {
+  const errors: Record<string, string[]> = {};
+  if (settings.nameRequirement === "FULL_NAME" && blank(a.firstName)) errors.firstName = ["Enter a first name"];
+  if (blank(a.lastName)) errors.lastName = ["Enter a last name"];
+  if (settings.company === "REQUIRED" && blank(a.company)) errors.company = ["Enter a company name"];
+  if (blank(a.address1)) errors.address1 = ["Enter an address"];
+  if (settings.address2 === "REQUIRED" && blank(a.address2)) errors.address2 = ["Enter an apartment, suite, etc."];
+  if (blank(a.city)) errors.city = ["Enter a city"];
+  const provinces = provincesFor(a.countryCode);
+  if (provinces && !provinces.some((p) => p.code === a.provinceCode)) errors.provinceCode = [`Select a ${provinceLabel(a.countryCode).toLowerCase()}`];
+  if (settings.phone === "REQUIRED" && blank(a.phone)) errors.phone = ["Enter a phone number"];
+  return errors;
+}
+
+const without = (errors: Record<string, string[]>, ...keys: string[]) => Object.fromEntries(Object.entries(errors).filter(([k]) => !keys.includes(k)));
+
+const ORDER_CHANGED = "Your order changed. Review the new total and pay again.";
+const CONNECTION_ERROR = "We couldn't reach the store. Check your connection and try again.";
+
 const inputClass =
   "h-12 w-full rounded-[var(--sf-radius)] border border-[color-mix(in_srgb,var(--sf-text)_22%,transparent)] bg-transparent px-3 text-[15px] outline-none focus:border-[var(--sf-text)] aria-[invalid=true]:border-[var(--sf-sale)]";
+
+/** A card payment for one version of the checkout (paymentKey): its client secret, or why it failed. */
+type CardState = { key: string; clientSecret: string | null; error: string | null };
 
 export function CheckoutPage({ storeId, base, initial, defaultCountry }: { storeId: string; base: string; initial: CheckoutView; defaultCountry: string }) {
   const router = useRouter();
@@ -39,18 +71,51 @@ export function CheckoutPage({ storeId, base, initial, defaultCountry }: { store
   const [error, setError] = useState<string | null>(null);
   const [fieldErrors, setFieldErrors] = useState<Record<string, string[]>>({});
   const [email, setEmail] = useState(initial.email ?? "");
-  const [marketing, setMarketing] = useState(initial.acceptsMarketing || initial.settings.marketingConsentPrechecked);
-  const [address, setAddress] = useState<Address>(initial.shippingAddress ?? emptyAddress(defaultCountry));
+  const [marketing, setMarketing] = useState(() => consentFor(initial));
+  const [address, setAddress] = useState<Address>(() => formAddress(initial.shippingAddress, defaultCountry));
   const [code, setCode] = useState("");
   const [methodId, setMethodId] = useState(initial.paymentMethods[0]?.id ?? "");
-  const [clientSecret, setClientSecret] = useState<string | null>(null);
+  const [card, setCard] = useState<CardState | null>(null);
+  // Bumped after every successful checkout change: the server cancels the open intent on each one,
+  // even when nothing that is charged changed (same address saved again, a quantity changed and back).
+  const [cardEpoch, setCardEpoch] = useState(0);
   const [summaryOpen, setSummaryOpen] = useState(false);
-  const money = (n: number) => formatMoney(n, view.currencyCode);
+  const columnRef = useRef<HTMLDivElement>(null);
+  const [focusInvalid, setFocusInvalid] = useState(0);
 
+  // Next keeps this page mounted between visits (and across router.refresh()), so a fresh server view
+  // replaces everything that was derived from the previous one. A message queued before our own
+  // refresh (see orderChanged) survives it.
+  const [synced, setSynced] = useState(initial);
+  const [noticeAfterRefresh, setNoticeAfterRefresh] = useState<string | null>(null);
+  if (initial !== synced) {
+    setSynced(initial);
+    setView(initial);
+    setEmail(initial.email ?? "");
+    setMarketing(consentFor(initial));
+    setAddress(formAddress(initial.shippingAddress, defaultCountry));
+    setMethodId((id) => (initial.paymentMethods.some((m) => m.id === id) ? id : (initial.paymentMethods[0]?.id ?? "")));
+    setError(noticeAfterRefresh);
+    setNoticeAfterRefresh(null);
+    setFieldErrors({});
+    setCardEpoch((n) => n + 1);
+  }
+
+  // keyboard and screen-reader users land on the first field that needs fixing
+  useEffect(() => {
+    if (focusInvalid) columnRef.current?.querySelector<HTMLElement>("[aria-invalid='true']")?.focus();
+  }, [focusInvalid]);
+
+  const money = (n: number) => formatMoney(n, view.currencyCode);
   const method = view.paymentMethods.find((m) => m.id === methodId) ?? view.paymentMethods[0];
   const addressSaved = Boolean(view.shippingAddress);
+  const pickupMode = view.deliveryMode === "PICKUP";
   const deliveryReady = !view.requiresShipping || (view.selectedDeliveryHandle != null && !view.unshippable);
-  const readyToPay = Boolean(view.email) && (view.deliveryMode === "PICKUP" || !view.requiresShipping || addressSaved) && deliveryReady && view.problems.length === 0;
+  const readyToPay = Boolean(view.email) && (pickupMode || !view.requiresShipping || addressSaved) && deliveryReady && view.problems.length === 0;
+  const typedEmail = email.trim();
+  /** The contact fields differ from what the cart has saved. */
+  const contactDirty = typedEmail.toLowerCase() !== (view.email ?? "") || marketing !== view.acceptsMarketing;
+  const provinces = provincesFor(address.countryCode);
 
   /** Apply an action result: keep the new view, surface errors. */
   const apply = <T,>(res: CheckoutActionResult<T>) => {
@@ -65,45 +130,130 @@ export function CheckoutPage({ storeId, base, initial, defaultCountry }: { store
     return true;
   };
 
-  // card payments: create or refresh the PaymentIntent whenever the total changes
-  const cardSelected = method?.kind === "STRIPE" && Boolean(view.stripePublishableKey);
-  useEffect(() => {
-    if (!cardSelected || !readyToPay) return;
-    let cancelled = false;
-    beginCardPaymentAction(storeId).then((res) => {
-      if (cancelled) return;
-      if (res.ok && res.data && typeof res.data === "object" && "clientSecret" in res.data) setClientSecret((res.data as { clientSecret: string }).clientSecret);
-      else if (!res.ok) setError(res.error);
+  /** Apply the result of a checkout change; a successful one retired the open card payment on the server. */
+  const change = <T,>(res: CheckoutActionResult<T>) => {
+    const ok = apply(res);
+    if (ok) setCardEpoch((n) => n + 1);
+    return ok;
+  };
+
+  /** A change the buyer submitted (not a blur): rejected fields also take the focus. */
+  const submitted = <T,>(res: CheckoutActionResult<T>) => {
+    const ok = change(res);
+    if (!res.ok && res.fieldErrors) setFocusInvalid((n) => n + 1);
+    return ok;
+  };
+
+  /**
+   * Run checkout work in a transition; a request that fails outright shows a message instead of an
+   * error page. The server may still have made the change, so an open card payment is renewed too.
+   */
+  const act = (work: () => Promise<unknown>) =>
+    start(async () => {
+      try {
+        await work();
+      } catch {
+        setError(CONNECTION_ERROR);
+        setCardEpoch((n) => n + 1);
+      }
     });
+
+  // Card payments: every change to what would be charged gives the view a new paymentKey, and every
+  // checkout change bumps cardEpoch (the server cancels the open intent on each), so a fresh intent is
+  // requested for each version of the checkout. The intent is created for the cart as the server has
+  // it: its view comes back with it, so the amount on the button is always the amount of the intent.
+  const cardSelected = method?.kind === "STRIPE" && Boolean(view.stripePublishableKey);
+  const paymentKey = view.paymentKey;
+  const currentCard = card?.key === `${paymentKey}#${cardEpoch}` ? card : null;
+  const needsCard = cardSelected && readyToPay && !currentCard;
+  useEffect(() => {
+    if (!needsCard) return;
+    let cancelled = false;
+    beginCardPaymentAction(storeId)
+      .then((res) => {
+        if (cancelled) return;
+        if (res.view) setView(res.view);
+        const key = `${res.view?.paymentKey ?? paymentKey}#${cardEpoch}`;
+        if (res.ok && res.data) setCard({ key, clientSecret: res.data.clientSecret, error: null });
+        else setCard({ key, clientSecret: null, error: res.ok ? "Card payments aren't available right now" : res.error });
+      })
+      .catch(() => {
+        if (!cancelled) setCard({ key: `${paymentKey}#${cardEpoch}`, clientSecret: null, error: "We couldn't load the payment form. Check your connection and try again." });
+      });
     return () => {
       cancelled = true;
     };
-  }, [cardSelected, readyToPay, view.totals.total, storeId]);
+  }, [needsCard, paymentKey, cardEpoch, storeId]);
 
   const saveContact = () => {
-    if (!email || email === view.email) return;
-    start(async () => void apply(await setContactAction(storeId, { email, acceptsMarketing: marketing })));
+    if (!typedEmail || !contactDirty) return;
+    act(async () => void change(await setContactAction(storeId, { email: typedEmail, acceptsMarketing: marketing })));
   };
 
-  const saveAddress = () =>
-    start(async () => {
-      if (email && email !== view.email) apply(await setContactAction(storeId, { email, acceptsMarketing: marketing }));
-      apply(await setShippingAddressAction(storeId, address));
+  const changeMarketing = (next: boolean) => {
+    setMarketing(next);
+    if (typedEmail) act(async () => void change(await setContactAction(storeId, { email: typedEmail, acceptsMarketing: next })));
+  };
+
+  const saveAddress = () => {
+    if (pending) return;
+    const invalid = addressErrors(address, view.settings);
+    if (Object.keys(invalid).length) {
+      setError(null);
+      setFieldErrors(invalid);
+      setFocusInvalid((n) => n + 1);
+      return;
+    }
+    act(async () => {
+      if (typedEmail && contactDirty && !submitted(await setContactAction(storeId, { email: typedEmail, acceptsMarketing: marketing }))) return;
+      submitted(await setShippingAddressAction(storeId, address));
     });
+  };
 
   const completeManual = () =>
-    start(async () => {
-      if (email !== view.email) {
-        const ok = apply(await setContactAction(storeId, { email, acceptsMarketing: marketing }));
-        if (!ok) return;
+    act(async () => {
+      // the order is placed only at the price shown: the key comes from the latest view we rendered
+      let paymentKey = view.paymentKey;
+      if (contactDirty) {
+        const saved = await setContactAction(storeId, { email: typedEmail, acceptsMarketing: marketing });
+        if (!submitted(saved)) return;
+        paymentKey = saved.view?.paymentKey ?? paymentKey;
       }
-      const res = await completeManualAction(storeId, method!.id);
+      const res = await completeManualAction(storeId, method!.id, paymentKey);
       if (!apply(res) || !res.ok) return;
-      const token = (res.data as { orderToken?: string } | undefined)?.orderToken;
-      if (token) router.replace(`${base}/orders/${token}`);
+      if (res.data?.orderToken) router.replace(`${base}/orders/${res.data.orderToken}`);
     });
 
-  const field = (name: keyof Address, label: string, opts: { required?: boolean; autoComplete?: string; className?: string } = {}) => (
+  const processingUrl = (paymentIntentId: string) => `${base}/checkout/processing?payment_intent=${encodeURIComponent(paymentIntentId)}`;
+
+  /** Place the order from a confirmed card payment; true when the page navigates away. */
+  const finalizeCard = async (paymentIntentId: string) => {
+    let res: Awaited<ReturnType<typeof finalizeCardPaymentAction>>;
+    try {
+      res = await finalizeCardPaymentAction(storeId, paymentIntentId);
+    } catch {
+      // the payment went through but we couldn't hear back: the processing page keeps checking
+      router.replace(processingUrl(paymentIntentId));
+      return true;
+    }
+    if (!apply(res) || !res.ok) {
+      // pay again through whatever intent the server now has for this checkout
+      setCardEpoch((n) => n + 1);
+      return false;
+    }
+    router.replace(res.data?.orderToken ? `${base}/orders/${res.data.orderToken}` : processingUrl(paymentIntentId));
+    return true;
+  };
+
+  /** The intent was cancelled because the checkout changed: re-render from the server's current view. */
+  const orderChanged = () => {
+    setCard(null);
+    setError(ORDER_CHANGED);
+    setNoticeAfterRefresh(ORDER_CHANGED);
+    router.refresh();
+  };
+
+  const field = (name: keyof Address, label: string, opts: { required?: boolean; autoComplete?: string; className?: string; maxLength?: number } = {}) => (
     <label className={cn("block", opts.className)}>
       <span className="sr-only">{label}</span>
       <input
@@ -112,12 +262,70 @@ export function CheckoutPage({ storeId, base, initial, defaultCountry }: { store
         aria-label={label}
         aria-invalid={Boolean(fieldErrors[name])}
         autoComplete={opts.autoComplete}
+        maxLength={opts.maxLength}
         value={(address[name] as string | null) ?? ""}
         onChange={(e) => setAddress((a) => ({ ...a, [name]: e.target.value }))}
       />
       {fieldErrors[name] && <span className="mt-1 block text-xs text-[var(--sf-sale)]">{fieldErrors[name][0]}</span>}
     </label>
   );
+
+  const provinceField = () => {
+    const label = provinceLabel(address.countryCode);
+    if (!provinces) {
+      // free-text region: no code to match taxes or zones against
+      return (
+        <label className="block">
+          <span className="sr-only">{label}</span>
+          <input
+            className={inputClass}
+            placeholder={`${label} (optional)`}
+            aria-label={label}
+            aria-invalid={Boolean(fieldErrors.province)}
+            autoComplete="address-level1"
+            maxLength={100}
+            value={address.province ?? address.provinceCode ?? ""}
+            onChange={(e) => setAddress((a) => ({ ...a, province: e.target.value, provinceCode: null }))}
+          />
+          {fieldErrors.province && <span className="mt-1 block text-xs text-[var(--sf-sale)]">{fieldErrors.province[0]}</span>}
+        </label>
+      );
+    }
+    // an older address saved with a value that isn't on the list still shows until it's changed
+    const unlisted = address.provinceCode && !provinces.some((p) => p.code === address.provinceCode) ? address.provinceCode : null;
+    return (
+      <label className="block">
+        <span className="sr-only">{label}</span>
+        <select
+          className={cn(inputClass, !address.provinceCode && "text-[color-mix(in_srgb,var(--sf-text)_55%,transparent)]")}
+          aria-label={label}
+          aria-required="true"
+          required
+          aria-invalid={Boolean(fieldErrors.provinceCode)}
+          autoComplete="address-level1"
+          value={address.provinceCode ?? ""}
+          onChange={(e) => {
+            const picked = provinces.find((p) => p.code === e.target.value) ?? null;
+            setAddress((a) => ({ ...a, provinceCode: picked?.code ?? null, province: picked?.name ?? null }));
+            setFieldErrors((errors) => without(errors, "provinceCode"));
+          }}
+        >
+          <option value="" disabled>
+            {label}
+          </option>
+          {unlisted && <option value={unlisted}>{address.province ?? unlisted}</option>}
+          {provinces.map((p) => (
+            <option key={p.code} value={p.code} className="text-[var(--sf-text)]">
+              {p.name}
+            </option>
+          ))}
+        </select>
+        {fieldErrors.provinceCode && <span className="mt-1 block text-xs text-[var(--sf-sale)]">{fieldErrors.provinceCode[0]}</span>}
+      </label>
+    );
+  };
+
+  const pickupOptions = view.deliveryOptions.filter((o) => o.type === "PICK_UP");
 
   const summary = (
     <div className="space-y-5">
@@ -127,7 +335,10 @@ export function CheckoutPage({ storeId, base, initial, defaultCountry }: { store
             <span className="relative size-16 shrink-0 rounded-[calc(var(--sf-radius)*0.8)] border border-[color-mix(in_srgb,var(--sf-text)_12%,transparent)] bg-white">
               {/* eslint-disable-next-line @next/next/no-img-element */}
               {l.imageUrl && <img src={l.imageUrl} alt="" className="h-full w-full rounded-[calc(var(--sf-radius)*0.8)] object-cover" />}
-              <span className="absolute -right-2 -top-2 grid size-5 place-items-center rounded-full bg-[color-mix(in_srgb,var(--sf-text)_65%,transparent)] text-[11px] text-white">{l.quantity}</span>
+              <span className="absolute -right-2 -top-2 grid size-5 place-items-center rounded-full bg-[color-mix(in_srgb,var(--sf-text)_65%,transparent)] text-[11px] text-white">
+                <span className="sr-only">Quantity: </span>
+                {l.quantity}
+              </span>
             </span>
             <span className="flex-1">
               {l.title}
@@ -145,9 +356,9 @@ export function CheckoutPage({ storeId, base, initial, defaultCountry }: { store
         className="flex gap-2"
         onSubmit={(e) => {
           e.preventDefault();
-          if (!code.trim()) return;
-          start(async () => {
-            if (apply(await applyDiscountCodeAction(storeId, code))) setCode("");
+          if (!code.trim() || pending) return;
+          act(async () => {
+            if (change(await applyDiscountCodeAction(storeId, code))) setCode("");
           });
         }}
       >
@@ -163,7 +374,7 @@ export function CheckoutPage({ storeId, base, initial, defaultCountry }: { store
               <Tag className="size-3" />
               {d.code}
               {!d.applicable && d.reason && <span className="opacity-80">· {d.reason}</span>}
-              <button type="button" aria-label={`Remove ${d.code}`} onClick={() => start(async () => void apply(await removeDiscountCodeAction(storeId, d.code)))}>
+              <button type="button" aria-label={`Remove ${d.code}`} onClick={() => act(async () => void change(await removeDiscountCodeAction(storeId, d.code)))}>
                 <X className="size-3" />
               </button>
             </li>
@@ -180,8 +391,16 @@ export function CheckoutPage({ storeId, base, initial, defaultCountry }: { store
         ))}
         {view.requiresShipping && (
           <div className="flex justify-between">
-            <dt>{view.deliveryMode === "PICKUP" ? "Pickup" : "Shipping"}</dt>
-            <dd>{view.totals.shipping == null ? <span className="opacity-60">Enter shipping address</span> : view.totals.shipping === 0 ? "Free" : money(view.totals.shipping)}</dd>
+            <dt>{pickupMode ? "Pickup" : "Shipping"}</dt>
+            <dd>
+              {view.totals.shipping == null ? (
+                <span className="opacity-60">{pickupMode ? "Choose a pickup location" : "Enter shipping address"}</span>
+              ) : view.totals.shipping === 0 ? (
+                "Free"
+              ) : (
+                money(view.totals.shipping)
+              )}
+            </dd>
           </div>
         )}
         {!view.taxesIncluded && (
@@ -209,7 +428,7 @@ export function CheckoutPage({ storeId, base, initial, defaultCountry }: { store
       </button>
       {summaryOpen && <div className="border-b border-[color-mix(in_srgb,var(--sf-text)_10%,transparent)] bg-[var(--sf-muted)] p-5 lg:hidden">{summary}</div>}
 
-      <div className={cn("space-y-8 px-5 py-8 lg:pr-12", pending && "opacity-80")}>
+      <div ref={columnRef} className={cn("space-y-8 px-5 py-8 lg:pr-12", pending && "opacity-80")}>
         {view.problems.length > 0 && (
           <div role="alert" className="rounded-[var(--sf-radius)] border border-[var(--sf-sale)] p-4 text-sm text-[var(--sf-sale)]">
             {view.problems.map((p) => (
@@ -228,7 +447,7 @@ export function CheckoutPage({ storeId, base, initial, defaultCountry }: { store
           </label>
           {view.settings.showMarketingOption && (
             <label className="flex items-center gap-2 text-sm">
-              <input type="checkbox" checked={marketing} onChange={(e) => setMarketing(e.target.checked)} /> Email me with news and offers
+              <input type="checkbox" checked={marketing} onChange={(e) => changeMarketing(e.target.checked)} /> Email me with news and offers
             </label>
           )}
         </section>
@@ -236,27 +455,50 @@ export function CheckoutPage({ storeId, base, initial, defaultCountry }: { store
         {view.requiresShipping && (
           <section aria-labelledby="delivery-h" className="space-y-3">
             <h2 id="delivery-h" className="text-xl font-semibold">Delivery</h2>
-            {view.pickupAvailable && (
+            {(view.pickupAvailable || pickupMode) && (
               <div role="radiogroup" aria-label="Delivery method" className="grid grid-cols-2 overflow-hidden rounded-[var(--sf-radius)] border border-[color-mix(in_srgb,var(--sf-text)_22%,transparent)]">
-                {(["SHIP", "PICKUP"] as const).map((mode) => (
-                  <button
-                    key={mode}
-                    type="button"
-                    role="radio"
-                    aria-checked={view.deliveryMode === mode}
-                    onClick={() => start(async () => void apply(await setDeliveryModeAction(storeId, mode)))}
-                    className={cn("flex items-center justify-center gap-2 py-3 text-sm", view.deliveryMode === mode && "bg-[var(--sf-muted)] font-medium")}
-                  >
-                    {mode === "SHIP" ? <Truck className="size-4" /> : <Package className="size-4" />} {mode === "SHIP" ? "Ship" : "Pick up"}
-                  </button>
-                ))}
+                {(["SHIP", "PICKUP"] as const).map((mode) => {
+                  const unavailable = mode === "PICKUP" && !view.pickupAvailable;
+                  return (
+                    <button
+                      key={mode}
+                      type="button"
+                      role="radio"
+                      aria-checked={view.deliveryMode === mode}
+                      disabled={unavailable}
+                      title={unavailable ? "Pickup isn't available for the items in your cart" : undefined}
+                      onClick={() => !pending && view.deliveryMode !== mode && act(async () => void change(await setDeliveryModeAction(storeId, mode)))}
+                      className={cn("flex items-center justify-center gap-2 py-3 text-sm disabled:cursor-not-allowed disabled:opacity-40", view.deliveryMode === mode && "bg-[var(--sf-muted)] font-medium")}
+                    >
+                      {mode === "SHIP" ? <Truck className="size-4" /> : <Package className="size-4" />} {mode === "SHIP" ? "Ship" : "Pick up"}
+                    </button>
+                  );
+                })}
               </div>
             )}
             {view.deliveryMode === "SHIP" && (
-              <div className="grid grid-cols-2 gap-3">
+              <form
+                noValidate
+                className="grid grid-cols-2 gap-3"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  saveAddress();
+                }}
+              >
                 <label className="col-span-2 block">
                   <span className="sr-only">Country/Region</span>
-                  <select className={inputClass} aria-label="Country/Region" autoComplete="country" value={address.countryCode} onChange={(e) => setAddress((a) => ({ ...a, countryCode: e.target.value }))}>
+                  <select
+                    className={inputClass}
+                    aria-label="Country/Region"
+                    autoComplete="country"
+                    value={address.countryCode}
+                    onChange={(e) => {
+                      const countryCode = e.target.value;
+                      // a state or region belongs to its country, and so does the message about it
+                      setAddress((a) => (a.countryCode === countryCode ? a : { ...a, countryCode, province: null, provinceCode: null }));
+                      setFieldErrors((errors) => without(errors, "province", "provinceCode"));
+                    }}
+                  >
                     {view.countries.map((c) => (
                       <option key={c.code} value={c.code}>{c.name}</option>
                     ))}
@@ -268,27 +510,29 @@ export function CheckoutPage({ storeId, base, initial, defaultCountry }: { store
                 {field("address1", "Address", { autoComplete: "address-line1", className: "col-span-2" })}
                 {view.settings.address2 !== "HIDDEN" && field("address2", "Apartment, suite, etc.", { required: view.settings.address2 === "REQUIRED", autoComplete: "address-line2", className: "col-span-2" })}
                 {field("city", "City", { autoComplete: "address-level2" })}
-                {field("zip", "Postal code", { autoComplete: "postal-code" })}
-                {field("provinceCode", "State / province", { required: false, autoComplete: "address-level1" })}
-                {view.settings.phone !== "HIDDEN" && field("phone", "Phone", { required: view.settings.phone === "REQUIRED", autoComplete: "tel" })}
-                <button type="button" onClick={saveAddress} disabled={pending} className="sf-button col-span-2">
+                {provinceField()}
+                {field("zip", "Postal code", { autoComplete: "postal-code", maxLength: 20 })}
+                {view.settings.phone !== "HIDDEN" && field("phone", "Phone", { required: view.settings.phone === "REQUIRED", autoComplete: "tel", maxLength: 30 })}
+                <button type="submit" disabled={pending} className="sf-button col-span-2">
                   {addressSaved ? "Update address" : "Continue to shipping"}
                 </button>
-              </div>
+              </form>
             )}
           </section>
         )}
 
-        {view.requiresShipping && (view.deliveryMode === "PICKUP" || addressSaved) && (
+        {view.requiresShipping && (pickupMode || addressSaved) && (
           <section aria-labelledby="method-h" className="space-y-3">
-            <h2 id="method-h" className="text-xl font-semibold">{view.deliveryMode === "PICKUP" ? "Pickup location" : "Shipping method"}</h2>
-            {view.unshippable ? (
+            <h2 id="method-h" className="text-xl font-semibold">{pickupMode ? "Pickup location" : "Shipping method"}</h2>
+            {pickupMode && pickupOptions.length === 0 ? (
+              <p className="rounded-[var(--sf-radius)] bg-[var(--sf-muted)] p-4 text-sm">No pickup location has everything in your cart. Choose Ship to have your order delivered.</p>
+            ) : view.unshippable ? (
               <p className="rounded-[var(--sf-radius)] bg-[var(--sf-muted)] p-4 text-sm">We don&apos;t ship to this address yet. Try a different address.</p>
             ) : (
-              <div role="radiogroup" aria-label="Shipping method" className="divide-y divide-[color-mix(in_srgb,var(--sf-text)_12%,transparent)] overflow-hidden rounded-[var(--sf-radius)] border border-[color-mix(in_srgb,var(--sf-text)_22%,transparent)]">
+              <div role="radiogroup" aria-label={pickupMode ? "Pickup location" : "Shipping method"} className="divide-y divide-[color-mix(in_srgb,var(--sf-text)_12%,transparent)] overflow-hidden rounded-[var(--sf-radius)] border border-[color-mix(in_srgb,var(--sf-text)_22%,transparent)]">
                 {view.deliveryOptions.map((o) => (
                   <label key={o.handle} className={cn("flex cursor-pointer items-center gap-3 px-4 py-3 text-sm", view.selectedDeliveryHandle === o.handle && "bg-[var(--sf-muted)]")}>
-                    <input type="radio" name="delivery" checked={view.selectedDeliveryHandle === o.handle} onChange={() => start(async () => void apply(await selectDeliveryAction(storeId, o.handle)))} />
+                    <input type="radio" name="delivery" checked={view.selectedDeliveryHandle === o.handle} onChange={() => act(async () => void change(await selectDeliveryAction(storeId, o.handle)))} />
                     <span className="flex-1">
                       {o.title}
                       {o.description && <span className="block text-xs opacity-60">{o.description}</span>}
@@ -310,31 +554,37 @@ export function CheckoutPage({ storeId, base, initial, defaultCountry }: { store
             <div role="radiogroup" aria-label="Payment method" className="divide-y divide-[color-mix(in_srgb,var(--sf-text)_12%,transparent)] overflow-hidden rounded-[var(--sf-radius)] border border-[color-mix(in_srgb,var(--sf-text)_22%,transparent)]">
               {view.paymentMethods.map((m) => (
                 <div key={m.id}>
-                  <label className={cn("flex cursor-pointer items-center gap-3 px-4 py-3 text-sm", methodId === m.id && "bg-[var(--sf-muted)]")}>
-                    <input type="radio" name="payment" checked={methodId === m.id} onChange={() => setMethodId(m.id)} />
+                  <label className={cn("flex cursor-pointer items-center gap-3 px-4 py-3 text-sm", method?.id === m.id && "bg-[var(--sf-muted)]")}>
+                    <input type="radio" name="payment" checked={method?.id === m.id} onChange={() => setMethodId(m.id)} />
                     {m.name}
                   </label>
-                  {methodId === m.id && m.kind === "MANUAL" && m.details && <p className="whitespace-pre-line px-4 pb-4 text-sm opacity-75">{m.details}</p>}
-                  {methodId === m.id && m.kind === "STRIPE" && (
+                  {method?.id === m.id && m.kind === "MANUAL" && m.details && <p className="whitespace-pre-line px-4 pb-4 text-sm opacity-75">{m.details}</p>}
+                  {method?.id === m.id && m.kind === "STRIPE" && (
                     <div className="px-4 pb-4">
-                      {!readyToPay ? (
+                      {!view.stripePublishableKey ? (
+                        <p className="text-sm opacity-60">Card payments aren&apos;t available right now.</p>
+                      ) : !readyToPay ? (
                         <p className="text-sm opacity-60">Complete your contact and delivery details to pay by card.</p>
-                      ) : clientSecret && view.stripePublishableKey ? (
-                        <Elements stripe={stripeFor(view.stripePublishableKey)} options={{ clientSecret, appearance: { theme: "stripe" } }}>
-                          <CardPayment
-                            base={base}
-                            total={money(view.totals.total)}
-                            onError={setError}
-                            onFinalize={async (paymentIntentId) => {
-                              const res = await finalizeCardPaymentAction(storeId, paymentIntentId);
-                              if (!apply(res) || !res.ok) return;
-                              const token = (res.data as { orderToken?: string } | undefined)?.orderToken;
-                              if (token) router.replace(`${base}/orders/${token}`);
-                            }}
-                          />
-                        </Elements>
+                      ) : currentCard?.clientSecret ? (
+                        <CardPaymentForm
+                          publishableKey={view.stripePublishableKey}
+                          clientSecret={currentCard.clientSecret}
+                          base={base}
+                          total={money(view.totals.total)}
+                          disabled={pending}
+                          onError={setError}
+                          onOrderChanged={orderChanged}
+                          onFinalize={finalizeCard}
+                        />
+                      ) : currentCard?.error ? (
+                        <div className="space-y-2 text-sm">
+                          <p className="text-[var(--sf-sale)]">{currentCard.error}</p>
+                          <button type="button" onClick={() => setCard(null)} className="underline underline-offset-4">
+                            Try again
+                          </button>
+                        </div>
                       ) : (
-                        <p className="text-sm opacity-60">Loading secure payment form…</p>
+                        <p className="text-sm opacity-60" role="status">Loading secure payment form…</p>
                       )}
                     </div>
                   )}
@@ -356,42 +606,9 @@ export function CheckoutPage({ storeId, base, initial, defaultCountry }: { store
         <a href={`${base}/cart`} className="block text-center text-sm underline underline-offset-4 opacity-70">Return to cart</a>
       </div>
 
-      <aside className="hidden border-l border-[color-mix(in_srgb,var(--sf-text)_10%,transparent)] bg-[var(--sf-muted)] px-8 py-8 lg:block">
+      <aside aria-label="Order summary" className="hidden border-l border-[color-mix(in_srgb,var(--sf-text)_10%,transparent)] bg-[var(--sf-muted)] px-8 py-8 lg:block">
         <div className="sticky top-8">{summary}</div>
       </aside>
-    </div>
-  );
-}
-
-/** Stripe Payment Element + "Pay now". Redirect-based methods come back via /checkout/processing. */
-function CardPayment({ base, total, onError, onFinalize }: { base: string; total: string; onError: (m: string | null) => void; onFinalize: (paymentIntentId: string) => Promise<void> }) {
-  const stripe = useStripe();
-  const elements = useElements();
-  const [busy, setBusy] = useState(false);
-  const returnUrl = useMemo(() => (typeof window === "undefined" ? "" : `${window.location.origin}${base}/checkout/processing`), [base]);
-  return (
-    <div className="space-y-4">
-      <PaymentElement options={{ layout: "tabs" }} />
-      <button
-        type="button"
-        disabled={!stripe || !elements || busy}
-        className="sf-button h-14 w-full text-base disabled:opacity-50"
-        onClick={async () => {
-          if (!stripe || !elements) return;
-          setBusy(true);
-          onError(null);
-          const { error, paymentIntent } = await stripe.confirmPayment({ elements, confirmParams: { return_url: returnUrl }, redirect: "if_required" });
-          if (error) {
-            onError(error.message ?? "Your payment could not be processed");
-            setBusy(false);
-            return;
-          }
-          if (paymentIntent) await onFinalize(paymentIntent.id);
-          setBusy(false);
-        }}
-      >
-        {busy ? "Processing…" : `Pay now · ${total}`}
-      </button>
     </div>
   );
 }

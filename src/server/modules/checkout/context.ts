@@ -6,7 +6,7 @@ import type { DeliveryProfileInput } from "@/lib/commerce/shipping";
 import type { TaxOverrideInput, TaxRateInput } from "@/lib/commerce/tax";
 import type { RoutingLocation, StockLevel } from "@/lib/commerce/routing";
 import type { AddressInput } from "@/server/modules/orders/core";
-import { readCheckoutSettings } from "@/app/(platform)/store/[handle]/settings/checkout/settings-schema";
+import { readCheckoutSettings } from "@/lib/schemas/checkout-settings";
 
 type Client = Prisma.TransactionClient | typeof db;
 

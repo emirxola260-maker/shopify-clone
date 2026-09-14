@@ -17,6 +17,7 @@ async function main() {
   const args = JSON.parse(process.argv[2] ?? "{}") as Args;
   const { db } = await import("../src/server/db");
   const { placeOrder } = await import("../src/server/modules/orders/place");
+  const { setAvailable } = await import("../src/server/modules/inventory");
   const handle = args.handle ?? "demo";
   const quantity = args.quantity ?? 1;
   const org = await db.organization.findUnique({ where: { slug: handle }, select: { id: true } });
@@ -40,8 +41,13 @@ async function main() {
   const shipping = args.shipping === false ? null : { title: "Standard", code: "standard", handle: null, deliveryMethodType: "SHIPPING" as const, pickupLocationId: null, originalPrice: 500, discountedPrice: 500 };
 
   const placed = await db.$transaction(
-    (tx) =>
-      placeOrder(tx, {
+    async (tx) => {
+      // test runs keep committing demo stock: top it up so parallel runs never fight over the last unit
+      for (const v of variants) {
+        const [top] = await tx.inventoryLevel.findMany({ where: { inventoryItemId: v.inventoryItemId }, orderBy: { available: "desc" }, take: 1 });
+        if (top && top.available < 50) await setAvailable(tx, { storeId: store.id, inventoryItemId: v.inventoryItemId, locationId: top.locationId, available: 100 });
+      }
+      return placeOrder(tx, {
         storeId: store.id,
         currencyCode: store.currencyCode,
         taxesIncluded: store.taxesIncluded,
@@ -77,7 +83,8 @@ async function main() {
         payment: args.payment === "paid" ? { kind: "paid", gatewayName: "Manual" } : { kind: "manual", providerId: null, gatewayName: "Cash on Delivery (COD)" },
         sourceName: "web",
         paymentTaken: false,
-      }),
+      });
+    },
     { timeout: 60_000 },
   );
   process.stdout.write(`${JSON.stringify(placed)}\n`);

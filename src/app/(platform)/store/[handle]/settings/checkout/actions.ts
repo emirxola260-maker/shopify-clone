@@ -8,16 +8,14 @@ import { fail, guarded, parseInput, UserError, type ActionResult } from "@/lib/a
 import { checkoutSettingsFormSchema, LEGACY_CHECKOUT_SETTING_KEYS, type CheckoutSettings } from "./settings-schema";
 
 /**
- * requireStore with settings write access. guarded() only turns errors named "AuthError" or
- * "UserError" into a failed result, and requireStore's AuthError is named "Error", so an ended
- * session or a removed permission would reach the client as a thrown server error. Re-throw it
- * as a UserError so the form can show the reason and keep the unsaved edits.
+ * requireStore with settings write access. guarded() already turns an AuthError into
+ * { ok: false }; an ended session gets a message that says what to do instead of "UNAUTHENTICATED".
  */
 async function requireSettingsWriter(handle: string) {
   try {
     return await requireStore(handle, { settings: ["write"] });
   } catch (e) {
-    if (e instanceof AuthError) throw new UserError(e.code === "UNAUTHENTICATED" ? "Your session has ended. Log in again to save your changes." : e.message);
+    if (e instanceof AuthError && e.code === "UNAUTHENTICATED") throw new UserError("Your session has ended. Log in again to save your changes.");
     throw e;
   }
 }

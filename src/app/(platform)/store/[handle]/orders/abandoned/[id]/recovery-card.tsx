@@ -1,13 +1,13 @@
 "use client";
 
-import { useRouter } from "next/navigation";
-import { useRef, useState, useTransition } from "react";
+import { useRef, useState } from "react";
 import { Check, Copy, Mail } from "lucide-react";
 import { toast } from "sonner";
 import { Card } from "@/components/admin/page";
-import { StatusBadge } from "@/components/admin/fields";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { Badge } from "../../_lib/status-badges";
+import { useOrderAction } from "../../_lib/use-order-action";
 import type { RecoveryStatus } from "../format";
 import { sendRecoveryEmailAction } from "../actions";
 
@@ -48,9 +48,8 @@ export function RecoveryCard({
   canSend: boolean;
   blockedReason: string | null;
 }) {
-  const router = useRouter();
   const inputRef = useRef<HTMLInputElement>(null);
-  const [sending, start] = useTransition();
+  const { pending: sending, run } = useOrderAction();
   const [copied, setCopied] = useState(false);
 
   const copy = async () => {
@@ -62,18 +61,12 @@ export function RecoveryCard({
     } else toast.error("Couldn't copy the link. Select it and copy it manually.");
   };
 
-  const send = () =>
-    start(async () => {
-      const res = await sendRecoveryEmailAction(handle, cartId);
-      if (!res.ok) return void toast.error(res.error);
-      toast.success("Recovery email sent");
-      router.refresh();
-    });
+  const send = () => run(() => sendRecoveryEmailAction(handle, cartId), { success: "Recovery email sent" });
 
   const sent = status.label === "Sent" || status.label === "Recovered";
 
   return (
-    <Card title="Cart recovery" actions={<StatusBadge tone={status.tone}>{status.label}</StatusBadge>}>
+    <Card title="Cart recovery" actions={<Badge tone={status.tone}>{status.label}</Badge>}>
       <div className="space-y-4">
         <p className="text-[13px] text-[var(--p-text-subdued)]">
           {sentLabel ? (
@@ -97,7 +90,7 @@ export function RecoveryCard({
             <div className="flex gap-2">
               <Input id="recovery-link" ref={inputRef} readOnly value={recoveryUrl} onFocus={(e) => e.currentTarget.select()} className="h-8 font-mono text-xs" />
               <Button type="button" variant="outline" onClick={copy}>
-                {copied ? <Check /> : <Copy />}
+                {copied ? <Check aria-hidden /> : <Copy aria-hidden />}
                 {copied ? "Copied" : "Copy link"}
               </Button>
             </div>
@@ -109,7 +102,7 @@ export function RecoveryCard({
         <div className="flex flex-wrap items-center justify-end gap-2 border-t border-[var(--p-border)] pt-3">
           {blockedReason && <p className="mr-auto text-xs text-[var(--p-text-subdued)]">{blockedReason}</p>}
           <Button type="button" onClick={send} disabled={!canSend || sending}>
-            <Mail />
+            <Mail aria-hidden />
             {sending ? "Sending…" : sent ? "Resend recovery email" : "Send recovery email"}
           </Button>
         </div>

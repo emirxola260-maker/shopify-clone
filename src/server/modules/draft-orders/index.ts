@@ -9,7 +9,7 @@ import { kickJobs } from "@/server/jobs/kick";
 import type { EmailJobPayload } from "@/server/modules/notifications";
 import { addressInputSchema, allocateDraftOrderNumber, snapshotAddress, type AddressInput } from "@/server/modules/orders/core";
 import { afterOrderPlaced, placeOrder, type PlaceOrderDiscountApplication, type PlaceOrderInput, type PlacedOrder } from "@/server/modules/orders/place";
-import { readCheckoutSettings } from "@/app/(platform)/store/[handle]/settings/checkout/settings-schema";
+import { readCheckoutSettings } from "@/lib/schemas/checkout-settings";
 import { priceDraft, type DraftAppliedDiscount, type DraftPricing, type DraftShipping, type DraftTaxContext } from "./pricing";
 import type { DraftAddressForm, DraftCustomerSummary, DraftEditorLine, DraftEditorState, DraftPickerProduct, DraftStatus } from "./types";
 
@@ -126,7 +126,7 @@ type DraftRow = Prisma.DraftOrderGetPayload<{ include: typeof draftInclude }>;
 export async function loadDraftTaxContext(client: Client, storeId: string): Promise<DraftTaxContext> {
   const store = await client.store.findUniqueOrThrow({ where: { id: storeId }, select: { taxesIncluded: true, taxShipping: true, countryCode: true, provinceCode: true } });
   const rates = await client.taxRate.findMany({ where: { storeId }, orderBy: [{ position: "asc" }, { createdAt: "asc" }] });
-  const overrides = await client.taxOverride.findMany({ where: { storeId }, orderBy: { createdAt: "asc" } });
+  const overrides = await client.taxOverride.findMany({ where: { storeId }, orderBy: { id: "asc" } });
   return {
     taxesIncluded: store.taxesIncluded,
     taxShipping: store.taxShipping,
@@ -134,6 +134,12 @@ export async function loadDraftTaxContext(client: Client, storeId: string): Prom
     overrides: overrides.map((o) => ({ collectionId: o.collectionId, isShipping: o.isShipping, countryCode: o.countryCode, provinceCode: o.provinceCode, ratePpm: o.ratePpm })),
     storeAddress: store.countryCode ? { countryCode: store.countryCode, provinceCode: store.provinceCode } : null,
   };
+}
+
+/** What a blank "Create order" editor needs to price lines as they are added. */
+export async function getNewDraftContext(storeId: string) {
+  const [taxContext, store] = await Promise.all([loadDraftTaxContext(db, storeId), db.store.findUniqueOrThrow({ where: { id: storeId }, select: { currencyCode: true, countryCode: true } })]);
+  return { taxContext, currencyCode: store.currencyCode, defaultCountry: store.countryCode ?? "US" };
 }
 
 /** A draft counts as completed once it has an order, whatever its status column says. */
@@ -304,6 +310,7 @@ export async function listDraftOrders(storeId: string, query: DraftListQuery = {
         customerName: d.customer ? (fullName(d.customer) ?? d.customer.email) : d.email,
         itemCount: d.lineItems.reduce((s, l) => s + l.quantity, 0),
         totalPrice: d.order ? d.order.totalPrice : pricingFor(d, ctx).totalPrice,
+        orderId: d.order?.id ?? null,
         orderName: d.order?.name ?? null,
       };
     }),
@@ -325,6 +332,7 @@ export async function getDraftOrderForEdit(storeId: string, draftId: string) {
     updatedAt: draft.updatedAt,
     invoiceSentAt: draft.invoiceSentAt,
     invoiceUrl: storefrontUrl(store.organization.slug, `/invoices/${draft.invoiceToken}`),
+    defaultCountry: store.countryCode ?? "US",
     order: draft.order ? { id: draft.order.id, name: draft.order.name } : null,
     state: toEditorState(draft),
     pricing: pricingFor(draft, ctx),
@@ -682,7 +690,7 @@ export async function getDraftInvoice(storeId: string, token: string) {
     shipping: shippingOf(draft),
     shippingAddress: toAddressForm(draft.shippingAddress),
     pricing,
-    payment: provider ? { name: provider.name, instructions: provider.additionalDetails ?? provider.instructions } : null,
+    payment: provider ? { name: provider.name, instructions: provider.instructions || provider.additionalDetails } : null,
   };
 }
 

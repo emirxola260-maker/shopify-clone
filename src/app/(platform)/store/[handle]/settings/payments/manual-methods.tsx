@@ -1,7 +1,7 @@
 "use client";
 
 import { useRouter } from "next/navigation";
-import { useId, useState, useTransition } from "react";
+import { useId, useLayoutEffect, useState, useTransition } from "react";
 import { ChevronDown, HandCoins, MoreHorizontal } from "lucide-react";
 import { toast } from "sonner";
 import { Card } from "@/components/admin/page";
@@ -37,6 +37,16 @@ export function ManualMethodsCard({ handle, methods, presets }: { handle: string
   const [confirm, setConfirm] = useState<Confirm | null>(null);
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [pending, start] = useTransition();
+
+  // transient dialogs close when a navigation hides this page (Next keeps visited routes mounted),
+  // so history back/forward never brings back a half-filled form or a pending delete confirmation
+  useLayoutEffect(
+    () => () => {
+      setDialog(null);
+      setConfirmOpen(false);
+    },
+    [],
+  );
 
   // a preset counts as added when a method was created from it (seeded handle, generated handle, or same name)
   const isAdded = (p: ManualPreset) => methods.some((m) => m.handle === p.handle || m.handle === toHandle(p.name) || m.name.trim().toLowerCase() === p.name.toLowerCase());

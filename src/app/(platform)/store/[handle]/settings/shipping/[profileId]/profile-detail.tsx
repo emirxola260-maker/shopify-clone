@@ -47,8 +47,14 @@ export function ProfileDetail({
   const [zoneDialog, setZoneDialog] = useState<{ groupId: string; zone: ZoneView | null } | null>(null);
   const [rateDialog, setRateDialog] = useState<{ zone: ZoneView; rate: RateView | null } | null>(null);
   const [editing, setEditing] = useState(false);
+  // the subject stays set while the confirmation animates out, so its title doesn't change mid-close
   const [confirm, setConfirm] = useState<Confirm | null>(null);
+  const [confirmOpen, setConfirmOpen] = useState(false);
   const [deleting, startDelete] = useTransition();
+  const askConfirm = (c: Confirm) => {
+    setConfirm(c);
+    setConfirmOpen(true);
+  };
 
   // transient dialogs close when this page is hidden by a navigation (Activity keeps it mounted)
   useLayoutEffect(
@@ -56,7 +62,7 @@ export function ProfileDetail({
       setZoneDialog(null);
       setRateDialog(null);
       setEditing(false);
-      setConfirm(null);
+      setConfirmOpen(false);
     },
     [],
   );
@@ -65,7 +71,7 @@ export function ProfileDetail({
     startDelete(async () => {
       const res = c.kind === "zone" ? await deleteZoneAction(handle, c.id) : c.kind === "rate" ? await deleteRateAction(handle, c.id) : await deleteProfileAction(handle, c.id);
       if (!res.ok) return void toast.error(res.error);
-      setConfirm(null);
+      setConfirmOpen(false);
       if (c.kind === "profile") {
         toast.success("Profile deleted");
         router.push(`/store/${handle}/settings/shipping`);
@@ -137,13 +143,13 @@ export function ProfileDetail({
               title="Shipping zones"
               actions={
                 <Button type="button" variant="outline" size="sm" onClick={() => setZoneDialog({ groupId: g.id, zone: null })}>
-                  <Plus className="size-4" /> Create zone
+                  <Plus className="size-4" /> Add zone
                 </Button>
               }
             >
               {g.zones.length === 0 ? (
                 <p className="rounded-lg bg-[var(--p-surface-secondary)] px-4 py-6 text-center text-[13px] text-[var(--p-text-subdued)]">
-                  No shipping zones. Create a zone for the countries you ship to, then add rates to it.
+                  No shipping zones. Add a zone for the countries you ship to, then add rates to it.
                 </p>
               ) : (
                 <div className="space-y-3">
@@ -153,10 +159,10 @@ export function ProfileDetail({
                       zone={z}
                       currency={currency}
                       onEdit={() => setZoneDialog({ groupId: g.id, zone: z })}
-                      onDelete={() => setConfirm({ kind: "zone", id: z.id, name: z.name })}
+                      onDelete={() => askConfirm({ kind: "zone", id: z.id, name: z.name })}
                       onAddRate={() => setRateDialog({ zone: z, rate: null })}
                       onEditRate={(r) => setRateDialog({ zone: z, rate: r })}
-                      onDeleteRate={(r) => setConfirm({ kind: "rate", id: r.id, name: r.name })}
+                      onDeleteRate={(r) => askConfirm({ kind: "rate", id: r.id, name: r.name })}
                     />
                   ))}
                 </div>
@@ -167,7 +173,7 @@ export function ProfileDetail({
 
         {!profile.isDefault && (
           <div className="border-t border-[var(--p-border)] pt-4">
-            <Button type="button" variant="outline" className="text-[var(--p-critical)]" onClick={() => setConfirm({ kind: "profile", id: profile.id, name: profile.name })}>
+            <Button type="button" variant="outline" className="text-[var(--p-critical)]" onClick={() => askConfirm({ kind: "profile", id: profile.id, name: profile.name })}>
               Delete profile
             </Button>
           </div>
@@ -188,7 +194,7 @@ export function ProfileDetail({
         />
       )}
 
-      <AlertDialog open={confirm !== null} onOpenChange={(o) => !o && setConfirm(null)}>
+      <AlertDialog open={confirmOpen} onOpenChange={(o) => !deleting && setConfirmOpen(o)}>
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>
@@ -205,7 +211,8 @@ export function ProfileDetail({
           <AlertDialogFooter>
             <AlertDialogCancel disabled={deleting}>Cancel</AlertDialogCancel>
             <AlertDialogAction
-              className="bg-[var(--p-critical)] hover:bg-[var(--p-critical)]/90"
+              // `!`: the Button's asChild Slot joins classes without tailwind-merge, so bg-primary would otherwise win
+              className="bg-[var(--p-critical)]! text-white hover:bg-[var(--p-critical)]/90!"
               disabled={deleting}
               onClick={(e) => {
                 e.preventDefault();
@@ -340,13 +347,13 @@ function EditProfileDialog({
         setError(res.fieldErrors?.name?.[0] ?? null);
         return void toast.error(res.error);
       }
-      toast.success("Profile updated");
+      toast.success("Profile saved");
       onClose();
       router.refresh();
     });
   };
   return (
-    <Dialog open onOpenChange={(o) => !o && onClose()}>
+    <Dialog open onOpenChange={(o) => !o && !saving && onClose()}>
       <DialogContent className="sm:max-w-md">
         <form onSubmit={submit} className="grid gap-4" noValidate>
           <DialogHeader>
@@ -371,7 +378,7 @@ function EditProfileDialog({
           </fieldset>
           <p className="text-xs text-[var(--p-text-subdued)]">{plural(locationIds.length, "location")} selected</p>
           <DialogFooter>
-            <Button type="button" variant="outline" onClick={onClose}>
+            <Button type="button" variant="outline" onClick={onClose} disabled={saving}>
               Cancel
             </Button>
             <Button type="submit" disabled={saving}>

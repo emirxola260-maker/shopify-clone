@@ -1,5 +1,5 @@
 import { Text } from "react-email";
-import { AddressBlock, Cta, EmailLayout, LineItems, Paragraph, Title, Totals, money, type EmailOrder } from "./components";
+import { AddressBlock, Cta, DeliveryBlock, EmailLayout, LineItems, Paragraph, Title, Totals, money, type EmailOrder } from "./components";
 
 export function OrderConfirmationEmail({ order }: { order: EmailOrder }) {
   const pending = Boolean(order.paymentInstructions);
@@ -9,7 +9,9 @@ export function OrderConfirmationEmail({ order }: { order: EmailOrder }) {
       <Paragraph>
         {pending
           ? `We've received order ${order.orderName}. It will be processed once your payment arrives.`
-          : `We're getting order ${order.orderName} ready to ship. We'll let you know as soon as it's on its way.`}
+          : order.pickupLocation
+            ? `We're getting order ${order.orderName} ready. We'll let you know as soon as it's ready for pickup.`
+            : `We're getting order ${order.orderName} ready to ship. We'll let you know as soon as it's on its way.`}
       </Paragraph>
       {pending && (
         <Text style={{ backgroundColor: "#fff8e1", borderRadius: 6, fontSize: 14, padding: 12, whiteSpace: "pre-line" }}>
@@ -21,7 +23,7 @@ export function OrderConfirmationEmail({ order }: { order: EmailOrder }) {
       <Cta href={order.statusUrl}>View your order</Cta>
       <LineItems lines={order.lines} currency={order.currency} />
       <Totals order={order} />
-      <AddressBlock title="Shipping address" lines={order.shippingAddress} />
+      <DeliveryBlock order={order} />
       {order.paymentMethod && !pending && <AddressBlock title="Payment" lines={[order.paymentMethod]} />}
     </EmailLayout>
   );
@@ -60,9 +62,9 @@ export function ReadyForPickupEmail({ order, location }: { order: EmailOrder; lo
 export function RefundEmail({ order, amount, items }: { order: EmailOrder; amount: number; items: EmailOrder["lines"] }) {
   return (
     <EmailLayout preview={`Refund for order ${order.orderName}`} storeName={order.storeName} storeUrl={order.storeUrl}>
-      <Title>You've been refunded {money(amount, order.currency)}</Title>
+      <Title>You&apos;ve been refunded {money(amount, order.currency)}</Title>
       <Paragraph>
-        We've issued a refund for order {order.orderName}. Depending on your bank, it can take up to 10 business days to appear on your statement.
+        We&apos;ve issued a refund for order {order.orderName}. Depending on your bank, it can take up to 10 business days to appear on your statement.
       </Paragraph>
       {items.length > 0 && <LineItems lines={items} currency={order.currency} />}
       <Cta href={order.statusUrl}>View your order</Cta>
@@ -87,7 +89,7 @@ export function AbandonedCheckoutEmail({ storeName, storeUrl, recoverUrl, lines,
   return (
     <EmailLayout preview="You left something in your cart" storeName={storeName} storeUrl={storeUrl}>
       <Title>You left something behind</Title>
-      <Paragraph>Your cart is saved. Complete your purchase whenever you're ready.</Paragraph>
+      <Paragraph>Your cart is saved. Complete your purchase whenever you&apos;re ready.</Paragraph>
       <Cta href={recoverUrl}>Return to your cart</Cta>
       <LineItems lines={lines} currency={currency} />
     </EmailLayout>
@@ -116,7 +118,7 @@ export function StaffNewOrderEmail({ order, adminUrl }: { order: EmailOrder; adm
       <Cta href={adminUrl}>View order in admin</Cta>
       <LineItems lines={order.lines} currency={order.currency} />
       <Totals order={order} />
-      <AddressBlock title="Shipping address" lines={order.shippingAddress} />
+      <DeliveryBlock order={order} />
     </EmailLayout>
   );
 }

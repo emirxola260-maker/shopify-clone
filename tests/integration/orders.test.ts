@@ -1,27 +1,82 @@
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { randomUUID } from "node:crypto";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { db } from "@/server/db";
 import { UserError } from "@/lib/action";
 import { saveProduct } from "@/server/modules/products";
-import { orderTotals, placeOrder, type PlaceOrderInput, type PlaceOrderLine, type PlaceOrderShipping, type PlaceOrderTaxLine } from "@/server/modules/orders/place";
-import { cancelFulfillment, cancelOrder, createFulfillment, createRefund, markAsPaid, previewRefund } from "@/server/modules/orders/operations";
+import { orderTotals, placeOrder, type PlaceOrderDiscountApplication, type PlaceOrderInput, type PlaceOrderLine, type PlaceOrderShipping, type PlaceOrderTaxLine } from "@/server/modules/orders/place";
+import { cancelFulfillment, cancelOrder, capturePayment, createFulfillment, createRefund, markAsPaid, previewRefund, updateTracking } from "@/server/modules/orders/operations";
 import type { ProductInput, VariantInput } from "@/lib/schemas/product";
 import { createTestStore } from "../support/fixtures";
+import { handleStripeEvent } from "@/server/modules/checkout";
 
 /**
  * Order domain end to end against the real database: placeOrder (docs/PLAN.md Appendix C),
  * inventory movements (Appendix D), status machines (Appendix B) and refunds (Appendix E).
- * The operations call invalidate()/kickJobs(); both swallow the "outside a request" error,
- * so nothing is mocked here.
+ * The operations call invalidate()/kickJobs(); both swallow the "outside a request" error, so
+ * they run unmocked. Only the Stripe client is replaced by an in-memory fake (below).
  */
 
+/** In-memory Stripe: records calls and answers like the API would for the calls operations.ts makes. */
+const stripe = vi.hoisted(() => {
+  const state = {
+    captures: [] as { paymentIntent: string; amount: number }[],
+    cancels: [] as string[],
+    refunds: [] as { paymentIntent: string; amount: number }[],
+    /** error = Stripe declined it (no refund exists); network = no answer (outcome unknown) */
+    refundOutcome: "succeeded" as "succeeded" | "pending" | "error" | "network",
+    /** runs while Stripe is "processing" a capture, e.g. the webhook recording it first */
+    duringCapture: null as null | ((paymentIntentId: string, amount: number) => Promise<void>),
+  };
+  let seq = 0;
+  const client = {
+    paymentIntents: {
+      async capture(id: string, params: { amount_to_capture: number }) {
+        state.captures.push({ paymentIntent: id, amount: params.amount_to_capture });
+        await state.duringCapture?.(id, params.amount_to_capture);
+        return { id, status: "succeeded", amount_received: params.amount_to_capture, latest_charge: `ch_${id}` };
+      },
+      async cancel(id: string) {
+        state.cancels.push(id);
+        return { id, status: "canceled" };
+      },
+    },
+    refunds: {
+      async create(params: { payment_intent: string; amount: number }) {
+        state.refunds.push({ paymentIntent: params.payment_intent, amount: params.amount });
+        if (state.refundOutcome === "error") throw Object.assign(new Error("Your card was declined"), { type: "StripeCardError" });
+        if (state.refundOutcome === "network") throw Object.assign(new Error("Request timed out"), { type: "StripeConnectionError" });
+        seq += 1;
+        return { id: `re_${Date.now()}_${seq}`, status: state.refundOutcome, charge: `ch_${params.payment_intent}` };
+      },
+    },
+  };
+  const reset = () => {
+    state.captures = [];
+    state.cancels = [];
+    state.refunds = [];
+    state.refundOutcome = "succeeded";
+    state.duringCapture = null;
+  };
+  return { state, client, reset };
+});
+
+vi.mock("@/server/payments/stripe", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/server/payments/stripe")>()),
+  getStripe: () => stripe.client,
+}));
+
 let ctx: Awaited<ReturnType<typeof createTestStore>>;
+/** a second tenant, to prove nothing crosses store boundaries */
+let other: Awaited<ReturnType<typeof createTestStore>>;
 beforeAll(async () => {
   ctx = await createTestStore("Orders");
+  other = await createTestStore("Other Orders");
 });
 afterAll(async () => {
   // orders first: fulfillment orders reference the location with ON DELETE RESTRICT
-  await db.order.deleteMany({ where: { storeId: ctx.store.id } });
+  await db.order.deleteMany({ where: { storeId: { in: [ctx.store.id, other.store.id] } } });
   await ctx.cleanup();
+  await other.cleanup();
 });
 
 // ───────────── builders ─────────────
@@ -105,6 +160,25 @@ const address = { firstName: "Test", lastName: "Buyer", company: null, address1:
 const MANUAL = { kind: "manual" as const, providerId: null, gatewayName: "Cash on Delivery (COD)" };
 const PAID = { kind: "paid" as const, gatewayName: "Manual" };
 const card = (amount: number) => ({ kind: "stripe" as const, transactionKind: "SALE" as const, amount, paymentIntentId: `pi_test_${amount}`, chargeId: null, authorizationExpiresAt: null, providerId: null, test: true });
+const piId = (label: string) => `pi_${label}_${randomUUID().slice(0, 8)}`;
+/** a manual-capture card payment: authorized at checkout, captured later from the admin */
+const authorization = (amount: number, paymentIntentId: string) => ({ ...card(amount), transactionKind: "AUTHORIZATION" as const, paymentIntentId });
+
+const discountApp = (over: Partial<PlaceOrderDiscountApplication> = {}): PlaceOrderDiscountApplication => ({
+  index: 0,
+  type: "MANUAL",
+  discountId: null,
+  title: "Promo",
+  code: null,
+  discountClass: "ORDER",
+  allocationMethod: "ACROSS",
+  targetSelection: "ALL",
+  targetType: "LINE_ITEM",
+  valueType: "FIXED_AMOUNT",
+  percentageBps: null,
+  amount: null,
+  ...over,
+});
 
 function orderInput(over: Partial<PlaceOrderInput> & Pick<PlaceOrderInput, "lines">): PlaceOrderInput {
   return {
@@ -136,7 +210,8 @@ const loadOrder = (id: string) =>
   db.order.findUniqueOrThrow({
     where: { id },
     include: {
-      lineItems: { orderBy: { createdAt: "asc" }, include: { discountAllocations: true } },
+      // rows written in one transaction can share a timestamp: tie-break on the title
+      lineItems: { orderBy: [{ createdAt: "asc" }, { title: "asc" }], include: { discountAllocations: true } },
       transactions: { orderBy: { createdAt: "asc" } },
       fulfillmentOrders: { include: { lineItems: true, holds: true } },
       fulfillments: true,
@@ -152,13 +227,31 @@ async function stock(inventoryItemId: string) {
   return { available: l.available, committed: l.committed };
 }
 
-/** Ledger rows for one item and reason, as sorted [name, delta, quantityAfterChange] triples. */
+/** Ledger rows for one item and reason, as [name, delta, quantityAfterChange] triples sorted by name, then delta. */
 async function ledger(inventoryItemId: string, reason: string) {
   const rows = await db.inventoryAdjustment.findMany({ where: { inventoryItemId, reason: reason as never } });
-  return rows.map((r) => [r.name, r.delta, r.quantityAfterChange] as const).sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  return rows.map((r) => [r.name, r.delta, r.quantityAfterChange] as const).sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : a[1] - b[1]));
 }
 
 const orderEvents = (orderId: string) => db.event.findMany({ where: { subjectType: "ORDER", subjectId: orderId }, orderBy: { createdAt: "asc" } });
+
+/** [kind, status, amount] of every transaction, sorted (rows written together can share a timestamp). */
+const sortedTxns = (order: { transactions: { kind: string; status: string; amount: number }[] }) =>
+  order.transactions.map((t) => [t.kind, t.status, t.amount] as const).sort((a, b) => `${a[0]}${a[1]}`.localeCompare(`${b[0]}${b[1]}`) || a[2] - b[2]);
+
+const amountSpent = async (email: string) => (await db.customer.findFirstOrThrow({ where: { storeId: ctx.store.id, email } })).amountSpent;
+
+const discrepancies = async (orderId: string) =>
+  (await db.orderAdjustment.findMany({ where: { refund: { orderId }, kind: "REFUND_DISCREPANCY" } })).map((a) => a.amount).sort((a, b) => a - b);
+
+/** Run two identical requests at once; exactly one must win and the other fail with a UserError. */
+async function race(run: () => Promise<unknown>) {
+  const results = await Promise.allSettled([run(), run()]);
+  expect(results.map((r) => r.status).sort()).toEqual(["fulfilled", "rejected"]);
+  const failure = results.find((r): r is PromiseRejectedResult => r.status === "rejected")!;
+  expect(failure.reason).toBeInstanceOf(UserError);
+  return (failure.reason as Error).message;
+}
 
 async function userError(p: Promise<unknown>) {
   const e = await p.then(
@@ -184,6 +277,9 @@ const storeState = async () => ({
   orders: await db.order.count({ where: { storeId: ctx.store.id } }),
   customers: await db.customer.count({ where: { storeId: ctx.store.id } }),
   addresses: await db.mailingAddress.count({ where: { storeId: ctx.store.id } }),
+  events: await db.event.count({ where: { storeId: ctx.store.id } }),
+  inventoryMoves: await db.inventoryAdjustment.count({ where: { storeId: ctx.store.id } }),
+  discountUsages: await db.discountUsage.count({ where: { storeId: ctx.store.id } }),
   nextOrderNumber: (await db.store.findUniqueOrThrow({ where: { id: ctx.store.id } })).nextOrderNumber,
 });
 
@@ -284,8 +380,8 @@ describe("fulfillment", () => {
     expect(order.lineItems[0].fulfilledQuantity).toBe(3);
     expect(await stock(v.inventoryItemId)).toEqual({ available: 7, committed: 0 });
     expect(await ledger(v.inventoryItemId, "ORDER_FULFILLED")).toEqual([
-      ["COMMITTED", -1, 2],
       ["COMMITTED", -2, 0],
+      ["COMMITTED", -1, 2],
     ]);
     // fulfilled but still unpaid: stays open
     expect(order.closedAt).toBeNull();
@@ -334,6 +430,42 @@ describe("fulfillment", () => {
     const order = await loadOrder(placed.orderId);
     expect(order.fulfillmentOrders[0].lineItems[0].remainingQuantity).toBe(3);
     expect(await stock(v.inventoryItemId)).toEqual({ available: 7, committed: 3 });
+  });
+
+  it("cancels a fulfillment once when two requests race", async () => {
+    const v = await makeVariant("Race Fulfil Tee", { available: 10 });
+    const placed = await place(orderInput({ lines: [line(v, 4)] }));
+    const li = (await loadOrder(placed.orderId)).lineItems[0];
+    await fulfill(placed.orderId, [{ lineItemId: li.id, quantity: 2 }]);
+    const f2 = await fulfill(placed.orderId, [{ lineItemId: li.id, quantity: 2 }]);
+    expect(await stock(v.inventoryItemId)).toEqual({ available: 6, committed: 0 });
+
+    // a double click on "Cancel fulfillment": the second request must not restore the units again
+    expect(await race(() => cancelFulfillment(ctx.store.id, f2.id, null))).toMatch(/already cancelled/);
+    const order = await loadOrder(placed.orderId);
+    expect(order.fulfillmentOrders[0].lineItems[0].remainingQuantity).toBe(2);
+    expect(order.fulfillmentOrders[0].status).toBe("IN_PROGRESS");
+    expect(order.lineItems[0].fulfilledQuantity).toBe(2);
+    expect(order.fulfillmentStatus).toBe("PARTIALLY_FULFILLED");
+    expect(await stock(v.inventoryItemId)).toEqual({ available: 6, committed: 2 });
+    expect(await ledger(v.inventoryItemId, "FULFILLMENT_CANCELLED")).toEqual([["COMMITTED", 2, 2]]);
+    expect((await orderEvents(placed.orderId)).filter((e) => e.action === "fulfillment_cancelled")).toHaveLength(1);
+  });
+
+  it("accepts only http(s) tracking links", async () => {
+    const v = await makeVariant("Tracked Tee", { available: 5 });
+    const placed = await place(orderInput({ lines: [line(v, 1)] }));
+    const fo = (await loadOrder(placed.orderId)).fulfillmentOrders[0];
+    const withUrl = (url: string) => ({ fulfillmentOrderId: fo.id, lines: [{ fulfillmentOrderLineItemId: fo.lineItems[0].id, quantity: 1 }], tracking: { company: "UPS", number: "1Z999", url }, notifyCustomer: false });
+
+    // the link is rendered on the buyer's order status page and in emails
+    await expect(createFulfillment(ctx.store.id, placed.orderId, withUrl("javascript:alert(document.cookie)"), null)).rejects.toThrow();
+    expect((await loadOrder(placed.orderId)).fulfillments).toHaveLength(0);
+
+    const f = await createFulfillment(ctx.store.id, placed.orderId, withUrl("https://www.ups.com/track?tracknum=1Z999"), null);
+    expect((await db.fulfillmentTrackingInfo.findMany({ where: { fulfillmentId: f.id } })).map((t) => [t.company, t.number, t.url])).toEqual([["UPS", "1Z999", "https://www.ups.com/track?tracknum=1Z999"]]);
+    expect(await userError(updateTracking(ctx.store.id, f.id, { number: "1Z999", url: "javascript:alert(1)" }, false, null))).toMatch(/http/);
+    expect((await db.fulfillmentTrackingInfo.findMany({ where: { fulfillmentId: f.id } })).map((t) => t.url)).toEqual(["https://www.ups.com/track?tracknum=1Z999"]);
   });
 });
 
@@ -499,6 +631,115 @@ describe("refunds", () => {
     expect(order.fulfillmentOrders[0].lineItems[0].remainingQuantity).toBe(0);
     expect(await stock(v.inventoryItemId)).toEqual({ available: 9, committed: 0 });
   });
+
+  it("refunds unshipped units before shipped ones when a partly fulfilled line comes back", async () => {
+    const v = await makeVariant("Mixed Tee", { price: 1000, available: 10 });
+    const placed = await place(orderInput({ lines: [line(v, 3)], payment: PAID }));
+    const li = (await loadOrder(placed.orderId)).lineItems[0];
+    await fulfill(placed.orderId, [{ lineItemId: li.id, quantity: 1 }]);
+    expect(await stock(v.inventoryItemId)).toEqual({ available: 7, committed: 2 });
+
+    // the refund screen sends RETURN once the quantity reaches into shipped units
+    await createRefund(ctx.store.id, placed.orderId, { lines: [{ lineItemId: li.id, quantity: 3, restockType: "RETURN" }], notifyCustomer: false }, null);
+    const order = await loadOrder(placed.orderId);
+    // 2 unshipped units: committed → available; the shipped one: back into available
+    expect(await stock(v.inventoryItemId)).toEqual({ available: 10, committed: 0 });
+    expect(await ledger(v.inventoryItemId, "REFUND_RESTOCK")).toEqual([
+      ["AVAILABLE", 1, 10],
+      ["AVAILABLE", 2, 9],
+      ["COMMITTED", -2, 0],
+    ]);
+    expect(order.fulfillmentOrders[0].lineItems.map((l) => [l.totalQuantity, l.remainingQuantity])).toEqual([[1, 0]]);
+    expect(order.fulfillmentOrders[0].status).toBe("CLOSED");
+    expect([order.lineItems[0].currentQuantity, order.lineItems[0].refundedQuantity, order.lineItems[0].fulfilledQuantity]).toEqual([0, 3, 1]);
+    expect(order.refunds[0].lineItems.map((r) => [r.quantity, r.restockType, r.restocked, r.subtotal])).toEqual([[3, "RETURN", true, 3000]]);
+    expect([order.financialStatus, order.totalRefunded, order.currentTotalPrice, order.totalOutstanding]).toEqual(["REFUNDED", 3000, 0, 0]);
+    expect(order.closedAt).not.toBeNull();
+  });
+
+  it("keeps an order settled after a goodwill refund and a restocking fee", async () => {
+    const v = await makeVariant("Goodwill Tee", { price: 2500, available: 10 });
+    // 2 × 25.00 + 5.00 shipping, paid and shipped: the order is closed
+    const placed = await place(orderInput({ email: "goodwill@example.com", lines: [line(v, 2)], shipping: STANDARD, payment: PAID }));
+    const li = (await loadOrder(placed.orderId)).lineItems[0];
+    await fulfill(placed.orderId, [{ lineItemId: li.id, quantity: 2 }]);
+    let order = await loadOrder(placed.orderId);
+    const closedAt = order.closedAt;
+    expect(closedAt).not.toBeNull();
+    expect(await amountSpent("goodwill@example.com")).toBe(5500);
+
+    // 10.00 back for a late delivery, no items: a refund discrepancy, never a balance the buyer owes
+    await createRefund(ctx.store.id, placed.orderId, { amount: 1000, reason: "Late delivery", notifyCustomer: false }, null);
+    order = await loadOrder(placed.orderId);
+    expect(await discrepancies(placed.orderId)).toEqual([1000]);
+    expect([order.totalRefunded, order.netPayment, order.totalOutstanding]).toEqual([1000, 4500, 0]);
+    expect([order.currentSubtotalPrice, order.currentShippingPrice, order.currentTotalPrice]).toEqual([5000, 500, 5500]);
+    expect(order.financialStatus).toBe("PARTIALLY_REFUNDED");
+    expect(order.closedAt).toEqual(closedAt);
+    expect(await userError(markAsPaid(ctx.store.id, placed.orderId, null))).toMatch(/no outstanding balance/);
+
+    // one unit comes back and is refunded 5.00 short of its price (restocking fee)
+    await createRefund(ctx.store.id, placed.orderId, { lines: [{ lineItemId: li.id, quantity: 1, restockType: "RETURN" }], amount: 2000, notifyCustomer: false }, null);
+    order = await loadOrder(placed.orderId);
+    expect(await discrepancies(placed.orderId)).toEqual([-500, 1000]);
+    expect([order.totalRefunded, order.netPayment, order.totalOutstanding]).toEqual([3000, 2500, 0]);
+    expect([order.currentSubtotalPrice, order.currentTotalPrice]).toEqual([2500, 3000]);
+    expect(order.closedAt).toEqual(closedAt);
+    expect(await stock(v.inventoryItemId)).toEqual({ available: 9, committed: 0 });
+    // the buyer's lifetime spend follows the money: 55.00 − 10.00 − 20.00
+    expect(await amountSpent("goodwill@example.com")).toBe(2500);
+  });
+
+  it("takes items off an unpaid order, then collects only the reduced balance", async () => {
+    const v = await makeVariant("Unpaid Edit Tee", { price: 2500, available: 10 });
+    // 2 × 25.00 + 5.00 tax + 5.00 shipping, payment pending
+    const placed = await place(orderInput({ email: "unpaid-edit@example.com", lines: [line(v, 2)], taxLines: [tax(v.id, 500)], shipping: STANDARD }));
+    const li = (await loadOrder(placed.orderId)).lineItems[0];
+    const request = { lines: [{ lineItemId: li.id, quantity: 1, restockType: "CANCEL" as const }] };
+    const preview = await previewRefund(ctx.store.id, placed.orderId, request);
+    expect([preview.subtotal, preview.tax, preview.total, preview.maxRefundable]).toEqual([2500, 250, 0, 0]);
+
+    // the order page's "Restock" action on an unpaid order: a zero-amount refund
+    await createRefund(ctx.store.id, placed.orderId, { ...request, notifyCustomer: true }, null);
+    let order = await loadOrder(placed.orderId);
+    expect(await stock(v.inventoryItemId)).toEqual({ available: 9, committed: 1 });
+    expect([order.currentSubtotalPrice, order.currentTotalTax, order.currentShippingPrice, order.currentTotalPrice]).toEqual([2500, 250, 500, 3250]);
+    expect([order.financialStatus, order.totalOutstanding, order.totalRefunded]).toEqual(["PENDING", 3250, 0]);
+    expect(order.refunds.map((r) => r.totalRefunded)).toEqual([0]);
+    expect(order.transactions.map((t) => [t.kind, t.status])).toEqual([["SALE", "PENDING"]]);
+    expect((await orderEvents(placed.orderId)).filter((e) => e.action === "refunded").map((e) => e.message)).toEqual(["1 item was removed from the order and restocked"]);
+    // no "refund of $0.00" email for money that was never taken
+    expect(await db.job.count({ where: { storeId: ctx.store.id, type: "SEND_EMAIL", payload: { path: ["refundId"], equals: order.refunds[0].id } } })).toBe(0);
+    expect(await amountSpent("unpaid-edit@example.com")).toBe(3250);
+
+    await markAsPaid(ctx.store.id, placed.orderId, null);
+    order = await loadOrder(placed.orderId);
+    expect(order.transactions.map((t) => [t.kind, t.status, t.amount])).toEqual([["SALE", "SUCCESS", 3250]]);
+    expect([order.financialStatus, order.totalReceived, order.totalOutstanding]).toEqual(["PAID", 3250, 0]);
+    expect(await amountSpent("unpaid-edit@example.com")).toBe(3250);
+  });
+
+  it("restocks returns only at one of the store's own locations", async () => {
+    const v = await makeVariant("Return Desk Tee", { available: 10 });
+    const placed = await place(orderInput({ lines: [line(v, 2)], payment: PAID }));
+    const li = (await loadOrder(placed.orderId)).lineItems[0];
+    await fulfill(placed.orderId, [{ lineItemId: li.id, quantity: 2 }]);
+    const refundAt = (locationId: string) => createRefund(ctx.store.id, placed.orderId, { lines: [{ lineItemId: li.id, quantity: 1, restockType: "RETURN", locationId }], notifyCustomer: false }, null);
+
+    // another tenant's location: refused, and no stock row appears there
+    expect(await userError(refundAt(other.location.id))).toMatch(/location/);
+    expect((await loadOrder(placed.orderId)).refunds).toHaveLength(0);
+    expect(await db.inventoryLevel.count({ where: { inventoryItemId: v.inventoryItemId, locationId: other.location.id } })).toBe(0);
+
+    // a second location of this store (not used for online orders, so routing ignores it)
+    const desk = await db.location.create({ data: { storeId: ctx.store.id, name: "Returns desk", countryCode: "US", fulfillsOnlineOrders: false } });
+    await refundAt(desk.id);
+    const order = await loadOrder(placed.orderId);
+    expect(order.refunds[0].lineItems.map((r) => r.locationId)).toEqual([desk.id]);
+    const deskLevel = await db.inventoryLevel.findUniqueOrThrow({ where: { inventoryItemId_locationId: { inventoryItemId: v.inventoryItemId, locationId: desk.id } } });
+    expect([deskLevel.available, deskLevel.committed]).toEqual([1, 0]);
+    expect(await stock(v.inventoryItemId)).toEqual({ available: 8, committed: 0 });
+  });
 });
 
 describe("cancelOrder", () => {
@@ -559,6 +800,24 @@ describe("cancelOrder", () => {
     expect(order.financialStatus).toBe("PENDING");
     expect(order.transactions.map((t) => t.status)).toEqual(["PENDING"]);
     expect(await stock(v.inventoryItemId)).toEqual({ available: 8, committed: 1 });
+  });
+
+  it("cancels an order once when two requests race", async () => {
+    const v = await makeVariant("Race Cancel Tee", { price: 2500, available: 10 });
+    const placed = await place(orderInput({ email: "race-cancel@example.com", lines: [line(v, 2)] }));
+    expect(await amountSpent("race-cancel@example.com")).toBe(5000);
+
+    expect(await race(() => cancelOrder(ctx.store.id, placed.orderId, { restock: true, notifyCustomer: false }, null))).toMatch(/already cancelled/);
+    const order = await loadOrder(placed.orderId);
+    expect(order.financialStatus).toBe("VOIDED");
+    expect(await stock(v.inventoryItemId)).toEqual({ available: 10, committed: 0 });
+    expect(await ledger(v.inventoryItemId, "ORDER_CANCELLED")).toEqual([
+      ["AVAILABLE", 2, 10],
+      ["COMMITTED", -2, 0],
+    ]);
+    expect((await orderEvents(placed.orderId)).filter((e) => e.action === "cancelled")).toHaveLength(1);
+    // nothing was paid and nothing is owed any more
+    expect(await amountSpent("race-cancel@example.com")).toBe(0);
   });
 });
 
@@ -669,5 +928,314 @@ describe("placeOrder guards", () => {
     const kept = await place({ ...input, payment: card(4500), paymentTaken: true });
     const critical = (await orderEvents(kept.orderId)).filter((e) => e.criticalAlert);
     expect(critical.map((e) => e.message)).toEqual([expect.stringMatching(/product discounts do not match/)]);
+  });
+
+  it("flags discount allocations aimed at the wrong target and repeated line keys", async () => {
+    const v = await makeVariant("Target Tee", { price: 1000, available: 5 });
+    const base = orderInput({ lines: [line(v, 1)], shipping: STANDARD });
+    // an order discount parked on shipping could never be given back by a refund
+    expect(orderTotals({ ...base, applications: [discountApp({ amount: 200 })], allocations: [{ applicationIndex: 0, lineKey: null, amount: 200 }] }).problems).toEqual(["order discount allocated to shipping"]);
+    const shippingApp = discountApp({ discountClass: "SHIPPING", targetType: "SHIPPING_LINE", amount: 200 });
+    expect(orderTotals({ ...base, shipping: { ...STANDARD, discountedPrice: 300 }, applications: [shippingApp], allocations: [{ applicationIndex: 0, lineKey: v.id, amount: 200 }] }).problems).toEqual([`shipping discount allocated to line ${v.id}`]);
+
+    // two lines sharing a key would attach allocations, taxes and fulfillment to the wrong line
+    const twice = { ...base, lines: [line(v, 1), line(v, 2)] };
+    expect(orderTotals(twice).problems).toEqual([`line key ${v.id} is used more than once`]);
+    const before = await storeState();
+    await expect(place(twice)).rejects.toThrow(/Order pricing is inconsistent: line key .* is used more than once/);
+    expect(await storeState()).toEqual(before);
+
+    // after payment the order is kept and each line still gets its own fulfillment line
+    const kept = await place({ ...twice, payment: { ...card(3500), paymentIntentId: piId("dup") }, paymentTaken: true });
+    const order = await loadOrder(kept.orderId);
+    expect(order.lineItems.map((l) => l.quantity).sort()).toEqual([1, 2]);
+    const foLines = order.fulfillmentOrders.flatMap((fo) => fo.lineItems);
+    expect(foLines.map((fl) => [order.lineItems.find((l) => l.id === fl.lineItemId)!.quantity, fl.totalQuantity]).sort()).toEqual([
+      [1, 1],
+      [2, 2],
+    ]);
+    expect(await stock(v.inventoryItemId)).toEqual({ available: 2, committed: 3 });
+  });
+
+  it("never links a deleted or another store's discount to an order", async () => {
+    const v = await makeVariant("Gone Coupon Tee", { price: 2500, available: 10 });
+    const gone = await db.discount.create({ data: { storeId: ctx.store.id, title: "GONE10", method: "CODE", type: "BASIC", discountClass: "ORDER", valueType: "FIXED_AMOUNT", amount: 1000 } });
+    await db.discount.delete({ where: { id: gone.id } });
+    const foreign = await db.discount.create({ data: { storeId: other.store.id, title: "THEIRS10", method: "CODE", type: "BASIC", discountClass: "ORDER", valueType: "FIXED_AMOUNT", amount: 1000 } });
+    const withDiscount = (d: { id: string; title: string }, over: Partial<PlaceOrderInput> = {}) =>
+      orderInput({
+        lines: [line(v, 1)],
+        applications: [discountApp({ type: "DISCOUNT_CODE", discountId: d.id, title: d.title, code: d.title, amount: 1000 })],
+        allocations: [{ applicationIndex: 0, lineKey: v.id, amount: 1000 }],
+        ...over,
+      });
+
+    // before payment: refused, nothing written
+    const before = await storeState();
+    expect(await userError(place(withDiscount(gone)))).toMatch(/GONE10 is no longer available/);
+    expect(await userError(place(withDiscount(foreign)))).toMatch(/THEIRS10 is no longer available/);
+    expect(await storeState()).toEqual(before);
+
+    // after the card was charged: the order is recorded and flagged, without linking or counting the discount
+    for (const d of [gone, foreign]) {
+      const kept = await place(withDiscount(d, { payment: { ...card(1500), paymentIntentId: piId("coupon") }, paymentTaken: true }));
+      const order = await db.order.findUniqueOrThrow({ where: { id: kept.orderId }, include: { discountApplications: { include: { allocations: true } } } });
+      expect(order.totalPrice).toBe(1500);
+      expect(order.discountApplications.map((a) => [a.code, a.discountId, a.totalAllocated, a.allocations.length])).toEqual([[d.title, null, 1000, 1]]);
+      expect(await db.discountUsage.count({ where: { orderId: kept.orderId } })).toBe(0);
+      const critical = (await orderEvents(kept.orderId)).filter((e) => e.criticalAlert);
+      expect(critical.map((e) => e.message)).toEqual([expect.stringContaining(`${d.title} is no longer available`)]);
+    }
+    const theirs = await db.discount.findUniqueOrThrow({ where: { id: foreign.id } });
+    expect([theirs.usageCount, theirs.totalSales]).toEqual([0, 0]);
+  });
+});
+
+describe("card payments (Stripe mocked)", () => {
+  beforeEach(() => stripe.reset());
+
+  it("captures part of an authorization, releases the rest and refunds to the card", async () => {
+    const v = await makeVariant("Card Tee", { price: 2000, available: 10 });
+    const pi = piId("auth");
+    const placed = await place(orderInput({ email: "card@example.com", lines: [line(v, 3)], payment: authorization(6000, pi), paymentTaken: true }));
+    let order = await loadOrder(placed.orderId);
+    expect(order.financialStatus).toBe("AUTHORIZED");
+    expect([order.totalCapturable, order.totalReceived, order.totalOutstanding]).toEqual([6000, 0, 6000]);
+    // an authorized card is captured, never marked as paid by hand (the buyer would pay twice)
+    expect(await userError(markAsPaid(ctx.store.id, placed.orderId, null))).toMatch(/authorized card payment/);
+
+    await capturePayment(ctx.store.id, placed.orderId, 4000, null);
+    expect(stripe.state.captures).toEqual([{ paymentIntent: pi, amount: 4000 }]);
+    order = await loadOrder(placed.orderId);
+    const auth = order.transactions.find((t) => t.kind === "AUTHORIZATION")!;
+    // final_capture releases the other 20.00 in Stripe: recorded as a VOID of the authorization
+    expect(sortedTxns(order)).toEqual([
+      ["AUTHORIZATION", "SUCCESS", 6000],
+      ["CAPTURE", "SUCCESS", 4000],
+      ["VOID", "SUCCESS", 2000],
+    ]);
+    expect(order.transactions.filter((t) => t.kind !== "AUTHORIZATION").map((t) => t.parentTransactionId)).toEqual([auth.id, auth.id]);
+    expect(order.financialStatus).toBe("PARTIALLY_PAID");
+    expect([order.totalCapturable, order.totalReceived, order.totalOutstanding]).toEqual([0, 4000, 2000]);
+    expect(await userError(capturePayment(ctx.store.id, placed.orderId, null, null))).toMatch(/no authorized payment/);
+    expect(stripe.state.captures).toHaveLength(1);
+
+    // one unit goes back to the card
+    await createRefund(ctx.store.id, placed.orderId, { lines: [{ lineItemId: order.lineItems[0].id, quantity: 1, restockType: "CANCEL" }], notifyCustomer: false }, null);
+    expect(stripe.state.refunds).toEqual([{ paymentIntent: pi, amount: 2000 }]);
+    order = await loadOrder(placed.orderId);
+    const refund = order.transactions.find((t) => t.kind === "REFUND")!;
+    expect([refund.status, refund.amount, refund.gateway, refund.parentTransactionId]).toEqual(["SUCCESS", 2000, "stripe", order.transactions.find((t) => t.kind === "CAPTURE")!.id]);
+    expect(refund.stripeRefundId).toMatch(/^re_/);
+    expect(order.refunds.map((r) => r.totalRefunded)).toEqual([2000]);
+    expect(order.financialStatus).toBe("PARTIALLY_REFUNDED");
+    expect([order.totalRefunded, order.netPayment, order.currentTotalPrice, order.totalOutstanding]).toEqual([2000, 2000, 4000, 2000]);
+    expect(await stock(v.inventoryItemId)).toEqual({ available: 8, committed: 2 });
+    // 2 units kept: 20.00 paid and 20.00 still owed
+    expect(await amountSpent("card@example.com")).toBe(4000);
+  });
+
+  it("records a capture once when the Stripe webhook got there first", async () => {
+    const v = await makeVariant("Webhook Tee", { price: 1500, available: 10 });
+    const pi = piId("race");
+    const placed = await place(orderInput({ lines: [line(v, 2)], payment: authorization(3000, pi), paymentTaken: true }));
+    const auth = (await loadOrder(placed.orderId)).transactions[0];
+    // payment_intent.succeeded is processed while our capture request is still waiting on Stripe
+    stripe.state.duringCapture = async (id, amount) => {
+      await db.orderTransaction.create({
+        data: { storeId: ctx.store.id, orderId: placed.orderId, kind: "CAPTURE", status: "SUCCESS", amount, currencyCode: "USD", gateway: "stripe", formattedGateway: "Card", parentTransactionId: auth.id, stripePaymentIntentId: id },
+      });
+    };
+    await capturePayment(ctx.store.id, placed.orderId, null, null);
+    const order = await loadOrder(placed.orderId);
+    expect(sortedTxns(order)).toEqual([
+      ["AUTHORIZATION", "SUCCESS", 3000],
+      ["CAPTURE", "SUCCESS", 3000],
+    ]);
+    expect([order.financialStatus, order.totalReceived, order.netPayment, order.totalCapturable, order.totalOutstanding]).toEqual(["PAID", 3000, 3000, 0, 0]);
+  });
+
+  it("keeps the money on the order when a card refund fails, and flags it", async () => {
+    const v = await makeVariant("Declined Refund Tee", { price: 2500, available: 10 });
+    const pi = piId("sale");
+    const placed = await place(orderInput({ email: "declined@example.com", lines: [line(v, 2)], payment: { ...card(5000), paymentIntentId: pi }, paymentTaken: true }));
+    const li = (await loadOrder(placed.orderId)).lineItems[0];
+
+    stripe.state.refundOutcome = "error";
+    const { refundId } = await createRefund(ctx.store.id, placed.orderId, { lines: [{ lineItemId: li.id, quantity: 1, restockType: "CANCEL" }], notifyCustomer: false }, null);
+    let order = await loadOrder(placed.orderId);
+    const failed = order.transactions.find((t) => t.kind === "REFUND")!;
+    expect([failed.status, failed.amount, failed.refundId, failed.message]).toEqual(["FAILURE", 2500, refundId, "Your card was declined"]);
+    expect(order.refunds.map((r) => r.totalRefunded)).toEqual([0]);
+    expect([order.financialStatus, order.totalRefunded, order.netPayment, order.totalOutstanding]).toEqual(["PAID", 0, 5000, 0]);
+    // items and stock move independently of the money (Appendix E)
+    expect([order.lineItems[0].currentQuantity, order.currentTotalPrice]).toEqual([1, 2500]);
+    expect(await stock(v.inventoryItemId)).toEqual({ available: 9, committed: 1 });
+    const critical = (await orderEvents(placed.orderId)).filter((e) => e.criticalAlert);
+    expect(critical.map((e) => e.message)).toEqual(["Card refund of $25.00 failed: Your card was declined"]);
+    expect(await amountSpent("declined@example.com")).toBe(5000);
+
+    // a refund Stripe is still processing stays pending and moves no money yet
+    stripe.state.refundOutcome = "pending";
+    await createRefund(ctx.store.id, placed.orderId, { amount: 1000, notifyCustomer: false }, null);
+    order = await loadOrder(placed.orderId);
+    expect(order.transactions.filter((t) => t.kind === "REFUND").map((t) => t.status).sort()).toEqual(["FAILURE", "PENDING"]);
+    expect([order.financialStatus, order.totalRefunded, order.totalOutstanding]).toEqual(["PAID", 0, 0]);
+  });
+
+  it("voids the card authorization when an authorized order is cancelled", async () => {
+    const v = await makeVariant("Void Tee", { price: 2000, available: 10 });
+    const pi = piId("void");
+    const placed = await place(orderInput({ email: "void@example.com", lines: [line(v, 2)], payment: authorization(4000, pi), paymentTaken: true }));
+    expect(await amountSpent("void@example.com")).toBe(4000);
+
+    await cancelOrder(ctx.store.id, placed.orderId, { reason: "DECLINED", restock: true, notifyCustomer: false }, null);
+    expect(stripe.state.cancels).toEqual([pi]);
+    expect(stripe.state.refunds).toEqual([]);
+    const order = await loadOrder(placed.orderId);
+    expect(sortedTxns(order)).toEqual([
+      ["AUTHORIZATION", "SUCCESS", 4000],
+      ["VOID", "SUCCESS", 4000],
+    ]);
+    expect([order.financialStatus, order.totalCapturable, order.totalOutstanding]).toEqual(["VOIDED", 0, 0]);
+    expect(order.fulfillmentOrders.map((fo) => fo.status)).toEqual(["CANCELLED"]);
+    expect(await stock(v.inventoryItemId)).toEqual({ available: 10, committed: 0 });
+    expect(await amountSpent("void@example.com")).toBe(0);
+  });
+});
+
+describe("audit fixes", () => {
+  it("lets only one of two simultaneous orders take the last unit", async () => {
+    const v = await makeVariant("Last Unit Tee", { available: 1 });
+    const results = await Promise.allSettled([place(orderInput({ lines: [line(v, 1)] })), place(orderInput({ lines: [line(v, 1)] }))]);
+    expect(results.map((r) => r.status).sort()).toEqual(["fulfilled", "rejected"]);
+    const failure = results.find((r): r is PromiseRejectedResult => r.status === "rejected")!;
+    expect(failure.reason).toBeInstanceOf(UserError);
+    expect((failure.reason as Error).message).toMatch(/no longer available/);
+    expect(await stock(v.inventoryItemId)).toEqual({ available: 0, committed: 1 });
+  });
+
+  it("records one refund when the same submission arrives twice", async () => {
+    const v = await makeVariant("Idempotent Tee", { price: 2000, available: 10 });
+    const placed = await place(orderInput({ lines: [line(v, 2)], payment: PAID }));
+    const li = (await loadOrder(placed.orderId)).lineItems[0];
+    const key = randomUUID();
+    const request = { lines: [{ lineItemId: li.id, quantity: 1, restockType: "CANCEL" as const }], notifyCustomer: false, idempotencyKey: key };
+    const [a, b] = await Promise.all([createRefund(ctx.store.id, placed.orderId, request, null), createRefund(ctx.store.id, placed.orderId, request, null)]);
+    expect([a.refundId, b.refundId]).toEqual([key, key]);
+    const order = await loadOrder(placed.orderId);
+    expect(order.refunds).toHaveLength(1);
+    expect([order.totalRefunded, order.lineItems[0].currentQuantity]).toEqual([2000, 1]);
+    expect(await stock(v.inventoryItemId)).toEqual({ available: 9, committed: 1 });
+
+    // the same key can't be replayed against another order
+    const other = await place(orderInput({ lines: [line(v, 1)], payment: PAID }));
+    const otherLine = (await loadOrder(other.orderId)).lineItems[0];
+    expect(await userError(createRefund(ctx.store.id, other.orderId, { ...request, lines: [{ lineItemId: otherLine.id, quantity: 1, restockType: "CANCEL" }] }, null))).toMatch(/another order/);
+  });
+
+  it("an unpaid order with every item taken off owes nothing and isn't marked paid", async () => {
+    const v = await makeVariant("Removed Tee", { price: 2500, available: 10 });
+    const placed = await place(orderInput({ email: "all-removed@example.com", lines: [line(v, 1)], shipping: STANDARD }));
+    const li = (await loadOrder(placed.orderId)).lineItems[0];
+    await createRefund(ctx.store.id, placed.orderId, { lines: [{ lineItemId: li.id, quantity: 1, restockType: "CANCEL" }], shipping: { fullRefund: true }, amount: 0, notifyCustomer: false }, null);
+    const order = await loadOrder(placed.orderId);
+    expect([order.currentTotalPrice, order.totalOutstanding, order.totalReceived]).toEqual([0, 0, 0]);
+    expect(order.financialStatus).toBe("PENDING");
+    expect(order.transactions.map((t) => [t.kind, t.status, t.message])).toEqual([["SALE", "FAILURE", "No payment is due any more"]]);
+    expect(await amountSpent("all-removed@example.com")).toBe(0);
+    expect(await stock(v.inventoryItemId)).toEqual({ available: 10, committed: 0 });
+  });
+
+  it("never offers money a pending card refund already promised back", async () => {
+    const v = await makeVariant("Pending Refund Tee", { price: 2500, available: 10 });
+    const placed = await place(orderInput({ lines: [line(v, 2)], payment: { ...card(5000), paymentIntentId: piId("pending") }, paymentTaken: true }));
+    stripe.state.refundOutcome = "pending";
+    await createRefund(ctx.store.id, placed.orderId, { amount: 3000, notifyCustomer: false }, null);
+    expect((await previewRefund(ctx.store.id, placed.orderId, {})).maxRefundable).toBe(2000);
+    expect(await userError(createRefund(ctx.store.id, placed.orderId, { amount: 2500, notifyCustomer: false }, null))).toMatch(/up to \$20\.00/);
+  });
+
+  it("keeps a paid order when its product was deleted during the payment", async () => {
+    const v = await makeVariant("Vanishing Tee", { price: 1500, available: 5 });
+    const input = orderInput({ lines: [line(v, 1)], payment: { ...card(1500), paymentIntentId: piId("vanished") }, paymentTaken: true });
+    await db.product.delete({ where: { id: v.productId } });
+    const kept = await place(input);
+    const order = await loadOrder(kept.orderId);
+    expect(order.financialStatus).toBe("PAID");
+    expect(order.lineItems.map((l) => [l.title, l.variantId, l.productId, l.quantity])).toEqual([["Vanishing Tee", null, null, 1]]);
+    expect(order.fulfillmentOrders.flatMap((fo) => fo.lineItems.map((l) => l.totalQuantity))).toEqual([1]);
+  });
+});
+
+describe("review fixes", () => {
+  it("never captures more than the order still owes", async () => {
+    const a = await makeVariant("Capture A", { price: 6000, available: 5 });
+    const b = await makeVariant("Capture B", { price: 4000, available: 5 });
+    const pi = piId("cap");
+    const placed = await place(orderInput({ lines: [line(a, 1), line(b, 1)], payment: authorization(10000, pi), paymentTaken: true }));
+    const removed = (await loadOrder(placed.orderId)).lineItems.find((l) => l.productId === b.productId)!;
+    // B can't be supplied: taken off the authorized order, no money moves
+    await createRefund(ctx.store.id, placed.orderId, { lines: [{ lineItemId: removed.id, quantity: 1, restockType: "CANCEL" }], amount: 0, notifyCustomer: false }, null);
+    await capturePayment(ctx.store.id, placed.orderId, null, null);
+    expect(stripe.state.captures).toEqual([{ paymentIntent: pi, amount: 6000 }]);
+    const order = await loadOrder(placed.orderId);
+    expect(sortedTxns(order)).toEqual([
+      ["AUTHORIZATION", "SUCCESS", 10000],
+      ["CAPTURE", "SUCCESS", 6000],
+      ["VOID", "SUCCESS", 4000],
+    ]);
+    expect([order.financialStatus, order.totalReceived, order.totalOutstanding]).toEqual(["PAID", 6000, 0]);
+
+    // every item taken off: nothing to capture
+    const other = await place(orderInput({ lines: [line(a, 1)], payment: authorization(6000, piId("cap-none")), paymentTaken: true }));
+    const only = (await loadOrder(other.orderId)).lineItems[0];
+    await createRefund(ctx.store.id, other.orderId, { lines: [{ lineItemId: only.id, quantity: 1, restockType: "CANCEL" }], amount: 0, notifyCustomer: false }, null);
+    expect(await userError(capturePayment(ctx.store.id, other.orderId, null, null))).toMatch(/Nothing is owed/);
+  });
+
+  it("a card refund Stripe didn't answer stays pending until Stripe reports it, and a repeated submit finishes it", async () => {
+    const v = await makeVariant("Timeout Tee", { price: 2500, available: 10 });
+    const pi = piId("timeout");
+    const placed = await place(orderInput({ lines: [line(v, 2)], payment: { ...card(5000), paymentIntentId: pi }, paymentTaken: true }));
+    stripe.state.refundOutcome = "network";
+    const key = randomUUID();
+    await createRefund(ctx.store.id, placed.orderId, { amount: 2000, notifyCustomer: false, idempotencyKey: key }, null);
+    let order = await loadOrder(placed.orderId);
+    const row = order.transactions.find((t) => t.kind === "REFUND")!;
+    expect([row.status, row.stripeRefundId]).toEqual(["PENDING", null]);
+    expect([order.totalRefunded, order.financialStatus]).toEqual([0, "PAID"]);
+    // nothing more can be refunded than what isn't already on its way back
+    expect((await previewRefund(ctx.store.id, placed.orderId, {})).maxRefundable).toBe(3000);
+
+    // Stripe's notification (carrying our metadata) settles it
+    await handleStripeEvent({
+      id: "evt_refund_timeout",
+      type: "refund.updated",
+      data: { object: { id: "re_timeout_1", object: "refund", status: "succeeded", amount: 2000, payment_intent: pi, metadata: { refundId: key, orderId: placed.orderId, parentTransactionId: row.parentTransactionId } } },
+    } as never);
+    order = await loadOrder(placed.orderId);
+    expect(order.transactions.find((t) => t.kind === "REFUND")).toMatchObject({ status: "SUCCESS", stripeRefundId: "re_timeout_1" });
+    expect([order.totalRefunded, order.financialStatus, order.refunds[0].totalRefunded]).toEqual([2000, "PARTIALLY_REFUNDED", 2000]);
+
+    // no answer again, then the same form is submitted a second time: the call is re-sent with the same key
+    const key2 = randomUUID();
+    await createRefund(ctx.store.id, placed.orderId, { amount: 1000, notifyCustomer: false, idempotencyKey: key2 }, null);
+    stripe.state.refundOutcome = "succeeded";
+    await createRefund(ctx.store.id, placed.orderId, { amount: 1000, notifyCustomer: false, idempotencyKey: key2 }, null);
+    order = await loadOrder(placed.orderId);
+    expect(order.refunds).toHaveLength(2);
+    expect(order.transactions.filter((t) => t.kind === "REFUND").map((t) => t.status)).toEqual(["SUCCESS", "SUCCESS"]);
+    expect(order.totalRefunded).toBe(3000);
+  });
+
+  it("refunding shipping on a cancelled order never drives its totals below zero", async () => {
+    const v = await makeVariant("Cancelled Shipping Tee", { price: 2500, available: 10 });
+    const placed = await place(orderInput({ lines: [line(v, 1)], shipping: STANDARD, payment: PAID }));
+    await cancelOrder(ctx.store.id, placed.orderId, { reason: "CUSTOMER", refund: false, restock: true, notifyCustomer: false }, null);
+    await createRefund(ctx.store.id, placed.orderId, { shipping: { fullRefund: true }, notifyCustomer: false }, null);
+    const order = await loadOrder(placed.orderId);
+    expect([order.currentSubtotalPrice, order.currentShippingPrice, order.currentTotalTax, order.currentTotalPrice]).toEqual([0, 0, 0, 0]);
+    expect(order.totalRefunded).toBe(500);
   });
 });

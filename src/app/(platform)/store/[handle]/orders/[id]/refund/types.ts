@@ -1,3 +1,4 @@
+import type { OrderFinancialStatus } from "@/lib/commerce/order-status";
 import type { SuggestedRefund } from "@/lib/commerce/refunds";
 
 /** One order line as the refund screen shows it (plain data, safe to pass to the client). */
@@ -38,8 +39,7 @@ export type RefundPageData = {
   orderId: string;
   orderName: string;
   currency: string;
-  financialStatus: string;
-  financialStatusLabel: string;
+  financialStatus: OrderFinancialStatus;
   email: string | null;
   taxesIncluded: boolean;
   totalRefunded: number;
@@ -59,4 +59,6 @@ export type RefundDraftInput = {
   amount?: number | null;
   reason?: string | null;
   notifyCustomer?: boolean;
+  /** one per submission: a retried submit (e.g. after a network error) can't refund twice */
+  idempotencyKey?: string | null;
 };

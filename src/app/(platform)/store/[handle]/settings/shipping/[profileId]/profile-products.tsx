@@ -82,13 +82,22 @@ export function ProfileProducts({ handle, profileId, profileName, products }: { 
 function ProductPicker({ handle, profileName, selected, saving, onClose, onDone }: { handle: string; profileName: string; selected: ProfileProduct[]; saving: boolean; onClose: () => void; onDone: (ids: string[]) => void }) {
   const [q, setQ] = useState("");
   const [results, setResults] = useState<ProfileProduct[] | null>(null);
+  const [searchError, setSearchError] = useState<string | null>(null);
   const [picked, setPicked] = useState<string[]>(selected.map((p) => p.id));
   useEffect(() => {
     let live = true;
     const t = setTimeout(() => {
       searchProfileProductsAction(handle, q)
-        .then((rows) => live && setResults(rows))
-        .catch(() => live && setResults([]));
+        .then((res) => {
+          if (!live) return;
+          setResults(res.ok ? res.data : []);
+          setSearchError(res.ok ? null : res.error);
+        })
+        .catch(() => {
+          if (!live) return;
+          setResults([]);
+          setSearchError("Products couldn't be loaded. Check your connection and try again.");
+        });
     }, 150);
     return () => {
       live = false;
@@ -97,7 +106,7 @@ function ProductPicker({ handle, profileName, selected, saving, onClose, onDone 
   }, [q, handle]);
   const toggle = (id: string, on: boolean) => setPicked((list) => (on ? [...list, id] : list.filter((x) => x !== id)));
   return (
-    <Dialog open onOpenChange={(o) => !o && onClose()}>
+    <Dialog open onOpenChange={(o) => !o && !saving && onClose()}>
       <DialogContent className="sm:max-w-lg">
         <DialogHeader>
           <DialogTitle>Add products</DialogTitle>
@@ -119,11 +128,18 @@ function ProductPicker({ handle, profileName, selected, saving, onClose, onDone 
             );
           })}
           {results === null && <li className="px-2 py-6 text-center text-[13px] text-[var(--p-text-subdued)]">Searching…</li>}
-          {results?.length === 0 && <li className="px-2 py-6 text-center text-[13px] text-[var(--p-text-subdued)]">No products found</li>}
+          {results?.length === 0 &&
+            (searchError ? (
+              <li role="alert" className="px-2 py-6 text-center text-[13px] text-[var(--p-critical)]">
+                {searchError}
+              </li>
+            ) : (
+              <li className="px-2 py-6 text-center text-[13px] text-[var(--p-text-subdued)]">No products found</li>
+            ))}
         </ul>
         <DialogFooter>
           <span className="mr-auto self-center text-xs text-[var(--p-text-subdued)]">{picked.length} selected</span>
-          <Button type="button" variant="outline" onClick={onClose}>
+          <Button type="button" variant="outline" onClick={onClose} disabled={saving}>
             Cancel
           </Button>
           <Button type="button" disabled={saving} onClick={() => onDone(picked)}>

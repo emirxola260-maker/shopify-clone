@@ -96,7 +96,13 @@ export function DiscountForm(props: {
         setErrors(found);
         return void toast.error("Please fix the highlighted fields.");
       }
-      const res = await saveDiscountAction(handle, discountId, payload);
+      let res: Awaited<ReturnType<typeof saveDiscountAction>>;
+      try {
+        res = await saveDiscountAction(handle, discountId, payload);
+      } catch {
+        // keep the page (and the unsaved edits) instead of falling through to the error screen
+        return void toast.error("Discount couldn't be saved. Check your connection and try again.");
+      }
       if (!res.ok) {
         setErrors(res.fieldErrors ?? (form.method === "CODE" && res.error.startsWith("The code") ? { code: [res.error] } : {}));
         return void toast.error(res.error);
@@ -122,7 +128,7 @@ export function DiscountForm(props: {
 
   const run = (fn: () => Promise<{ ok: boolean; error?: string }>, success: string, after?: () => void) =>
     start(async () => {
-      const res = await fn();
+      const res = await fn().catch(() => ({ ok: false, error: "Something went wrong. Check your connection and try again." }));
       if (!res.ok) return void toast.error(res.error ?? "Something went wrong");
       toast.success(success);
       if (after) after();
