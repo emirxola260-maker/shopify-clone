@@ -10,7 +10,8 @@ import { releaseCartReservations, reserveForCart } from "@/server/modules/invent
 import { afterOrderPlaced, placeOrder } from "@/server/modules/orders/place";
 import { snapshotAddress, type AddressInput } from "@/server/modules/orders/core";
 import { loadCheckoutContext, resolveDiscountCodes, type CheckoutContext } from "./context";
-import { assertReadyToPay, buildSnapshot, hashSnapshot, priceContext, problemMessages, rejectMessage, snapshotToOrder } from "./snapshot";
+import { amountDueOf, assertReadyToPay, buildSnapshot, giftCardsFor, hashSnapshot, priceContext, problemMessages, rejectMessage, snapshotToOrder } from "./snapshot";
+import { findGiftCardByCode, giftCardProblem, giftCardRejectionMessage, looksLikeGiftCardCode } from "@/server/modules/gift-cards";
 import { convertStripePayment } from "./stripe-orders";
 import { maybeRunCheckoutMaintenance } from "./maintenance";
 import type { CheckoutPaymentMethod, CheckoutSettingsView, CheckoutView } from "./types";
@@ -19,6 +20,8 @@ import type { CheckoutPaymentMethod, CheckoutSettingsView, CheckoutView } from "
 export const FREE_PAYMENT_METHOD_ID = "free";
 
 const TX_OPTIONS = { timeout: 60_000, maxWait: 10_000 };
+/** gift cards one checkout can combine */
+const MAX_GIFT_CARDS = 5;
 const OPEN_PI_STATUSES = new Set(["requires_payment_method", "requires_confirmation", "requires_action"]);
 
 async function load(storeId: string, cartId: string) {
@@ -61,8 +64,9 @@ function shippingCountries(ctx: CheckoutContext) {
   return list.length ? list : COUNTRIES;
 }
 
-async function paymentMethodsFor(storeId: string, total: number): Promise<CheckoutPaymentMethod[]> {
-  if (total === 0) return [{ id: FREE_PAYMENT_METHOD_ID, kind: "MANUAL", name: "No payment required", details: null }];
+/** Payment methods for what is left to pay after gift cards. */
+async function paymentMethodsFor(storeId: string, amountDue: number, giftCardsCover = false): Promise<CheckoutPaymentMethod[]> {
+  if (amountDue === 0) return [{ id: FREE_PAYMENT_METHOD_ID, kind: "MANUAL", name: giftCardsCover ? "Paid by gift card" : "No payment required", details: giftCardsCover ? "Your gift cards cover the full order total." : null }];
   const providers = await db.paymentProvider.findMany({ where: { storeId, enabled: true }, orderBy: [{ kind: "desc" }, { position: "asc" }] });
   return providers
     .filter((p) => p.kind === "MANUAL" || stripeConfigured())
@@ -74,6 +78,7 @@ function toView(ctx: CheckoutContext, pricing: PricingResult, paymentMethods: Ch
   const accepted = new Set(pricing.discounts.applications.map((a) => a.code).filter(Boolean));
   const rejected = new Map(pricing.discounts.rejected.map((r) => [r.code, r.reason]));
   const selected = pricing.delivery.selected;
+  const gift = giftCardsFor(ctx, pricing);
   return {
     cartId: ctx.cart.id,
     storeName: ctx.store.name,
@@ -81,6 +86,8 @@ function toView(ctx: CheckoutContext, pricing: PricingResult, paymentMethods: Ch
     taxesIncluded: ctx.store.taxesIncluded,
     email: ctx.cart.email,
     acceptsMarketing: ctx.cart.acceptsMarketing,
+    customer: ctx.cart.customer ? { email: ctx.cart.customer.email, name: [ctx.cart.customer.firstName, ctx.cart.customer.lastName].filter(Boolean).join(" ") || null } : null,
+    accountsEnabled: ctx.store.customerAccounts !== "DISABLED",
     shippingAddress: ctx.cart.shippingAddress,
     requiresShipping: pricing.totals.requiresShipping,
     deliveryMode: ctx.cart.selectedDeliveryMethodType === "PICK_UP" ? "PICKUP" : "SHIP",
@@ -116,6 +123,8 @@ function toView(ctx: CheckoutContext, pricing: PricingResult, paymentMethods: Ch
       return { code, applicable: ok, reason: ok ? null : reason ? rejectMessage(reason, discount) : null };
     }),
     automaticDiscounts: pricing.discounts.applications.filter((a) => a.type === "AUTOMATIC" && a.totalAllocated > 0).map((a) => ({ title: a.title, amount: a.totalAllocated })),
+    giftCards: gift.cards.map((c) => ({ id: c.id, lastCharacters: c.lastCharacters, amount: c.amount, balance: c.balance, problem: c.problem })),
+    giftCardsAccepted: ctx.store.giftCardsEnabled,
     totals: {
       subtotal: pricing.totals.subtotalBeforeDiscounts,
       lineDiscounts: pricing.totals.productDiscount,
@@ -124,6 +133,8 @@ function toView(ctx: CheckoutContext, pricing: PricingResult, paymentMethods: Ch
       shippingDiscount: pricing.totals.shippingDiscount,
       tax: pricing.totals.totalTax,
       total: pricing.totals.total,
+      giftCards: gift.covered,
+      amountDue: gift.amountDue,
     },
     paymentMethods,
     stripePublishableKey: stripeConfigured() ? (process.env.NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY ?? null) : null,
@@ -162,7 +173,8 @@ export async function getCheckoutView(storeId: string, cartId: string): Promise<
   const ctx = await load(storeId, cartId);
   if (!ctx) return null;
   const pricing = priceContext(ctx);
-  return toView(ctx, pricing, await paymentMethodsFor(storeId, pricing.totals.total));
+  const gift = giftCardsFor(ctx, pricing);
+  return toView(ctx, pricing, await paymentMethodsFor(storeId, gift.amountDue, gift.covered > 0));
 }
 
 // ───────────────────────── buyer input ─────────────────────────
@@ -170,8 +182,47 @@ export async function getCheckoutView(storeId: string, cartId: string): Promise<
 // buyer then pays through a fresh intent created for exactly the price the page shows.
 
 export async function setContact(storeId: string, cartId: string, input: { email: string; acceptsMarketing: boolean }) {
-  await loadOrThrow(storeId, cartId);
-  await db.cart.update({ where: { id: cartId }, data: { email: input.email.trim().toLowerCase(), acceptsMarketing: input.acceptsMarketing, lastActivityAt: new Date() } });
+  const ctx = await loadOrThrow(storeId, cartId);
+  const email = input.email.trim().toLowerCase();
+  // a logged-in customer checks out with their account's email
+  const accountEmail = ctx.cart.customer?.email?.toLowerCase() ?? null;
+  if (ctx.cart.customerId && accountEmail && email !== accountEmail) throw new UserError("Log out to check out with a different email");
+  await db.cart.update({ where: { id: cartId }, data: { email, acceptsMarketing: input.acceptsMarketing, lastActivityAt: new Date() } });
+  await retireOpenPayment(storeId, cartId);
+}
+
+/**
+ * Follow the storefront login: link the checkout to the logged-in customer (their email, their
+ * default address when none is entered yet, and customer-only discounts), or unlink it once they
+ * logged out. The customer always comes from the session, never from the client.
+ */
+export async function syncCheckoutCustomer(storeId: string, cartId: string, customer: { id: string; email: string | null } | null) {
+  const cart = await db.cart.findFirst({ where: { id: cartId, storeId, status: "ACTIVE" }, select: { customerId: true, email: true, shippingAddressId: true } });
+  if (!cart) return;
+  if (!customer) {
+    if (!cart.customerId) return;
+    await db.cart.update({ where: { id: cartId }, data: { customerId: null } });
+    await retireOpenPayment(storeId, cartId);
+    return;
+  }
+  const email = customer.email?.toLowerCase() ?? null;
+  if (cart.customerId === customer.id && (!email || cart.email === email)) return;
+  const profile = await db.customer.findFirst({ where: { id: customer.id, storeId }, select: { defaultAddress: true } });
+  const a = !cart.shippingAddressId ? profile?.defaultAddress : null;
+  await db.$transaction(async (tx) => {
+    const row =
+      a?.countryCode && a.address1 && a.city && a.lastName
+        ? await snapshotAddress(tx, storeId, { firstName: a.firstName, lastName: a.lastName, company: a.company, address1: a.address1, address2: a.address2, city: a.city, province: a.province, provinceCode: a.provinceCode, country: a.country, countryCode: a.countryCode, zip: a.zip, phone: a.phone })
+        : null;
+    await tx.cart.update({
+      where: { id: cartId },
+      data: {
+        customerId: customer.id,
+        email: email ?? cart.email,
+        ...(row ? { shippingAddressId: row.id, billingAddressId: row.id, billingSameAsShipping: true, countryCode: row.countryCode } : {}),
+      },
+    });
+  }, TX_OPTIONS);
   await retireOpenPayment(storeId, cartId);
 }
 
@@ -233,13 +284,20 @@ export async function selectDelivery(storeId: string, cartId: string, handle: st
   await retireOpenPayment(storeId, cartId);
 }
 
+/**
+ * The checkout's "Discount code or gift card" field: a discount code when one matches, otherwise a
+ * gift card of this store.
+ */
 export async function applyDiscountCode(storeId: string, cartId: string, rawCode: string) {
   const ctx = await loadOrThrow(storeId, cartId);
   const code = normalizeDiscountCode(rawCode);
-  if (!code) throw new UserError("Enter a discount code");
+  if (!code) throw new UserError(ctx.store.giftCardsEnabled ? "Enter a discount code or gift card" : "Enter a discount code");
   if (ctx.cart.discountCodes.includes(code)) return;
   const [resolved] = await resolveDiscountCodes(db, storeId, [code]);
-  if (!resolved.discount) throw new UserError("Enter a valid discount code");
+  if (!resolved.discount) {
+    if (ctx.store.giftCardsEnabled && looksLikeGiftCardCode(rawCode)) return applyGiftCard(ctx, rawCode);
+    throw new UserError(ctx.store.giftCardsEnabled ? "Enter a valid discount code or gift card" : "Enter a valid discount code");
+  }
   // price with the new code to see whether it applies before saving it
   const trial = priceContext({ ...ctx, codes: [...ctx.codes, resolved], cart: { ...ctx.cart, discountCodes: [...ctx.cart.discountCodes, code] } });
   const rejection = trial.discounts.rejected.find((r) => r.code === code);
@@ -250,6 +308,36 @@ export async function applyDiscountCode(storeId: string, cartId: string, rawCode
     create: { storeId, cartId, code, applicable: !rejection, discountId: resolved.discount.id, position },
     update: { applicable: !rejection, discountId: resolved.discount.id },
   });
+  await touch(cartId);
+  await retireOpenPayment(storeId, cartId);
+}
+
+async function applyGiftCard(ctx: CheckoutContext, rawCode: string) {
+  const storeId = ctx.store.id;
+  const cartId = ctx.cart.id;
+  const card = await findGiftCardByCode(db, storeId, rawCode);
+  if (!card) throw new UserError("Enter a valid discount code or gift card");
+  if (ctx.giftCards.some((g) => g.id === card.id)) return;
+  const problem = giftCardProblem(card, ctx.store.currencyCode, new Date());
+  if (problem) throw new UserError(giftCardRejectionMessage(problem));
+  if (ctx.giftCards.length >= MAX_GIFT_CARDS) throw new UserError(`You can use up to ${MAX_GIFT_CARDS} gift cards on one order`);
+  const pricing = priceContext(ctx);
+  const gift = giftCardsFor(ctx, pricing);
+  if (gift.amountDue === 0 && gift.covered > 0) throw new UserError("Your gift cards already cover this order");
+  if (ctx.lines.every((l) => l.isGiftCard)) throw new UserError("Gift cards can't be used to buy gift cards");
+  await db.cartAppliedGiftCard.upsert({
+    where: { cartId_giftCardId: { cartId, giftCardId: card.id } },
+    create: { storeId, cartId, giftCardId: card.id, amountUsed: 0, balanceAtApply: card.balance },
+    update: {},
+  });
+  await touch(cartId);
+  await retireOpenPayment(storeId, cartId);
+}
+
+/** Take an applied gift card off the checkout. */
+export async function removeGiftCard(storeId: string, cartId: string, giftCardId: string) {
+  await loadOrThrow(storeId, cartId);
+  await db.cartAppliedGiftCard.deleteMany({ where: { storeId, cartId, giftCardId } });
   await touch(cartId);
   await retireOpenPayment(storeId, cartId);
 }
@@ -338,9 +426,10 @@ export async function completeWithManualPayment(storeId: string, cartId: string,
     assertReadyToPay(ctx, pricing);
     // the cart may have changed in another tab since the buyer read the total on this page
     if (expectedPaymentKey && hashSnapshot(buildSnapshot(ctx, pricing)) !== expectedPaymentKey) throw new UserError("Your order changed. Review the new total and try again.");
-    if (free && pricing.totals.total !== 0) throw new UserError("Choose a payment method");
-    if (!free && pricing.totals.total === 0) throw new UserError("No payment is needed for this order");
     const snapshot = buildSnapshot(ctx, pricing);
+    const due = amountDueOf(snapshot);
+    if (free && due !== 0) throw new UserError("Choose a payment method");
+    if (!free && due === 0) throw new UserError("No payment is needed for this order");
     const order = await placeOrder(tx, {
       ...snapshotToOrder(snapshot),
       storeId,
@@ -377,7 +466,7 @@ export async function beginCardPayment(storeId: string, cartId: string): Promise
   const ctx = await loadOrThrow(storeId, cartId);
   const pricing = priceContext(ctx);
   assertReadyToPay(ctx, pricing);
-  if (pricing.totals.total <= 0) throw new UserError("No payment is needed for this order");
+  if (giftCardsFor(ctx, pricing).amountDue <= 0) throw new UserError("No payment is needed for this order");
   const pi = await freezeAndCreatePaymentIntent(ctx, pricing, provider.captureMethod, provider.id);
   if (!pi.client_secret) throw new Error("PaymentIntent has no client secret");
   return { clientSecret: pi.client_secret, paymentIntentId: pi.id };
@@ -388,6 +477,8 @@ async function freezeAndCreatePaymentIntent(ctx: CheckoutContext, pricing: Prici
   const cartId = ctx.cart.id;
   const snapshot = buildSnapshot(ctx, pricing);
   const hash = hashSnapshot(snapshot);
+  // the card pays what gift cards leave; the gift cards are charged when the order is placed
+  const amount = amountDueOf(snapshot);
   const stripe = getStripe();
   const currency = ctx.store.currencyCode.toLowerCase();
   const capture = captureMethod === "MANUAL" ? "manual" : "automatic";
@@ -399,7 +490,7 @@ async function freezeAndCreatePaymentIntent(ctx: CheckoutContext, pricing: Prici
   if (ctx.cart.stripePaymentIntentId) {
     const existing = await stripe.paymentIntents.retrieve(ctx.cart.stripePaymentIntentId);
     if (MOVED_ON.has(existing.status)) throw new UserError("Your payment is already being processed");
-    const same = OPEN_PI_STATUSES.has(existing.status) && existing.amount === snapshot.total && existing.metadata?.pricingHash === hash && existing.capture_method === capture && existing.currency === currency;
+    const same = OPEN_PI_STATUSES.has(existing.status) && existing.amount === amount && existing.metadata?.pricingHash === hash && existing.capture_method === capture && existing.currency === currency;
     if (same && ctx.cart.pricingHash === hash) reuse = existing;
     else if (OPEN_PI_STATUSES.has(existing.status)) await retireIntent(existing.id);
   }
@@ -434,7 +525,7 @@ async function freezeAndCreatePaymentIntent(ctx: CheckoutContext, pricing: Prici
   // 3) the intent for exactly this price (a fresh one whenever the price changed)
   let pi = reuse;
   if (!pi) {
-    const params = { amount: snapshot.total, currency, capture_method: capture, automatic_payment_methods: { enabled: true }, metadata, description: `${ctx.store.name} order` } as const;
+    const params = { amount, currency, capture_method: capture, automatic_payment_methods: { enabled: true }, metadata, description: `${ctx.store.name} order` } as const;
     pi = await stripe.paymentIntents.create(params, { idempotencyKey: `pi:${cartId}:${hash}:${capture}` });
     // an idempotent replay can hand back an intent that was cancelled since
     if (pi.status === "canceled") pi = await stripe.paymentIntents.create(params, { idempotencyKey: `pi:${cartId}:${hash}:${capture}:${Date.now()}` });

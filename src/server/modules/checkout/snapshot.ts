@@ -4,6 +4,8 @@ import { SHIPPING_TARGET, type DiscountDefinition, type DiscountRejectReason } f
 import { canonicalJson, priceCart, type PricingInput, type PricingResult } from "@/lib/commerce/pricing";
 import { UserError } from "@/lib/action";
 import { formatMoney } from "@/lib/money";
+import { planGiftCardPayments } from "@/lib/commerce/gift-cards";
+import { giftCardProblem, giftCardRejectionMessage } from "@/server/modules/gift-cards";
 import type { AddressInput } from "@/server/modules/orders/core";
 import type { PlaceOrderAllocation, PlaceOrderDiscountApplication, PlaceOrderInput, PlaceOrderLine, PlaceOrderShipping, PlaceOrderTaxLine } from "@/server/modules/orders/place";
 import type { CheckoutContext } from "./context";
@@ -35,7 +37,7 @@ export function pricingInputFor(ctx: CheckoutContext): PricingInput {
       taxable: l.taxable,
       requiresShipping: l.requiresShipping,
       weightGrams: l.weightGrams,
-      isGiftCard: false,
+      isGiftCard: l.isGiftCard,
       inventoryItemId: l.inventoryItemId,
       tracked: l.tracked,
       inventoryPolicy: l.inventoryPolicy,
@@ -60,6 +62,36 @@ export function pricingInputFor(ctx: CheckoutContext): PricingInput {
 
 export function priceContext(ctx: CheckoutContext) {
   return priceCart(pricingInputFor(ctx));
+}
+
+// ───────────────────────── gift cards ─────────────────────────
+
+/**
+ * What each applied gift card pays for this priced checkout. Cards that can no longer be spent
+ * (deactivated, expired, empty, another currency) stay listed with the reason and pay nothing.
+ */
+export function giftCardsFor(ctx: CheckoutContext, pricing: PricingResult) {
+  const priced = new Map(pricing.lines.map((l) => [l.id, l]));
+  const giftCardLines = ctx.lines.filter((l) => l.isGiftCard).reduce((s, l) => s + (priced.get(l.id)?.discountedTotal ?? l.unitPrice * l.quantity), 0);
+  const checked = ctx.giftCards.map((card) => ({ card, problem: ctx.store.giftCardsEnabled === false ? ("DISABLED" as const) : giftCardProblem(card, ctx.store.currencyCode, ctx.now) }));
+  const plan = planGiftCardPayments(
+    pricing.totals.total,
+    giftCardLines,
+    checked.filter((c) => !c.problem).map((c) => ({ id: c.card.id, balance: c.card.balance })),
+  );
+  const paid = new Map(plan.payments.map((p) => [p.giftCardId, p.amount]));
+  return {
+    cards: checked.map(({ card, problem }) => ({
+      id: card.id,
+      lastCharacters: card.lastCharacters,
+      balance: card.balance,
+      amount: paid.get(card.id) ?? 0,
+      problem: problem ? giftCardRejectionMessage(problem) : null,
+    })),
+    payments: plan.payments.filter((p) => p.amount > 0),
+    covered: plan.covered,
+    amountDue: plan.amountDue,
+  };
 }
 
 // ───────────────────────── buyer-facing wording ─────────────────────────
@@ -152,6 +184,10 @@ export type OrderSnapshot = {
   shipping: PlaceOrderShipping | null;
   taxLines: PlaceOrderTaxLine[];
   total: number;
+  /** gift cards paying part of the total (in the order they were applied) */
+  giftCards?: { giftCardId: string; lastCharacters: string; amount: number }[];
+  /** total minus gift cards: what the card or manual payment covers */
+  amountDue?: number;
   /** stock to hold while the buyer pays: (item, location) quantities from routing */
   reservations: { inventoryItemId: string; locationId: string; quantity: number }[];
 };
@@ -198,6 +234,9 @@ export function buildSnapshot(ctx: CheckoutContext, pricing: PricingResult): Ord
         }
       : null;
 
+  const gift = giftCardsFor(ctx, pricing);
+  const lastFour = new Map(gift.cards.map((c) => [c.id, c.lastCharacters]));
+
   const reservations = new Map<string, { inventoryItemId: string; locationId: string; quantity: number }>();
   for (const g of pricing.routing) {
     for (const l of g.lines) {
@@ -240,12 +279,15 @@ export function buildSnapshot(ctx: CheckoutContext, pricing: PricingResult): Ord
       inventoryItemId: byId.get(l.id)?.inventoryItemId ?? null,
       tracked: l.tracked,
       inventoryPolicy: l.inventoryPolicy,
+      isGiftCard: l.isGiftCard,
     })),
     applications,
     allocations,
     shipping,
     taxLines: pricing.tax.taxLines.map((t) => ({ lineKey: t.lineId, title: t.title, ratePpm: t.ratePpm, price: t.price, taxRateId: t.taxRateId })),
     total: pricing.totals.total,
+    giftCards: gift.payments.map((p) => ({ giftCardId: p.giftCardId, lastCharacters: lastFour.get(p.giftCardId) ?? "", amount: p.amount })),
+    amountDue: gift.amountDue,
     reservations: [...reservations.values()],
   };
 }
@@ -279,7 +321,11 @@ export function snapshotToOrder(snapshot: OrderSnapshot): Omit<PlaceOrderInput, 
     taxLines: snapshot.taxLines,
     expectedTotal: snapshot.total,
     note: snapshot.note,
+    giftCards: (snapshot.giftCards ?? []).map((g) => ({ giftCardId: g.giftCardId, amount: g.amount })),
   };
 }
+
+/** What the card or manual payment has to cover (snapshots from before gift cards: the total). */
+export const amountDueOf = (snapshot: OrderSnapshot) => snapshot.amountDue ?? snapshot.total;
 
 export const describeTotal = (snapshot: OrderSnapshot) => formatMoney(snapshot.total, snapshot.currencyCode);

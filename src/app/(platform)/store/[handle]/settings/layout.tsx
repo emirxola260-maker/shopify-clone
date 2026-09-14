@@ -1,4 +1,5 @@
 import { Suspense } from "react";
+import { getNavAccess } from "@/server/modules/staff";
 import { SettingsNav } from "./settings-nav";
 
 export default function SettingsLayout({ children, params }: LayoutProps<"/store/[handle]/settings">) {
@@ -15,5 +16,6 @@ export default function SettingsLayout({ children, params }: LayoutProps<"/store
 
 async function SettingsNavLoader({ params }: Pick<LayoutProps<"/store/[handle]/settings">, "params">) {
   const { handle } = await params;
-  return <SettingsNav handle={handle} />;
+  const access = await getNavAccess(handle).catch(() => undefined);
+  return <SettingsNav handle={handle} initialAccess={access} />;
 }

@@ -20,6 +20,8 @@ export default suspended(async function OrderStatusPage({ params }: PageProps<"/
   if (!order) notFound();
   const m = (n: number) => formatMoney(n, order.currencyCode);
   const manual = order.transactions.find((t) => t.manualPaymentGateway && t.status === "PENDING");
+  // every way the buyer paid (a gift card next to a card or manual payment), in order
+  const payments = order.transactions.filter((t) => (t.kind === "SALE" || t.kind === "AUTHORIZATION") && (t.status === "SUCCESS" || t.status === "PENDING"));
   const shipping = order.shippingLines[0];
   const pickup = shipping?.deliveryMethodType === "PICK_UP";
   const [provider, pickupLocation] = await Promise.all([
@@ -132,7 +134,17 @@ export default suspended(async function OrderStatusPage({ params }: PageProps<"/
           )}
           <div>
             <h2 className="mb-2 font-medium">Payment</h2>
-            <p className="opacity-80">{order.transactions[0]?.formattedGateway ?? "—"}</p>
+            {payments.length === 0 ? (
+              <p className="opacity-80">—</p>
+            ) : (
+              payments.map((t) => (
+                <p key={t.id} className="opacity-80">
+                  {t.gateway === "gift_card" ? `Gift card ${t.accountNumber ?? ""}`.trim() : t.formattedGateway}
+                  {payments.length > 1 && ` · ${m(t.amount)}`}
+                  {t.status === "PENDING" && " (pending)"}
+                </p>
+              ))
+            )}
           </div>
         </section>
 

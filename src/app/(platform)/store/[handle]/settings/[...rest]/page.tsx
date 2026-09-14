@@ -4,6 +4,6 @@ import { suspended } from "@/components/suspended";
 
 export default suspended(async function Placeholder({ params }: PageProps<"/store/[handle]/settings/[...rest]">) {
   const { handle, rest } = await params;
-  await requireStoreOrRedirect(handle);
+  await requireStoreOrRedirect(handle, { settings: ["read"] });
   return <ComingSoon title={titleFor(rest[0])} phase={phaseFor(rest[0])} />;
 });

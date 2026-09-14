@@ -1,4 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
+import { execSync } from "node:child_process";
 import { deflateSync } from "node:zlib";
 import { storefrontUrl } from "./urls";
 
@@ -57,12 +58,24 @@ async function addOptionValues(page: Page, option: string, values: string[]) {
   }
 }
 
+/** Handles this run created in the shared demo store; removed again after the test. */
+const created = { products: [] as string[], collections: [] as string[] };
+
+test.afterEach(() => {
+  if (!created.products.length && !created.collections.length) return;
+  execSync(`pnpm exec tsx --conditions=react-server tests/support/cleanup-demo.ts '${JSON.stringify(created)}'`, { stdio: "ignore" });
+  created.products = [];
+  created.collections = [];
+});
+
 test("catalog: create product in admin, sell it on the storefront, automated collection follows tags", async ({ page }) => {
   test.setTimeout(120_000);
   const run = Date.now().toString(36);
   const title = `E2E Jacket ${run}`;
   const handle = `e2e-jacket-${run}`;
   const tag = `e2e-${run}`;
+  created.products.push(handle);
+  created.collections.push(`e2e-tagged-${run}`);
 
   await login(page);
 

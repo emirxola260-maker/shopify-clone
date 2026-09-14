@@ -33,44 +33,56 @@ enum CustomerAccountsSetting {
 }
 
 model Store {
-  id                            String                  @id // == Organization.id
-  organization                  Organization            @relation(fields: [id], references: [id], onDelete: Cascade)
+  giftCards                     GiftCard[]
+  giftCardTransactions          GiftCardTransaction[]
+  cartAppliedGiftCards          CartAppliedGiftCard[]
+  metafieldDefinitions          MetafieldDefinition[]
+  metafields                    Metafield[]
+  metaobjectDefinitions         MetaobjectDefinition[]
+  metaobjectFieldDefinitions    MetaobjectFieldDefinition[]
+  metaobjects                   Metaobject[]
+  notificationTemplates         NotificationTemplate[]
+  notificationDeliveries        NotificationDelivery[]
+  storefrontEvents              StorefrontEvent[]
+  customerSegments              CustomerSegment[]
+  id                            String                      @id // == Organization.id
+  organization                  Organization                @relation(fields: [id], references: [id], onDelete: Cascade)
   name                          String
   email                         String
   contactEmail                  String?
   description                   String?
   shopOwnerName                 String?
-  currencyCode                  String                  @db.Char(3)
-  moneyFormat                   String                  @default("${{amount}}")
-  moneyWithCurrencyFormat       String                  @default("${{amount}} {{currency}}")
-  ianaTimezone                  String                  @default("UTC")
-  primaryLocale                 String                  @default("en")
-  unitSystem                    UnitSystem              @default(METRIC_SYSTEM)
-  weightUnit                    WeightUnit              @default(KILOGRAMS)
-  taxesIncluded                 Boolean                 @default(false)
-  taxShipping                   Boolean                 @default(false)
-  customerAccounts              CustomerAccountsSetting @default(OPTIONAL)
-  orderNumberFormatPrefix       String                  @default("#")
-  orderNumberFormatSuffix       String                  @default("")
-  nextOrderNumber               Int                     @default(1001)
-  nextDraftOrderNumber          Int                     @default(1)
+  currencyCode                  String                      @db.Char(3)
+  moneyFormat                   String                      @default("${{amount}}")
+  moneyWithCurrencyFormat       String                      @default("${{amount}} {{currency}}")
+  ianaTimezone                  String                      @default("UTC")
+  primaryLocale                 String                      @default("en")
+  unitSystem                    UnitSystem                  @default(METRIC_SYSTEM)
+  weightUnit                    WeightUnit                  @default(KILOGRAMS)
+  taxesIncluded                 Boolean                     @default(false)
+  taxShipping                   Boolean                     @default(false)
+  customerAccounts              CustomerAccountsSetting     @default(OPTIONAL)
+  orderNumberFormatPrefix       String                      @default("#")
+  orderNumberFormatSuffix       String                      @default("")
+  nextOrderNumber               Int                         @default(1001)
+  nextDraftOrderNumber          Int                         @default(1)
   address1                      String?
   address2                      String?
   city                          String?
   provinceCode                  String?
-  countryCode                   String?                 @db.Char(2)
+  countryCode                   String?                     @db.Char(2)
   zip                           String?
   phone                         String?
-  passwordEnabled               Boolean                 @default(false)
+  passwordEnabled               Boolean                     @default(false)
   storefrontPassword            String?
   storefrontPasswordMessage     String?
-  abandonedCheckoutEmailEnabled Boolean                 @default(true)
-  abandonedCheckoutDelayMinutes Int                     @default(600)
-  checkoutSettings              Json                    @default("{}")
-  giftCardsEnabled              Boolean                 @default(true)
-  setupRequired                 Boolean                 @default(true)
-  createdAt                     DateTime                @default(now())
-  updatedAt                     DateTime                @updatedAt
+  abandonedCheckoutEmailEnabled Boolean                     @default(true)
+  abandonedCheckoutDelayMinutes Int                         @default(600)
+  checkoutSettings              Json                        @default("{}")
+  giftCardsEnabled              Boolean                     @default(true)
+  setupRequired                 Boolean                     @default(true)
+  createdAt                     DateTime                    @default(now())
+  updatedAt                     DateTime                    @updatedAt
 
   staffProfiles StaffMemberProfile[]
   domains       Domain[]
@@ -926,20 +938,22 @@ enum CartStatus {
 }
 
 model Cart {
-  id             String     @id @default(uuid(7))
-  storeId        String
-  store          Store      @relation(fields: [storeId], references: [id], onDelete: Cascade)
-  status         CartStatus @default(ACTIVE)
-  visitorId      String?
-  email          String?
-  note           String?
-  attributes     Json       @default("[]")
-  currencyCode   String     @db.Char(3)
-  lastActivityAt DateTime   @default(now())
-  expiresAt      DateTime?
-  completedAt    DateTime?
-  createdAt      DateTime   @default(now())
-  updatedAt      DateTime   @updatedAt
+  appliedGiftCards CartAppliedGiftCard[]
+  storefrontEvents StorefrontEvent[]
+  id               String                @id @default(uuid(7))
+  storeId          String
+  store            Store                 @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  status           CartStatus            @default(ACTIVE)
+  visitorId        String?
+  email            String?
+  note             String?
+  attributes       Json                  @default("[]")
+  currencyCode     String                @db.Char(3)
+  lastActivityAt   DateTime              @default(now())
+  expiresAt        DateTime?
+  completedAt      DateTime?
+  createdAt        DateTime              @default(now())
+  updatedAt        DateTime              @updatedAt
 
   lines CartLine[]
 
@@ -1035,6 +1049,8 @@ enum CustomerMarketingOptInLevel {
 }
 
 model Customer {
+  giftCards                GiftCard[]                  @relation("GiftCardOwner")
+  lastLoginAt              DateTime?
   id                       String                      @id @default(uuid(7))
   storeId                  String
   store                    Store                       @relation(fields: [storeId], references: [id], onDelete: Cascade)
@@ -1331,6 +1347,9 @@ enum OrderTransactionStatus {
 }
 
 model Order {
+  giftCards                GiftCard[]
+  giftCardTransactions     GiftCardTransaction[]
+  storefrontEvents         StorefrontEvent[]
   id                       String                 @id @default(uuid(7))
   storeId                  String
   store                    Store                  @relation(fields: [storeId], references: [id], onDelete: Cascade)
@@ -1417,6 +1436,7 @@ model Order {
 }
 
 model LineItem {
+  giftCards         GiftCard[]
   id                String          @id @default(uuid(7))
   storeId           String
   store             Store           @relation(fields: [storeId], references: [id], onDelete: Cascade)
@@ -1443,6 +1463,8 @@ model LineItem {
   taxable           Boolean         @default(true)
   requiresShipping  Boolean         @default(true)
   weightGrams       Int             @default(0)
+  /// a gift card purchase: issues one GiftCard per unit once the order is paid
+  isGiftCard        Boolean         @default(false)
   customAttributes  Json            @default("[]")
   createdAt         DateTime        @default(now())
 
@@ -1554,6 +1576,8 @@ model DiscountAllocation {
 }
 
 model OrderTransaction {
+  giftCardId                 String?
+  giftCard                   GiftCard?              @relation(fields: [giftCardId], references: [id], onDelete: SetNull)
   id                         String                 @id @default(uuid(7))
   storeId                    String
   store                      Store                  @relation(fields: [storeId], references: [id], onDelete: Cascade)
@@ -1785,18 +1809,19 @@ enum OrderAdjustmentKind {
 }
 
 model Refund {
-  id              String    @id @default(uuid(7))
-  storeId         String
-  store           Store     @relation(fields: [storeId], references: [id], onDelete: Cascade)
-  orderId         String
-  order           Order     @relation(fields: [orderId], references: [id], onDelete: Cascade)
-  note            String?
-  notifyCustomer  Boolean   @default(true)
-  totalRefunded   Int       @default(0)
-  processedAt     DateTime?
-  createdByUserId String?
-  createdAt       DateTime  @default(now())
-  updatedAt       DateTime  @updatedAt
+  giftCardTransactions GiftCardTransaction[]
+  id                   String                @id @default(uuid(7))
+  storeId              String
+  store                Store                 @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  orderId              String
+  order                Order                 @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  note                 String?
+  notifyCustomer       Boolean               @default(true)
+  totalRefunded        Int                   @default(0)
+  processedAt          DateTime?
+  createdByUserId      String?
+  createdAt            DateTime              @default(now())
+  updatedAt            DateTime              @updatedAt
 
   lineItems     RefundLineItem[]
   shippingLines RefundShippingLine[]
@@ -2327,7 +2352,8 @@ model Verification {
 }
 
 model Organization {
-  id          String       @id
+  roles       OrganizationRole[]
+  id          String             @id
   name        String
   slug        String
   logo        String?
@@ -2371,4 +2397,381 @@ model Invitation {
   @@index([organizationId])
   @@index([email])
   @@map("invitation")
+}
+
+// ───────────────────────── Phase 3: gift cards ─────────────────────────
+
+enum GiftCardTransactionKind {
+  CREDIT
+  DEBIT
+}
+
+model GiftCard {
+  id                     String                @id @default(uuid(7))
+  storeId                String
+  store                  Store                 @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  /// sha256 of the normalized code (lookups); the code itself is only kept encrypted
+  codeHash               String
+  /// AES-256-GCM of the code (key derived from the server secret) so it can be re-sent to the recipient
+  codeEncrypted          String?
+  lastCharacters         String                @db.Char(4)
+  initialValue           Int
+  balance                Int
+  currencyCode           String                @db.Char(3)
+  enabled                Boolean               @default(true)
+  expiresOn              DateTime?             @db.Date
+  note                   String?
+  templateSuffix         String?
+  customerId             String?
+  customer               Customer?             @relation("GiftCardOwner", fields: [customerId], references: [id], onDelete: SetNull)
+  orderId                String?
+  order                  Order?                @relation(fields: [orderId], references: [id], onDelete: SetNull)
+  lineItemId             String?
+  lineItem               LineItem?             @relation(fields: [lineItemId], references: [id], onDelete: SetNull)
+  recipientEmail         String?
+  recipientPreferredName String?
+  recipientMessage       String?
+  sendNotificationAt     DateTime?
+  notificationSentAt     DateTime?
+  deactivatedAt          DateTime?
+  createdByUserId        String?
+  createdAt              DateTime              @default(now())
+  updatedAt              DateTime              @updatedAt
+  transactions           GiftCardTransaction[]
+  orderTransactions      OrderTransaction[]
+  cartApplications       CartAppliedGiftCard[]
+
+  @@unique([storeId, codeHash])
+  @@index([storeId, customerId])
+  @@index([storeId, lastCharacters])
+  @@index([storeId, createdAt(sort: Desc)])
+}
+
+model GiftCardTransaction {
+  id          String                  @id @default(uuid(7))
+  storeId     String
+  store       Store                   @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  giftCardId  String
+  giftCard    GiftCard                @relation(fields: [giftCardId], references: [id], onDelete: Cascade)
+  kind        GiftCardTransactionKind
+  /// positive; kind gives the direction
+  amount      Int
+  note        String?
+  orderId     String?
+  order       Order?                  @relation(fields: [orderId], references: [id], onDelete: SetNull)
+  refundId    String?
+  refund      Refund?                 @relation(fields: [refundId], references: [id], onDelete: SetNull)
+  processedAt DateTime                @default(now())
+  createdAt   DateTime                @default(now())
+
+  @@index([giftCardId, createdAt])
+  @@index([storeId])
+}
+
+model CartAppliedGiftCard {
+  id             String   @id @default(uuid(7))
+  storeId        String
+  store          Store    @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  cartId         String
+  cart           Cart     @relation(fields: [cartId], references: [id], onDelete: Cascade)
+  giftCardId     String
+  giftCard       GiftCard @relation(fields: [giftCardId], references: [id], onDelete: Cascade)
+  amountUsed     Int
+  balanceAtApply Int
+  createdAt      DateTime @default(now())
+
+  @@unique([cartId, giftCardId])
+  @@index([storeId])
+}
+
+// ───────────────────────── Phase 3: metafields and metaobjects ─────────────────────────
+
+enum MetafieldOwnerType {
+  PRODUCT
+  PRODUCTVARIANT
+  COLLECTION
+  CUSTOMER
+  ORDER
+  DRAFTORDER
+  PAGE
+  BLOG
+  ARTICLE
+  SHOP
+  LOCATION
+  MARKET
+  DISCOUNT
+}
+
+enum MetaobjectPublishStatus {
+  ACTIVE
+  DRAFT
+}
+
+model MetafieldDefinition {
+  id                       String             @id @default(uuid(7))
+  storeId                  String
+  store                    Store              @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  ownerType                MetafieldOwnerType
+  namespace                String
+  key                      String
+  name                     String
+  description              String?
+  /// "single_line_text_field", "number_integer", "list.product_reference", ...
+  type                     String
+  validations              Json               @default("[]")
+  pinnedPosition           Int?
+  storefrontAccess         Boolean            @default(true)
+  useAsCollectionCondition Boolean            @default(false)
+  createdAt                DateTime           @default(now())
+  updatedAt                DateTime           @updatedAt
+  metafields               Metafield[]
+
+  @@unique([storeId, ownerType, namespace, key])
+}
+
+/// polymorphic owner (no FK); deleting an owner removes its metafields in the same service call
+model Metafield {
+  id           String               @id @default(uuid(7))
+  storeId      String
+  store        Store                @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  ownerType    MetafieldOwnerType
+  ownerId      String
+  namespace    String
+  key          String
+  type         String
+  /// always a string; parsed per type when read
+  value        String
+  definitionId String?
+  definition   MetafieldDefinition? @relation(fields: [definitionId], references: [id], onDelete: SetNull)
+  createdAt    DateTime             @default(now())
+  updatedAt    DateTime             @updatedAt
+
+  @@unique([storeId, ownerType, ownerId, namespace, key])
+  @@index([storeId, ownerType, ownerId])
+  @@index([storeId, namespace, key])
+}
+
+model MetaobjectDefinition {
+  id                   String                      @id @default(uuid(7))
+  storeId              String
+  store                Store                       @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  type                 String
+  name                 String
+  description          String?
+  displayNameKey       String?
+  storefrontAccess     Boolean                     @default(true)
+  publishable          Boolean                     @default(false)
+  renderable           Boolean                     @default(false)
+  metaTitleKey         String?
+  metaDescriptionKey   String?
+  onlineStoreEnabled   Boolean                     @default(false)
+  onlineStoreUrlHandle String?
+  canCreateRedirects   Boolean                     @default(false)
+  createdByUserId      String?
+  createdAt            DateTime                    @default(now())
+  updatedAt            DateTime                    @updatedAt
+  fieldDefinitions     MetaobjectFieldDefinition[]
+  metaobjects          Metaobject[]
+
+  @@unique([storeId, type])
+}
+
+model MetaobjectFieldDefinition {
+  id           String               @id @default(uuid(7))
+  storeId      String
+  store        Store                @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  definitionId String
+  definition   MetaobjectDefinition @relation(fields: [definitionId], references: [id], onDelete: Cascade)
+  key          String
+  name         String
+  description  String?
+  type         String
+  required     Boolean              @default(false)
+  validations  Json                 @default("[]")
+  position     Int                  @default(0)
+
+  @@unique([definitionId, key])
+  @@index([storeId])
+}
+
+model Metaobject {
+  id              String                  @id @default(uuid(7))
+  storeId         String
+  store           Store                   @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  definitionId    String
+  definition      MetaobjectDefinition    @relation(fields: [definitionId], references: [id], onDelete: Cascade)
+  handle          String
+  displayName     String
+  /// { key: stringValue }
+  fields          Json                    @default("{}")
+  publishStatus   MetaobjectPublishStatus @default(ACTIVE)
+  templateSuffix  String?
+  createdByUserId String?
+  createdAt       DateTime                @default(now())
+  updatedAt       DateTime                @updatedAt
+
+  @@unique([definitionId, handle])
+  @@index([storeId, definitionId, updatedAt(sort: Desc)])
+}
+
+// ───────────────────────── Phase 3: notifications ─────────────────────────
+
+enum NotificationKind {
+  ORDER_CONFIRMATION
+  ORDER_CANCELLED
+  ORDER_REFUND
+  ORDER_PAYMENT_PENDING_INSTRUCTIONS
+  DRAFT_ORDER_INVOICE
+  ABANDONED_CHECKOUT
+  SHIPPING_CONFIRMATION
+  SHIPPING_UPDATE
+  OUT_FOR_DELIVERY
+  DELIVERED
+  READY_FOR_PICKUP
+  PICKED_UP
+  GIFT_CARD_CREATED
+  CUSTOMER_LOGIN_CODE
+  CUSTOMER_WELCOME
+  STAFF_NEW_ORDER
+  STAFF_PAYMENT_FAILED
+}
+
+enum NotificationChannel {
+  EMAIL
+}
+
+enum NotificationDeliveryStatus {
+  QUEUED
+  SENT
+  FAILED
+  SUPPRESSED
+}
+
+model NotificationTemplate {
+  id        String              @id @default(uuid(7))
+  storeId   String
+  store     Store               @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  kind      NotificationKind
+  channel   NotificationChannel @default(EMAIL)
+  enabled   Boolean             @default(true)
+  /// null → the built-in default
+  subject   String?
+  /// merchant intro text shown above the built-in content; null → the built-in default
+  body      String?
+  createdAt DateTime            @default(now())
+  updatedAt DateTime            @updatedAt
+
+  @@unique([storeId, kind, channel])
+}
+
+model NotificationDelivery {
+  id                String                     @id @default(uuid(7))
+  storeId           String
+  store             Store                      @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  kind              NotificationKind
+  channel           NotificationChannel        @default(EMAIL)
+  recipient         String
+  subject           String
+  status            NotificationDeliveryStatus @default(QUEUED)
+  providerMessageId String?
+  error             String?
+  orderId           String?
+  customerId        String?
+  cartId            String?
+  jobId             String?
+  sentAt            DateTime?
+  createdAt         DateTime                   @default(now())
+
+  @@index([storeId, createdAt(sort: Desc)])
+  @@index([storeId, orderId])
+}
+
+// ───────────────────────── Phase 3: analytics ─────────────────────────
+
+enum StorefrontEventType {
+  PAGE_VIEW
+  PRODUCT_VIEW
+  COLLECTION_VIEW
+  SEARCH
+  ADD_TO_CART
+  REMOVE_FROM_CART
+  CART_VIEW
+  CHECKOUT_STARTED
+  CHECKOUT_CONTACT_INFO_SUBMITTED
+  CHECKOUT_SHIPPING_INFO_SUBMITTED
+  PAYMENT_INFO_SUBMITTED
+  CHECKOUT_COMPLETED
+}
+
+/// append-only analytics stream from the storefront beacon
+model StorefrontEvent {
+  id           String              @id @default(uuid(7))
+  storeId      String
+  store        Store               @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  type         StorefrontEventType
+  occurredAt   DateTime            @default(now())
+  /// first-party visitor cookie
+  visitorId    String
+  sessionId    String?
+  customerId   String?
+  cartId       String?
+  cart         Cart?               @relation(fields: [cartId], references: [id], onDelete: SetNull)
+  orderId      String?
+  order        Order?              @relation(fields: [orderId], references: [id], onDelete: SetNull)
+  path         String?
+  referrer     String?
+  utmSource    String?
+  utmMedium    String?
+  utmCampaign  String?
+  utmTerm      String?
+  utmContent   String?
+  productId    String?
+  variantId    String?
+  collectionId String?
+  searchQuery  String?
+  quantity     Int?
+  value        Int?
+  currencyCode String?             @db.Char(3)
+  countryCode  String?             @db.Char(2)
+  deviceType   String?
+  userAgent    String?
+  data         Json?
+
+  @@index([storeId, occurredAt(sort: Desc)])
+  @@index([storeId, type, occurredAt(sort: Desc)])
+  @@index([storeId, visitorId, occurredAt])
+  @@index([storeId, sessionId])
+  @@index([storeId, productId, occurredAt])
+  @@index([cartId])
+}
+
+// ───────────────────────── Phase 3: customers and staff ─────────────────────────
+
+/// a saved customer filter ("segment"); query uses the customers list filter syntax
+model CustomerSegment {
+  id        String   @id @default(uuid(7))
+  storeId   String
+  store     Store    @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  name      String
+  query     String
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([storeId, name])
+}
+
+/// Better Auth organization plugin (dynamic access control): custom staff roles per store
+model OrganizationRole {
+  id             String       @id
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  role           String
+  /// JSON: { resource: [actions] }
+  permission     String
+  createdAt      DateTime
+  updatedAt      DateTime?
+
+  @@index([organizationId])
+  @@index([role])
+  @@map("organizationRole")
 }

@@ -91,8 +91,9 @@ export async function runJobs({ maxJobs = 50, budgetMs = 20_000 } = {}) {
     try {
       if (!handler) throw new Error(`No handler registered for ${job.type}`);
       await handler(job);
-      // updateMany: a job deleted meanwhile (its store was removed) is simply gone, not an error
-      await db.job.updateMany({ where: { id: job.id }, data: { status: "SUCCEEDED", finishedAt: new Date(), lockedAt: null, lockedBy: null } });
+      // updateMany: a job deleted meanwhile (its store was removed) is simply gone, not an error; a job
+      // re-armed by enqueue() while it ran (lockedBy cleared) stays PENDING and runs again
+      await db.job.updateMany({ where: { id: job.id, status: "RUNNING", lockedBy: worker }, data: { status: "SUCCEEDED", finishedAt: new Date(), lockedAt: null, lockedBy: null } });
     } catch (e) {
       failed++;
       const message = e instanceof Error ? e.message : String(e);
@@ -101,7 +102,7 @@ export async function runJobs({ maxJobs = 50, budgetMs = 20_000 } = {}) {
       // one job's bookkeeping must never stop the rest of the run
       await db.job
         .updateMany({
-          where: { id: job.id },
+          where: { id: job.id, status: "RUNNING", lockedBy: worker },
           data: {
             status: exhausted ? "FAILED" : "PENDING",
             lastError: message.slice(0, 2000),

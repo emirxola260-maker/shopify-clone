@@ -10,6 +10,7 @@ import {
   finalizeCardPayment,
   getCheckoutView,
   removeDiscountCode,
+  removeGiftCard,
   selectDelivery,
   setContact,
   setDeliveryMode,
@@ -63,7 +64,11 @@ export async function selectDeliveryAction(storeId: string, handle: string) {
 }
 
 export async function applyDiscountCodeAction(storeId: string, code: string) {
-  return run(storeId, (cartId) => applyDiscountCode(storeId, cartId, z.string().trim().min(1, "Enter a discount code").max(255).parse(code)));
+  return run(storeId, (cartId) => applyDiscountCode(storeId, cartId, z.string().trim().min(1, "Enter a discount code or gift card").max(255).parse(code)));
+}
+
+export async function removeGiftCardAction(storeId: string, giftCardId: string) {
+  return run(storeId, (cartId) => removeGiftCard(storeId, cartId, idSchema.parse(giftCardId)));
 }
 
 export async function removeDiscountCodeAction(storeId: string, code: string) {

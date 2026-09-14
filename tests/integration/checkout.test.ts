@@ -39,6 +39,7 @@ import {
   setDeliveryMode,
   setShippingAddress,
   startCheckout,
+  syncCheckoutCustomer,
 } from "@/server/modules/checkout";
 import { scheduleAbandonedCheckoutEmails } from "@/server/modules/checkout/maintenance";
 import type { ProductInput, VariantInput } from "@/lib/schemas/product";
@@ -167,7 +168,7 @@ describe("manual checkout", () => {
     expect(view.selectedDeliveryHandle).toBe(view.deliveryOptions[0].handle);
     expect(view.totals).toMatchObject({ shipping: 500, tax: 200, total: 4700 });
 
-    expect(await userError(applyDiscountCode(storeId(), cartId, "not-a-real-code"))).toBe("Enter a valid discount code");
+    expect(await userError(applyDiscountCode(storeId(), cartId, "not-a-real-code"))).toBe("Enter a valid discount code or gift card");
     const code = await makeCode(1000);
     await applyDiscountCode(storeId(), cartId, `  ${code.toLowerCase()} `);
     view = (await getCheckoutView(storeId(), cartId))!;
@@ -479,5 +480,56 @@ describe("card and manual payments on one checkout", () => {
     const flags = await db.event.findMany({ where: { subjectType: "ORDER", subjectId: order.id, criticalAlert: true } });
     expect(flags.map((e) => e.message)).toEqual([expect.stringContaining("also paid")]);
     expect(await db.order.count({ where: { cartId } })).toBe(1);
+  });
+});
+
+describe("logged-in customers", () => {
+  it("links the checkout to the customer, fills their default address and unlocks their discounts", async () => {
+    const customer = await db.customer.create({ data: { storeId: storeId(), email: "regular@example.com", firstName: "Grace", lastName: "Hopper" } });
+    const addr = await db.customerAddress.create({ data: { storeId: storeId(), customerId: customer.id, firstName: "Grace", lastName: "Hopper", address1: "1 Navy Way", city: "Arlington", provinceCode: "VA", countryCode: "US", zip: "22201" } });
+    await db.customer.update({ where: { id: customer.id }, data: { defaultAddressId: addr.id } });
+    const code = await makeCode(2000, { customerSelectionType: "CUSTOMERS", customerIds: [customer.id] });
+    const v = await makeVariant("Field Notes", { price: 1800 });
+    const cartId = await makeCart([{ variantId: v.id, quantity: 1 }]);
+
+    // a guest can't use a customer-only code
+    await setContact(storeId(), cartId, { email: "someone@example.com", acceptsMarketing: false });
+    await applyDiscountCode(storeId(), cartId, code);
+    let view = (await getCheckoutView(storeId(), cartId))!;
+    expect(view.customer).toBeNull();
+    expect(view.accountsEnabled).toBe(true);
+    expect(view.discountCodes).toEqual([{ code, applicable: false, reason: "Log in to use this discount code" }]);
+
+    await syncCheckoutCustomer(storeId(), cartId, { id: customer.id, email: customer.email });
+    view = (await getCheckoutView(storeId(), cartId))!;
+    expect(view.customer).toEqual({ email: "regular@example.com", name: "Grace Hopper" });
+    expect(view.email).toBe("regular@example.com");
+    // the address the guest never entered comes from the account; a typed one would be kept
+    expect(view.shippingAddress).toMatchObject({ address1: "1 Navy Way", city: "Arlington", provinceCode: "VA", countryCode: "US" });
+    expect(view.discountCodes).toEqual([{ code, applicable: true, reason: null }]);
+    expect(view.totals.lineDiscounts).toBe(360);
+    expect(await userError(setContact(storeId(), cartId, { email: "other@example.com", acceptsMarketing: false }))).toBe("Log out to check out with a different email");
+    // the same customer again changes nothing
+    await syncCheckoutCustomer(storeId(), cartId, { id: customer.id, email: customer.email });
+
+    const { orderToken } = await completeWithManualPayment(storeId(), cartId, codId);
+    const order = await db.order.findUniqueOrThrow({ where: { statusPageToken: orderToken } });
+    expect(order.customerId).toBe(customer.id);
+    expect(order.totalDiscounts).toBe(360);
+  });
+
+  it("logging out unlinks the checkout", async () => {
+    const customer = await db.customer.create({ data: { storeId: storeId(), email: "leaving@example.com" } });
+    const v = await makeVariant("Pencil Case", { price: 1200 });
+    const cartId = await readyCart([{ variantId: v.id, quantity: 1 }]);
+    await syncCheckoutCustomer(storeId(), cartId, { id: customer.id, email: customer.email });
+    expect((await getCheckoutView(storeId(), cartId))!.customer?.email).toBe("leaving@example.com");
+    await syncCheckoutCustomer(storeId(), cartId, null);
+    const view = (await getCheckoutView(storeId(), cartId))!;
+    expect(view.customer).toBeNull();
+    // the typed address stays; the email can now be changed
+    expect(view.shippingAddress?.address1).toBe("12 Market St");
+    await setContact(storeId(), cartId, { email: "guest-again@example.com", acceptsMarketing: false });
+    expect((await db.cart.findUniqueOrThrow({ where: { id: cartId } })).customerId).toBeNull();
   });
 });

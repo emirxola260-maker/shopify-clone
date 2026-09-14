@@ -50,6 +50,10 @@ export type CheckoutView = {
   taxesIncluded: boolean;
   email: string | null;
   acceptsMarketing: boolean;
+  /** the logged-in customer this checkout belongs to (email is then fixed) */
+  customer: { email: string | null; name: string | null } | null;
+  /** the store offers customer accounts (the contact section shows "Log in") */
+  accountsEnabled: boolean;
   shippingAddress: AddressInput | null;
   requiresShipping: boolean;
   deliveryMode: "SHIP" | "PICKUP";
@@ -61,6 +65,10 @@ export type CheckoutView = {
   selectedDeliveryHandle: string | null;
   discountCodes: { code: string; applicable: boolean; reason: string | null }[];
   automaticDiscounts: { title: string; amount: number }[];
+  /** applied gift cards: what each pays now (0 with a problem, e.g. deactivated since it was applied) */
+  giftCards: { id: string; lastCharacters: string; amount: number; balance: number; problem: string | null }[];
+  /** the store takes gift cards (the code field then reads "Discount code or gift card") */
+  giftCardsAccepted: boolean;
   totals: {
     subtotal: number;
     lineDiscounts: number;
@@ -69,6 +77,10 @@ export type CheckoutView = {
     shippingDiscount: number;
     tax: number;
     total: number;
+    /** paid by gift cards */
+    giftCards: number;
+    /** total minus gift cards: what the buyer still pays */
+    amountDue: number;
   };
   paymentMethods: CheckoutPaymentMethod[];
   stripePublishableKey: string | null;

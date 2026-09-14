@@ -1,7 +1,8 @@
 import Link from "next/link";
 import { cookies } from "next/headers";
 import { resolveStorefront } from "@/server/storefront/context";
-import { getCheckoutView, startCheckout } from "@/server/modules/checkout";
+import { getCheckoutView, startCheckout, syncCheckoutCustomer } from "@/server/modules/checkout";
+import { getStorefrontCustomer } from "@/server/modules/customer-accounts";
 import { suspended } from "@/components/suspended";
 import { CheckoutPage } from "@/storefront/checkout/checkout-page";
 
@@ -10,7 +11,12 @@ export const metadata = { title: "Checkout", robots: { index: false } };
 export default suspended(async function CheckoutRoute({ params }: PageProps<"/sf/[mode]/[key]/checkout">) {
   const sf = await resolveStorefront(params);
   const cartId = (await cookies()).get(`cart_${sf.store.id}`)?.value ?? null;
-  const view = cartId ? await startCheckout(sf.store.id, cartId).then(() => getCheckoutView(sf.store.id, cartId)) : null;
+  if (cartId) {
+    await startCheckout(sf.store.id, cartId);
+    // the customer comes from the session on the store's own host, never from the client
+    await syncCheckoutCustomer(sf.store.id, cartId, await getStorefrontCustomer(sf.store.id));
+  }
+  const view = cartId ? await getCheckoutView(sf.store.id, cartId) : null;
   if (!view || view.lines.length === 0) {
     return (
       <div className="mx-auto max-w-xl px-5 py-24 text-center">

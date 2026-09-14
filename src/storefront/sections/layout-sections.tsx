@@ -81,6 +81,7 @@ async function Header({ section, ctx }: SectionProps) {
       menu={menu}
       sticky={settingValue<boolean>(headerSchema.settings, section.settings, "sticky")}
       centered={settingValue<string>(headerSchema.settings, section.settings, "logo_position") === "center"}
+      accounts={ctx.sf.store.customerAccounts !== "DISABLED"}
       cartSlot={
         <Suspense fallback={null}>
           <CartCount storeId={ctx.sf.store.id} />

@@ -12,6 +12,7 @@ import { kickJobs } from "@/server/jobs/kick";
 import { getStripe } from "@/server/payments/stripe";
 import { logOrderEvent } from "./core";
 import { carrierTrackingUrl } from "@/lib/carriers";
+import { creditGiftCard } from "@/server/modules/gift-cards";
 import {
   IllegalFulfillmentOrderTransitionError,
   OrderStatusInputError,
@@ -40,7 +41,7 @@ async function lockOrder(tx: Tx, storeId: string, orderId: string) {
 export async function recomputeOrder(tx: Tx, orderId: string) {
   const order = await tx.order.findUniqueOrThrow({
     where: { id: orderId },
-    include: { transactions: true, fulfillmentOrders: { include: { lineItems: true } }, lineItems: true },
+    include: { transactions: true, fulfillmentOrders: { include: { lineItems: true } }, lineItems: { include: { _count: { select: { giftCards: true } } } } },
   });
   // A refund for more or less than the items it covers (goodwill money, a restocking fee) records the
   // difference as a REFUND_DISCREPANCY; it changes what the buyer owes without touching the items.
@@ -71,6 +72,10 @@ export async function recomputeOrder(tx: Tx, orderId: string) {
     order.lineItems.map((l) => ({ fulfilledQuantity: l.fulfilledQuantity })),
   );
   const close = orderShouldClose({ fulfillmentStatus: ful, totalOutstanding: fin.totalOutstanding, lineItems: order.lineItems.map((l) => ({ currentQuantity: l.currentQuantity })), cancelled });
+  // gift cards bought on this order are issued once it is fully paid (job GIFT_CARD_ISSUE)
+  if (!cancelled && fin.financialStatus === "PAID" && order.lineItems.some((l) => l.isGiftCard && l.currentQuantity > l._count.giftCards)) {
+    await enqueue(tx, "GIFT_CARD_ISSUE", { orderId }, { storeId: order.storeId, uniqueKey: `gift-card-issue:${orderId}` });
+  }
   return tx.order.update({
     where: { id: orderId },
     data: {
@@ -567,9 +572,15 @@ export async function createRefund(storeId: string, orderId: string, raw: unknow
           data: { storeId, orderId, kind: "REFUND", status: "PENDING", amount: part.amount, currencyCode: order.currencyCode, gateway: "stripe", formattedGateway: parent.formattedGateway, parentTransactionId: parent.id, refundId, stripePaymentIntentId: parent.stripePaymentIntentId, test: parent.test, createdByUserId: userId },
         });
       } else {
+        // gift card money goes straight back onto the card it came from
+        const toGiftCard = parent.gateway === "gift_card" && parent.giftCardId ? parent.giftCardId : null;
         await tx.orderTransaction.create({
-          data: { storeId, orderId, kind: "REFUND", status: "SUCCESS", amount: part.amount, currencyCode: order.currencyCode, gateway: parent.gateway, formattedGateway: parent.formattedGateway, manualPaymentGateway: parent.manualPaymentGateway, parentTransactionId: parent.id, refundId, createdByUserId: userId },
+          data: {
+            storeId, orderId, kind: "REFUND", status: "SUCCESS", amount: part.amount, currencyCode: order.currencyCode, gateway: parent.gateway, formattedGateway: parent.formattedGateway,
+            manualPaymentGateway: parent.manualPaymentGateway, parentTransactionId: parent.id, refundId, createdByUserId: userId, giftCardId: parent.giftCardId, accountNumber: parent.accountNumber,
+          },
         });
+        if (toGiftCard) await creditGiftCard(tx, storeId, toGiftCard, part.amount, { orderId, refundId, note: `Refund on order ${order.name}` });
       }
     }
     const units = suggested.lineItems.reduce((s, l) => s + l.quantity, 0);

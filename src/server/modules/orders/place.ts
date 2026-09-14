@@ -10,6 +10,7 @@ import { enqueue } from "@/server/jobs";
 import { kickJobs } from "@/server/jobs/kick";
 import { moveInventory } from "@/server/modules/inventory";
 import { consumeCartReservations } from "@/server/modules/inventory/reservations";
+import { giftCardRejectionMessage, spendGiftCard } from "@/server/modules/gift-cards";
 import { allocateOrderNumber, confirmationNumber, findOrCreateCustomer, logOrderEvent, snapshotAddress, type AddressInput } from "./core";
 import { recomputeOrder } from "./operations";
 
@@ -43,6 +44,8 @@ export type PlaceOrderLine = {
   inventoryItemId: string | null;
   tracked: boolean;
   inventoryPolicy: "DENY" | "CONTINUE";
+  /** a gift card purchase (issued once the order is paid) */
+  isGiftCard?: boolean;
   customAttributes?: { key: string; value: string }[];
 };
 
@@ -118,6 +121,8 @@ export type PlaceOrderInput = {
   shipping: PlaceOrderShipping | null;
   taxLines: PlaceOrderTaxLine[];
   payment: PlaceOrderPayment;
+  /** gift cards paying part of the total; `payment` covers the rest */
+  giftCards?: { giftCardId: string; amount: number }[];
   /** total the buyer saw/paid; a mismatch is a pricing bug */
   expectedTotal?: number;
   note?: string | null;
@@ -209,7 +214,14 @@ export async function placeOrder(tx: Tx, input: PlaceOrderInput): Promise<Placed
   const totals = orderTotals(input);
   const problems = [...totals.problems];
   if (input.expectedTotal !== undefined && input.expectedTotal !== totals.totalPrice) problems.push(`expected total ${input.expectedTotal} but the parts add up to ${totals.totalPrice}`);
-  if (input.payment.kind === "stripe" && input.payment.amount !== totals.totalPrice) problems.push(`card payment of ${input.payment.amount} differs from the order total ${totals.totalPrice}`);
+  const giftCardPayments = (input.giftCards ?? []).filter((g) => g.amount > 0);
+  const giftCardTotal = sum(giftCardPayments.map((g) => g.amount));
+  const giftCardLinesTotal = sum(input.lines.filter((l) => l.isGiftCard).map((l) => l.discountedTotal));
+  if (giftCardPayments.some((g) => !Number.isInteger(g.amount))) problems.push("invalid gift card amount");
+  if (new Set(giftCardPayments.map((g) => g.giftCardId)).size !== giftCardPayments.length) problems.push("a gift card is used more than once");
+  if (giftCardTotal > totals.totalPrice - giftCardLinesTotal) problems.push(`gift cards pay ${giftCardTotal} but can cover at most ${Math.max(0, totals.totalPrice - giftCardLinesTotal)}`);
+  if (input.payment.kind === "stripe" && input.payment.amount + giftCardTotal !== totals.totalPrice) problems.push(`card payment of ${input.payment.amount} plus gift cards of ${giftCardTotal} differs from the order total ${totals.totalPrice}`);
+  if (input.payment.kind === "none" && giftCardTotal !== totals.totalPrice && totals.totalPrice > 0) problems.push(`nothing pays the ${totals.totalPrice - giftCardTotal} left after gift cards`);
   // before money is taken an inconsistent price is a hard stop; afterwards we record it loudly
   if (problems.length && !input.paymentTaken) throw new Error(`Order pricing is inconsistent: ${problems.join("; ")}`);
 
@@ -267,8 +279,10 @@ export async function placeOrder(tx: Tx, input: PlaceOrderInput): Promise<Placed
   const shippingAddress = input.shippingAddress ? await snapshotAddress(tx, storeId, input.shippingAddress) : null;
   const billingAddress = input.billingAddress ? await snapshotAddress(tx, storeId, input.billingAddress) : shippingAddress;
 
-  const gatewayNames =
-    input.payment.kind === "manual" || input.payment.kind === "paid" ? [input.payment.gatewayName] : input.payment.kind === "stripe" ? ["stripe"] : [];
+  const gatewayNames = [
+    ...(giftCardPayments.length ? ["gift_card"] : []),
+    ...(input.payment.kind === "manual" || input.payment.kind === "paid" ? [input.payment.gatewayName] : input.payment.kind === "stripe" ? ["stripe"] : []),
+  ];
 
   const order = await tx.order.create({
     data: {
@@ -346,6 +360,7 @@ export async function placeOrder(tx: Tx, input: PlaceOrderInput): Promise<Placed
         taxable: l.taxable,
         requiresShipping: l.requiresShipping,
         weightGrams: l.weightGrams,
+        isGiftCard: l.isGiftCard ?? false,
         customAttributes: l.customAttributes ?? [],
       },
     });
@@ -425,15 +440,38 @@ export async function placeOrder(tx: Tx, input: PlaceOrderInput): Promise<Placed
     });
   }
 
+  // gift cards pay first, each under a row lock; before money is taken a card that can no longer
+  // cover its share stops the order, afterwards the shortfall stays owed and is flagged
+  const giftCardMessages: string[] = [];
+  const giftCardCritical: string[] = [];
+  let giftCardUsed = 0;
+  for (const g of giftCardPayments) {
+    const spent = await spendGiftCard(tx, storeId, g.giftCardId, g.amount, { orderId, orderName: name, currencyCode: input.currencyCode, now: new Date() });
+    const label = spent.lastCharacters ? `gift card ending in ${spent.lastCharacters}` : "a gift card";
+    if (spent.used < g.amount) {
+      const why = spent.problem ? giftCardRejectionMessage(spent.problem).replace(/^This gift card /, "it ") : "its balance is too low";
+      if (!input.paymentTaken) throw new UserError(spent.problem === "EMPTY" ? `The balance of your ${label} changed. Review your order and try again.` : `Your ${label} can't be used: ${why}.`);
+      giftCardCritical.push(`The ${label} covered ${formatMoney(spent.used, input.currencyCode)} of the ${formatMoney(g.amount, input.currencyCode)} it was meant to pay (${why}); the rest is still owed`);
+    }
+    if (spent.used <= 0) continue;
+    giftCardUsed += spent.used;
+    await tx.orderTransaction.create({
+      data: { storeId, orderId, kind: "SALE", status: "SUCCESS", amount: spent.used, currencyCode: input.currencyCode, gateway: "gift_card", formattedGateway: "Gift card", accountNumber: spent.lastCharacters ? `•••• ${spent.lastCharacters}` : null, giftCardId: g.giftCardId },
+    });
+    giftCardMessages.push(`A ${formatMoney(spent.used, input.currencyCode)} payment was made using the ${label}`);
+  }
+  // what the card or manual payment covers
+  const due = Math.max(0, totals.totalPrice - giftCardTotal);
+
   // payment
   const p = input.payment;
-  if (p.kind === "manual" && totals.totalPrice > 0) {
+  if (p.kind === "manual" && due > 0) {
     await tx.orderTransaction.create({
-      data: { storeId, orderId, kind: "SALE", status: "PENDING", amount: totals.totalPrice, currencyCode: input.currencyCode, gateway: "manual", formattedGateway: p.gatewayName, manualPaymentGateway: true, paymentProviderId: p.providerId },
+      data: { storeId, orderId, kind: "SALE", status: "PENDING", amount: due, currencyCode: input.currencyCode, gateway: "manual", formattedGateway: p.gatewayName, manualPaymentGateway: true, paymentProviderId: p.providerId },
     });
-  } else if (p.kind === "paid" && totals.totalPrice > 0) {
+  } else if (p.kind === "paid" && due > 0) {
     await tx.orderTransaction.create({
-      data: { storeId, orderId, kind: "SALE", status: "SUCCESS", amount: totals.totalPrice, currencyCode: input.currencyCode, gateway: "manual", formattedGateway: p.gatewayName, manualPaymentGateway: true, createdByUserId: input.createdByUserId ?? null },
+      data: { storeId, orderId, kind: "SALE", status: "SUCCESS", amount: due, currencyCode: input.currencyCode, gateway: "manual", formattedGateway: p.gatewayName, manualPaymentGateway: true, createdByUserId: input.createdByUserId ?? null },
     });
   } else if (p.kind === "stripe") {
     await tx.orderTransaction.create({
@@ -483,7 +521,7 @@ export async function placeOrder(tx: Tx, input: PlaceOrderInput): Promise<Placed
   });
 
   const groupId = randomUUID();
-  const critical: string[] = [...problems, ...limitProblems.map((m) => `Discount ${m} (order kept because the payment was already taken)`)];
+  const critical: string[] = [...problems, ...limitProblems.map((m) => `Discount ${m} (order kept because the payment was already taken)`), ...giftCardCritical];
   for (const g of groups) {
     const shortLines = g.lines.filter((l) => l.insufficientStock && l.inventoryPolicy === "DENY");
     if (shortLines.length && !input.paymentTaken) throw new UserError(`${shortLines[0].title}${shortLines[0].variantTitle ? ` (${shortLines[0].variantTitle})` : ""} is no longer available in the quantity you selected`);
@@ -492,7 +530,7 @@ export async function placeOrder(tx: Tx, input: PlaceOrderInput): Promise<Placed
       holds.push({ reason: "INVENTORY_OUT_OF_STOCK", reasonNotes: shortLines.map((l) => l.title).join(", ") });
       critical.push(`Not enough stock for ${shortLines.map((l) => l.title).join(", ")}; the fulfillment was put on hold`);
     }
-    if (input.holdUnpaid && input.payment.kind === "manual" && totals.totalPrice > 0) holds.push({ reason: "AWAITING_PAYMENT", reasonNotes: null });
+    if (input.holdUnpaid && input.payment.kind === "manual" && due > 0) holds.push({ reason: "AWAITING_PAYMENT", reasonNotes: null });
     const fo = await tx.fulfillmentOrder.create({
       data: {
         storeId,
@@ -551,8 +589,9 @@ export async function placeOrder(tx: Tx, input: PlaceOrderInput): Promise<Placed
   const placedMessage =
     input.sourceName === "draft_order" ? `Order was created from a draft order` : input.sourceName === "admin" ? `Order was created by staff` : `${input.email ?? "A customer"} placed this order`;
   await logOrderEvent(tx, storeId, orderId, "placed", placedMessage, { userId: input.createdByUserId ?? null });
-  if (p.kind === "manual" && totals.totalPrice > 0) await logOrderEvent(tx, storeId, orderId, "sale_pending", `A ${formatMoney(totals.totalPrice, input.currencyCode)} payment is pending on ${p.gatewayName}`);
-  if (p.kind === "paid" && totals.totalPrice > 0) await logOrderEvent(tx, storeId, orderId, "paid", `A ${formatMoney(totals.totalPrice, input.currencyCode)} payment was recorded (${p.gatewayName})`, { userId: input.createdByUserId ?? null });
+  for (const message of giftCardMessages) await logOrderEvent(tx, storeId, orderId, "paid", message);
+  if (p.kind === "manual" && due > 0) await logOrderEvent(tx, storeId, orderId, "sale_pending", `A ${formatMoney(due, input.currencyCode)} payment is pending on ${p.gatewayName}`);
+  if (p.kind === "paid" && due > 0) await logOrderEvent(tx, storeId, orderId, "paid", `A ${formatMoney(due, input.currencyCode)} payment was recorded (${p.gatewayName})`, { userId: input.createdByUserId ?? null });
   if (p.kind === "stripe") await logOrderEvent(tx, storeId, orderId, p.transactionKind === "AUTHORIZATION" ? "authorization" : "paid", `${p.transactionKind === "AUTHORIZATION" ? "Authorized" : "Received"} ${formatMoney(p.amount, input.currencyCode)} by card`);
   for (const message of critical) await logOrderEvent(tx, storeId, orderId, "attention", message, { critical: true });
 

@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState, useTransition } from "react";
 import { useRouter } from "next/navigation";
-import { ChevronDown, Lock, Package, Tag, Truck, X } from "lucide-react";
+import { ChevronDown, Gift, Lock, Package, Tag, Truck, X } from "lucide-react";
 import { formatMoney } from "@/lib/money";
 import { cn } from "@/lib/utils";
 import { findProvince, provinceLabel, provincesFor } from "@/lib/provinces";
@@ -13,11 +13,13 @@ import {
   completeManualAction,
   finalizeCardPaymentAction,
   removeDiscountCodeAction,
+  removeGiftCardAction,
   selectDeliveryAction,
   setContactAction,
   setDeliveryModeAction,
   setShippingAddressAction,
 } from "@/storefront/checkout-actions";
+import { logoutCustomerAction } from "@/storefront/account/actions";
 import { CardPaymentForm } from "./card-payment";
 
 type Address = NonNullable<CheckoutView["shippingAddress"]>;
@@ -362,7 +364,13 @@ export function CheckoutPage({ storeId, base, initial, defaultCountry }: { store
           });
         }}
       >
-        <input className={inputClass} placeholder="Discount code or gift card" aria-label="Discount code" value={code} onChange={(e) => setCode(e.target.value)} />
+        <input
+          className={inputClass}
+          placeholder={view.giftCardsAccepted ? "Discount code or gift card" : "Discount code"}
+          aria-label={view.giftCardsAccepted ? "Discount code or gift card" : "Discount code"}
+          value={code}
+          onChange={(e) => setCode(e.target.value)}
+        />
         <button type="submit" disabled={pending || !code.trim()} className="rounded-[var(--sf-radius)] border border-[color-mix(in_srgb,var(--sf-text)_22%,transparent)] px-4 text-sm font-medium disabled:opacity-50">
           Apply
         </button>
@@ -375,6 +383,20 @@ export function CheckoutPage({ storeId, base, initial, defaultCountry }: { store
               {d.code}
               {!d.applicable && d.reason && <span className="opacity-80">· {d.reason}</span>}
               <button type="button" aria-label={`Remove ${d.code}`} onClick={() => act(async () => void change(await removeDiscountCodeAction(storeId, d.code)))}>
+                <X className="size-3" />
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+      {view.giftCards.length > 0 && (
+        <ul className="flex flex-wrap gap-2" aria-label="Gift cards">
+          {view.giftCards.map((g) => (
+            <li key={g.id} className={cn("inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs", g.problem ? "bg-[color-mix(in_srgb,var(--sf-sale)_12%,transparent)] text-[var(--sf-sale)]" : "bg-[var(--sf-muted)]")}>
+              <Gift className="size-3" />
+              •••• {g.lastCharacters}
+              {g.problem && <span className="opacity-80">· {g.problem}</span>}
+              <button type="button" aria-label={`Remove gift card ending in ${g.lastCharacters}`} onClick={() => act(async () => void change(await removeGiftCardAction(storeId, g.id)))}>
                 <X className="size-3" />
               </button>
             </li>
@@ -406,13 +428,31 @@ export function CheckoutPage({ storeId, base, initial, defaultCountry }: { store
         {!view.taxesIncluded && (
           <div className="flex justify-between"><dt>Estimated taxes</dt><dd>{money(view.totals.tax)}</dd></div>
         )}
+        {view.giftCards
+          .filter((g) => g.amount > 0)
+          .map((g) => (
+            <div key={g.id} className="flex justify-between">
+              <dt className="inline-flex items-center gap-1.5">
+                <Gift className="size-3.5" /> Gift card •••• {g.lastCharacters}
+              </dt>
+              <dd>-{money(g.amount)}</dd>
+            </div>
+          ))}
         <div className="flex items-baseline justify-between pt-2 text-lg font-semibold">
           <dt>Total</dt>
           <dd>
             <span className="mr-1.5 text-xs font-normal opacity-60">{view.currencyCode}</span>
-            {money(view.totals.total)}
+            {money(view.totals.amountDue)}
           </dd>
         </div>
+        {view.totals.giftCards > 0 && view.giftCards.some((g) => g.amount > 0 && g.balance > g.amount) && (
+          <p className="text-right text-xs opacity-60">
+            {view.giftCards
+              .filter((g) => g.amount > 0 && g.balance > g.amount)
+              .map((g) => `${money(g.balance - g.amount)} will remain on gift card •••• ${g.lastCharacters}`)
+              .join(" · ")}
+          </p>
+        )}
         {view.taxesIncluded && view.totals.tax > 0 && <p className="text-right text-xs opacity-60">Including {money(view.totals.tax)} in taxes</p>}
       </dl>
     </div>
@@ -424,7 +464,7 @@ export function CheckoutPage({ storeId, base, initial, defaultCountry }: { store
         <span className="inline-flex items-center gap-1">
           {summaryOpen ? "Hide" : "Show"} order summary <ChevronDown className={cn("size-4 transition", summaryOpen && "rotate-180")} />
         </span>
-        <span className="font-semibold">{money(view.totals.total)}</span>
+        <span className="font-semibold">{money(view.totals.amountDue)}</span>
       </button>
       {summaryOpen && <div className="border-b border-[color-mix(in_srgb,var(--sf-text)_10%,transparent)] bg-[var(--sf-muted)] p-5 lg:hidden">{summary}</div>}
 
@@ -439,12 +479,42 @@ export function CheckoutPage({ storeId, base, initial, defaultCountry }: { store
         )}
 
         <section aria-labelledby="contact-h" className="space-y-3">
-          <h2 id="contact-h" className="text-xl font-semibold">Contact</h2>
-          <label className="block">
-            <span className="sr-only">Email</span>
-            <input className={inputClass} type="email" autoComplete="email" placeholder="Email" aria-label="Email" aria-invalid={Boolean(fieldErrors.email)} value={email} onChange={(e) => setEmail(e.target.value)} onBlur={saveContact} />
-            {fieldErrors.email && <span className="mt-1 block text-xs text-[var(--sf-sale)]">{fieldErrors.email[0]}</span>}
-          </label>
+          <div className="flex items-baseline justify-between gap-3">
+            <h2 id="contact-h" className="text-xl font-semibold">Contact</h2>
+            {!view.customer && view.accountsEnabled && (
+              <a href={`${base}/account/login?next=${encodeURIComponent(`${base}/checkout`)}`} className="text-sm underline underline-offset-4">
+                Log in
+              </a>
+            )}
+          </div>
+          {view.customer ? (
+            <div className="flex items-center justify-between gap-3 rounded-[var(--sf-radius)] border border-[color-mix(in_srgb,var(--sf-text)_22%,transparent)] px-4 py-3 text-sm">
+              <span className="min-w-0">
+                <span className="block text-xs opacity-60">Account</span>
+                <span className="block truncate">{view.customer.email ?? view.email}</span>
+              </span>
+              <button
+                type="button"
+                disabled={pending}
+                className="shrink-0 underline underline-offset-4 disabled:opacity-50"
+                onClick={() =>
+                  act(async () => {
+                    const res = await logoutCustomerAction();
+                    if (!res.ok) return setError(res.error);
+                    router.refresh();
+                  })
+                }
+              >
+                Log out
+              </button>
+            </div>
+          ) : (
+            <label className="block">
+              <span className="sr-only">Email</span>
+              <input className={inputClass} type="email" autoComplete="email" placeholder="Email" aria-label="Email" aria-invalid={Boolean(fieldErrors.email)} value={email} onChange={(e) => setEmail(e.target.value)} onBlur={saveContact} />
+              {fieldErrors.email && <span className="mt-1 block text-xs text-[var(--sf-sale)]">{fieldErrors.email[0]}</span>}
+            </label>
+          )}
           {view.settings.showMarketingOption && (
             <label className="flex items-center gap-2 text-sm">
               <input type="checkbox" checked={marketing} onChange={(e) => changeMarketing(e.target.checked)} /> Email me with news and offers
@@ -570,7 +640,7 @@ export function CheckoutPage({ storeId, base, initial, defaultCountry }: { store
                           publishableKey={view.stripePublishableKey}
                           clientSecret={currentCard.clientSecret}
                           base={base}
-                          total={money(view.totals.total)}
+                          total={money(view.totals.amountDue)}
                           disabled={pending}
                           onError={setError}
                           onOrderChanged={orderChanged}

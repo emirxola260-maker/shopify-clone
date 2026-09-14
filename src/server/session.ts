@@ -12,6 +12,8 @@ export class AuthError extends Error {
   constructor(
     public code: "UNAUTHENTICATED" | "FORBIDDEN" | "NOT_FOUND",
     message?: string,
+    /** FORBIDDEN because the user isn't a member of the store at all (not just missing a permission) */
+    public notMember = false,
   ) {
     super(message ?? code);
   }
@@ -48,7 +50,7 @@ export const requireStore = cache(async (handle: string, permission?: Permission
   });
   if (!organization || !organization.store) throw new AuthError("NOT_FOUND", "Store not found");
   const member = organization.members[0];
-  if (!member) throw new AuthError("FORBIDDEN", "You are not a member of this store");
+  if (!member) throw new AuthError("FORBIDDEN", "You are not a member of this store", true);
 
   if (permission) {
     const result = await auth.api.hasPermission({
@@ -68,7 +70,8 @@ export async function requireStoreOrRedirect(handle: string, permission?: Permis
   } catch (e) {
     if (e instanceof AuthError) {
       if (e.code === "UNAUTHENTICATED") redirect(`/login?next=${encodeURIComponent(`/store/${handle}`)}`);
-      if (e.code === "NOT_FOUND") redirect("/stores");
+      // a non-member can't open the store home either: sending them there would loop
+      if (e.code === "NOT_FOUND" || e.notMember) redirect("/stores");
       redirect(`/store/${handle}?forbidden=1`);
     }
     throw e;

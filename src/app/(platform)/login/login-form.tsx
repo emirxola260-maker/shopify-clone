@@ -4,6 +4,7 @@ import { useState, useTransition } from "react";
 import { useRouter } from "next/navigation";
 import { toast } from "sonner";
 import { authClient } from "@/lib/auth-client";
+import { safeNextPath } from "@/lib/safe-next";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -27,7 +28,7 @@ export function LoginForm({ next }: { next?: string }) {
           });
           if (error) return setError(error.message ?? "Could not log in");
           toast.success("Welcome back");
-          router.push(next && next.startsWith("/") ? next : "/stores");
+          router.push(safeNextPath(next) ?? "/stores");
           router.refresh();
         });
       }}

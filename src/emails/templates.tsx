@@ -122,3 +122,49 @@ export function StaffNewOrderEmail({ order, adminUrl }: { order: EmailOrder; adm
     </EmailLayout>
   );
 }
+
+/** A new gift card: the full code, its value and (for gifts) the sender's message. */
+export function GiftCardCreatedEmail({
+  storeName,
+  storeUrl,
+  code,
+  value,
+  currency,
+  expiresOn,
+  recipientName,
+  senderMessage,
+}: {
+  storeName: string;
+  storeUrl: string;
+  code: string;
+  value: number;
+  currency: string;
+  expiresOn: string | null;
+  recipientName: string | null;
+  senderMessage: string | null;
+}) {
+  return (
+    <EmailLayout preview={`Your ${money(value, currency)} gift card for ${storeName}`} storeName={storeName} storeUrl={storeUrl}>
+      <Title>{recipientName ? `${recipientName}, here's your gift card` : "Here's your gift card"}</Title>
+      <Paragraph>
+        Use this {money(value, currency)} gift card at {storeName} by entering the code at checkout.
+      </Paragraph>
+      {senderMessage ? <Paragraph>&ldquo;{senderMessage}&rdquo;</Paragraph> : null}
+      <Text style={{ fontSize: "24px", fontWeight: 700, letterSpacing: "3px", margin: "16px 0", fontFamily: "monospace" }}>{code}</Text>
+      {expiresOn ? <Paragraph>This gift card expires on {expiresOn}.</Paragraph> : <Paragraph>This gift card doesn&apos;t expire.</Paragraph>}
+      <Cta href={storeUrl}>Visit the store</Cta>
+    </EmailLayout>
+  );
+}
+
+/** One-time login code for a storefront customer account. */
+export function CustomerLoginCodeEmail({ storeName, storeUrl, code, minutes }: { storeName: string; storeUrl: string; code: string; minutes: number }) {
+  return (
+    <EmailLayout preview={`${code} is your login code for ${storeName}`} storeName={storeName} storeUrl={storeUrl}>
+      <Title>Your login code</Title>
+      <Paragraph>Enter this code to log in to your {storeName} account. It expires in {minutes} minutes.</Paragraph>
+      <Text style={{ fontSize: "28px", fontWeight: 700, letterSpacing: "6px", margin: "16px 0" }}>{code}</Text>
+      <Paragraph>If you didn&apos;t try to log in, you can ignore this email.</Paragraph>
+    </EmailLayout>
+  );
+}

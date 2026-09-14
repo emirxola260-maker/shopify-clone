@@ -12,10 +12,15 @@ import {
   type LucideIcon,
 } from "lucide-react";
 
+/** Store resource whose "read" permission a section needs (see src/server/permissions.ts). */
+export type NavResource = "products" | "orders" | "customers" | "discounts" | "content" | "analytics" | "settings" | "staff";
+
 export type NavItem = {
   label: string;
   href: string; // relative to /store/{handle}
   icon: LucideIcon;
+  /** Hidden from members without this resource's read permission (no resource: always shown). */
+  resource?: NavResource;
   children?: { label: string; href: string }[];
 };
 
@@ -26,6 +31,7 @@ export const adminNav: NavItem[] = [
     label: "Orders",
     href: "/orders",
     icon: ShoppingCart,
+    resource: "orders",
     children: [
       { label: "Drafts", href: "/orders/drafts" },
       { label: "Abandoned checkouts", href: "/orders/abandoned" },
@@ -35,6 +41,7 @@ export const adminNav: NavItem[] = [
     label: "Products",
     href: "/products",
     icon: Package,
+    resource: "products",
     children: [
       { label: "Collections", href: "/products/collections" },
       { label: "Inventory", href: "/products/inventory" },
@@ -45,21 +52,23 @@ export const adminNav: NavItem[] = [
     label: "Customers",
     href: "/customers",
     icon: Users,
+    resource: "customers",
     children: [{ label: "Segments", href: "/customers/segments" }],
   },
   {
     label: "Content",
     href: "/content",
     icon: FileText,
+    resource: "content",
     children: [
       { label: "Metaobjects", href: "/content/metaobjects" },
       { label: "Files", href: "/content/files" },
       { label: "Menus", href: "/online-store/navigation" },
     ],
   },
-  { label: "Analytics", href: "/analytics", icon: BarChart3, children: [{ label: "Reports", href: "/analytics/reports" }] },
+  { label: "Analytics", href: "/analytics", icon: BarChart3, resource: "analytics", children: [{ label: "Reports", href: "/analytics/reports" }] },
   { label: "Marketing", href: "/marketing", icon: Megaphone },
-  { label: "Discounts", href: "/discounts", icon: Tag },
+  { label: "Discounts", href: "/discounts", icon: Tag, resource: "discounts" },
 ];
 
 export const salesChannels: NavItem[] = [
@@ -67,6 +76,7 @@ export const salesChannels: NavItem[] = [
     label: "Online Store",
     href: "/online-store",
     icon: Store,
+    resource: "content",
     children: [
       { label: "Themes", href: "/online-store/themes" },
       { label: "Blog posts", href: "/online-store/blogs" },
@@ -77,24 +87,32 @@ export const salesChannels: NavItem[] = [
   },
 ];
 
-export const settingsNav: NavItem = { label: "Settings", href: "/settings", icon: Settings };
+/**
+ * Settings entry of the sidebar. Shown to members who can read settings or staff; staff-only
+ * members land on Users and permissions (the settings pages themselves need settings access).
+ */
+export const settingsNav: NavItem = { label: "Settings", href: "/settings", icon: Settings, resource: "settings" };
+export const STAFF_SETTINGS_HREF = "/settings/users";
 
-export const settingsSections = [
-  { label: "General", href: "" },
-  { label: "Plan", href: "/plan" },
-  { label: "Billing", href: "/billing" },
-  { label: "Users and permissions", href: "/users" },
-  { label: "Payments", href: "/payments" },
-  { label: "Checkout", href: "/checkout" },
-  { label: "Customer accounts", href: "/customer-accounts" },
-  { label: "Shipping and delivery", href: "/shipping" },
-  { label: "Taxes and duties", href: "/taxes" },
-  { label: "Locations", href: "/locations" },
-  { label: "Markets", href: "/markets" },
-  { label: "Domains", href: "/domains" },
-  { label: "Notifications", href: "/notifications" },
-  { label: "Custom data", href: "/custom-data" },
-  { label: "Languages", href: "/languages" },
-  { label: "Policies", href: "/policies" },
-  { label: "Store activity log", href: "/activity" },
+export type SettingsSection = { label: string; href: string; resource: NavResource };
+
+export const settingsSections: SettingsSection[] = [
+  { label: "General", href: "", resource: "settings" },
+  { label: "Plan", href: "/plan", resource: "settings" },
+  { label: "Billing", href: "/billing", resource: "settings" },
+  { label: "Users and permissions", href: "/users", resource: "staff" },
+  { label: "Roles", href: "/roles", resource: "staff" },
+  { label: "Payments", href: "/payments", resource: "settings" },
+  { label: "Checkout", href: "/checkout", resource: "settings" },
+  { label: "Customer accounts", href: "/customer-accounts", resource: "settings" },
+  { label: "Shipping and delivery", href: "/shipping", resource: "settings" },
+  { label: "Taxes and duties", href: "/taxes", resource: "settings" },
+  { label: "Locations", href: "/locations", resource: "settings" },
+  { label: "Markets", href: "/markets", resource: "settings" },
+  { label: "Domains", href: "/domains", resource: "settings" },
+  { label: "Notifications", href: "/notifications", resource: "settings" },
+  { label: "Custom data", href: "/custom-data", resource: "settings" },
+  { label: "Languages", href: "/languages", resource: "settings" },
+  { label: "Policies", href: "/policies", resource: "settings" },
+  { label: "Store activity log", href: "/activity", resource: "settings" },
 ];

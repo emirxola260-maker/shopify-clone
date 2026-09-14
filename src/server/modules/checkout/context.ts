@@ -37,6 +37,20 @@ export type CheckoutCartLine = {
   collectionIds: string[];
   /** product is active and published */
   purchasable: boolean;
+  /** a gift card product: never discounted or taxed, and gift cards can't pay for it */
+  isGiftCard: boolean;
+};
+
+/** A gift card the buyer applied to this checkout, with what it can still pay. */
+export type CheckoutGiftCard = {
+  id: string;
+  lastCharacters: string;
+  balance: number;
+  currencyCode: string;
+  enabled: boolean;
+  deactivatedAt: Date | null;
+  expiresOn: Date | null;
+  appliedAt: Date;
 };
 
 export type CheckoutPickupLocation = {
@@ -138,6 +152,7 @@ export async function loadCheckoutContext(client: Client, storeId: string, cartI
                   status: true,
                   publishedAt: true,
                   vendor: true,
+                  isGiftCard: true,
                   collections: { select: { collectionId: true } },
                   media: { take: 1, orderBy: { position: "asc" }, include: { mediaFile: { select: { url: true } } } },
                 },
@@ -149,9 +164,13 @@ export async function loadCheckoutContext(client: Client, storeId: string, cartI
         },
       },
       discountCodes: { orderBy: { position: "asc" } },
+      appliedGiftCards: {
+        orderBy: { createdAt: "asc" },
+        include: { giftCard: { select: { id: true, storeId: true, lastCharacters: true, balance: true, currencyCode: true, enabled: true, deactivatedAt: true, expiresOn: true } } },
+      },
       shippingAddress: true,
       billingAddress: true,
-      customer: { select: { id: true, taxExempt: true, email: true } },
+      customer: { select: { id: true, taxExempt: true, email: true, firstName: true, lastName: true } },
       order: { select: { id: true, statusPageToken: true } },
     },
   });
@@ -159,7 +178,7 @@ export async function loadCheckoutContext(client: Client, storeId: string, cartI
 
   const store = await client.store.findUniqueOrThrow({
     where: { id: storeId },
-    select: { id: true, name: true, currencyCode: true, taxesIncluded: true, taxShipping: true, countryCode: true, provinceCode: true, checkoutSettings: true, customerAccounts: true },
+    select: { id: true, name: true, currencyCode: true, taxesIncluded: true, taxShipping: true, countryCode: true, provinceCode: true, checkoutSettings: true, customerAccounts: true, giftCardsEnabled: true },
   });
 
   const lines: CheckoutCartLine[] = cart.lines.map((l) => {
@@ -184,8 +203,12 @@ export async function loadCheckoutContext(client: Client, storeId: string, cartI
       deliveryProfileId: v.deliveryProfileId,
       collectionIds: v.product.collections.map((c) => c.collectionId),
       purchasable: v.product.status === "ACTIVE" && Boolean(v.product.publishedAt),
+      isGiftCard: v.product.isGiftCard,
     };
   });
+  const giftCards: CheckoutGiftCard[] = cart.appliedGiftCards
+    .filter((a) => a.giftCard.storeId === storeId)
+    .map((a) => ({ ...a.giftCard, appliedAt: a.createdAt }));
 
   // stock: available everywhere, plus what this cart already holds in reservations
   const trackedItemIds = [...new Set(lines.filter((l) => l.tracked).map((l) => l.inventoryItemId))];
@@ -281,6 +304,7 @@ export async function loadCheckoutContext(client: Client, storeId: string, cartI
       acceptsMarketing: cart.acceptsMarketing,
       note: cart.note,
       customerId: cart.customerId,
+      customer: cart.customer ? { email: cart.customer.email, firstName: cart.customer.firstName, lastName: cart.customer.lastName } : null,
       taxExempt: cart.customer?.taxExempt ?? false,
       shippingAddress: toAddressInput(cart.shippingAddress),
       billingAddress: toAddressInput(cart.billingAddress),
@@ -297,6 +321,7 @@ export async function loadCheckoutContext(client: Client, storeId: string, cartI
       order: cart.order,
       discountCodes: cart.discountCodes.map((c) => c.code),
     },
+    giftCards,
     lines,
     stockLevels,
     locations,

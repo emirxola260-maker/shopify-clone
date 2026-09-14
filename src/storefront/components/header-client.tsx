@@ -16,6 +16,7 @@ export function HeaderClient({
   sticky,
   centered,
   cartSlot,
+  accounts = true,
 }: {
   storeName: string;
   logoUrl: string | null;
@@ -24,6 +25,8 @@ export function HeaderClient({
   sticky: boolean;
   centered: boolean;
   cartSlot: React.ReactNode;
+  /** the store offers customer accounts (otherwise no Account links, as their pages only say so) */
+  accounts?: boolean;
 }) {
   const { href } = useStorefront();
   const [mobileOpen, setMobileOpen] = useState(false);
@@ -75,9 +78,11 @@ export function HeaderClient({
           <button type="button" aria-label="Search" onClick={() => setSearchOpen(true)}>
             <Search className="size-5" />
           </button>
-          <Link href={href("/account")} aria-label="Account" className="hidden sm:block">
-            <User className="size-5" />
-          </Link>
+          {accounts && (
+            <Link href={href("/account")} aria-label="Account" className="hidden sm:block">
+              <User className="size-5" />
+            </Link>
+          )}
           {cartSlot}
         </div>
       </div>
@@ -108,11 +113,13 @@ export function HeaderClient({
                   )}
                 </li>
               ))}
-              <li>
-                <Link href={href("/account")} onClick={() => setMobileOpen(false)} className="block py-2 text-lg">
-                  Account
-                </Link>
-              </li>
+              {accounts && (
+                <li>
+                  <Link href={href("/account")} onClick={() => setMobileOpen(false)} className="block py-2 text-lg">
+                    Account
+                  </Link>
+                </li>
+              )}
             </ul>
           </div>
         </div>

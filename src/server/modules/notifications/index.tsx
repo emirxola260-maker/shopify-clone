@@ -6,10 +6,12 @@ import { platformUrl, storefrontUrl } from "@/lib/hosts";
 import { getDraftInvoice } from "@/server/modules/draft-orders";
 import { carrierTrackingUrl } from "@/lib/carriers";
 import { readCheckoutSettings } from "@/lib/schemas/checkout-settings";
+import { decryptGiftCardCode, formatGiftCardCode } from "@/server/modules/gift-cards";
 import type { EmailOrder } from "@/emails/components";
 import {
   AbandonedCheckoutEmail,
   DraftOrderInvoiceEmail,
+  GiftCardCreatedEmail,
   OrderCancelledEmail,
   OrderConfirmationEmail,
   ReadyForPickupEmail,
@@ -26,14 +28,16 @@ export type EmailKind =
   | "ORDER_REFUND"
   | "ORDER_CANCELLED"
   | "ABANDONED_CHECKOUT"
-  | "DRAFT_ORDER_INVOICE";
+  | "DRAFT_ORDER_INVOICE"
+  | "GIFT_CARD_CREATED";
 
 export type EmailJobPayload =
   | { kind: "ORDER_CONFIRMATION" | "STAFF_NEW_ORDER" | "ORDER_CANCELLED"; orderId: string }
   | { kind: "SHIPPING_CONFIRMATION" | "READY_FOR_PICKUP"; orderId: string; fulfillmentId: string }
   | { kind: "ORDER_REFUND"; orderId: string; refundId: string }
   | { kind: "ABANDONED_CHECKOUT"; cartId: string }
-  | { kind: "DRAFT_ORDER_INVOICE"; draftOrderId: string; to: string; subject?: string; message?: string | null };
+  | { kind: "DRAFT_ORDER_INVOICE"; draftOrderId: string; to: string; subject?: string; message?: string | null }
+  | { kind: "GIFT_CARD_CREATED"; giftCardId: string; to?: string | null };
 
 const addressLines = (a: { firstName: string | null; lastName: string | null; company: string | null; address1: string | null; address2: string | null; city: string | null; provinceCode: string | null; zip: string | null; countryCode: string | null; phone: string | null } | null) =>
   a
@@ -99,7 +103,8 @@ async function toEmailOrder(order: LoadedOrder): Promise<EmailOrder> {
     taxesIncluded: order.taxesIncluded,
     total: order.totalPrice,
     shippingAddress: addressLines(order.shippingAddress),
-    paymentMethod: order.transactions[0]?.formattedGateway ?? null,
+    // "Gift card •••• 7K2P, Cash on Delivery (COD)" when a gift card paid part of it
+    paymentMethod: [...new Set(order.transactions.filter((t) => t.status === "SUCCESS" || t.status === "PENDING").map((t) => (t.gateway === "gift_card" ? `Gift card ${t.accountNumber ?? ""}`.trim() : t.formattedGateway)))].join(", ") || null,
     paymentInstructions: manual ? (provider?.instructions || provider?.additionalDetails || "We'll confirm your order when payment is received.") : null,
   };
 }
@@ -199,6 +204,30 @@ export async function sendNotification(payload: EmailJobPayload) {
       };
       const res = await deliver(draft.storeId, payload.to, payload.subject ?? `Invoice ${draft.name}`, <DraftOrderInvoiceEmail order={data} payUrl={`${url.replace(/\/$/, "")}/invoices/${draft.invoiceToken}`} message={payload.message ?? null} />);
       await db.draftOrder.update({ where: { id: draft.id }, data: { status: draft.status === "COMPLETED" ? "COMPLETED" : "INVOICE_SENT", invoiceSentAt: new Date() } });
+      return res;
+    }
+    case "GIFT_CARD_CREATED": {
+      const card = await db.giftCard.findUniqueOrThrow({ where: { id: payload.giftCardId }, include: { customer: { select: { email: true, firstName: true } }, order: { select: { email: true } } } });
+      const code = decryptGiftCardCode(card.codeEncrypted);
+      if (!code || !card.enabled) return { skipped: true as const };
+      const { store, url } = await storeContext(card.storeId);
+      const to = payload.to || card.recipientEmail || card.customer?.email || card.order?.email;
+      const res = await deliver(
+        card.storeId,
+        to,
+        `Your ${store.name} gift card`,
+        <GiftCardCreatedEmail
+          storeName={store.name}
+          storeUrl={url}
+          code={formatGiftCardCode(code)}
+          value={card.balance}
+          currency={card.currencyCode}
+          expiresOn={card.expiresOn ? card.expiresOn.toISOString().slice(0, 10) : null}
+          recipientName={card.recipientPreferredName ?? card.customer?.firstName ?? null}
+          senderMessage={card.recipientEmail ? card.recipientMessage : null}
+        />,
+      );
+      if (!res.skipped) await db.giftCard.update({ where: { id: card.id }, data: { notificationSentAt: new Date() } });
       return res;
     }
   }

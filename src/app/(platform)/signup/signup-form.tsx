@@ -8,7 +8,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 
-export function SignupForm() {
+export function SignupForm({ next, email }: { next?: string; email?: string }) {
   const router = useRouter();
   const [pending, start] = useTransition();
   const [error, setError] = useState<string | null>(null);
@@ -28,7 +28,7 @@ export function SignupForm() {
           });
           if (error) return setError(error.message ?? "Could not create the account");
           toast.success("Account created. Check your inbox to verify your email.");
-          router.push("/stores");
+          router.push(next ?? "/stores");
           router.refresh();
         });
       }}
@@ -39,7 +39,7 @@ export function SignupForm() {
       </div>
       <div className="space-y-1.5">
         <Label htmlFor="email">Email</Label>
-        <Input id="email" name="email" type="email" autoComplete="email" required />
+        <Input id="email" name="email" type="email" autoComplete="email" required defaultValue={email} />
       </div>
       <div className="space-y-1.5">
         <Label htmlFor="password">Password</Label>

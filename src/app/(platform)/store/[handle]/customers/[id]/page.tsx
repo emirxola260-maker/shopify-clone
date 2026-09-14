@@ -1,0 +1,63 @@
+import { notFound } from "next/navigation";
+import { requireStoreOrRedirect } from "@/server/session";
+import { customerTagSuggestions, getCustomerProfile } from "@/server/modules/customers";
+import { dateLabel } from "@/lib/customers/format";
+import { suspended } from "@/components/suspended";
+import { customerPermissions } from "../_lib/access";
+import { buildProfileView } from "./_components/profile-view";
+import { CustomerHeader } from "./_components/customer-header";
+import { LastOrderCard, OrdersCard, OverviewCard } from "./_components/summary-cards";
+import { Timeline } from "./_components/timeline";
+import { ContactCard } from "./_components/contact-card";
+import { MarketingCard } from "./_components/marketing-card";
+import { AddressesCard } from "./_components/addresses-card";
+import { NotesCard, TagsCard, TaxCard } from "./_components/detail-cards";
+
+export const metadata = { title: "Customer" };
+
+export default suspended(async function CustomerPage({ params }: PageProps<"/store/[handle]/customers/[id]">) {
+  const { handle, id } = await params;
+  const { store } = await requireStoreOrRedirect(handle, { customers: ["read"] });
+  if (id.length > 64) notFound();
+  const profile = await getCustomerProfile(store.id, id);
+  if (!profile) notFound();
+
+  const [{ canWrite }, tagSuggestions] = await Promise.all([customerPermissions(handle), customerTagSuggestions(store.id)]);
+  // request-time (the session check above made this render dynamic): relative labels
+  const now = new Date();
+  const view = buildProfileView(profile, { handle, timeZone: store.ianaTimezone, now });
+  const todayLabel = dateLabel(now, store.ianaTimezone);
+  const yesterdayLabel = dateLabel(new Date(now.getTime() - 86_400_000), store.ianaTimezone);
+  const currency = store.currencyCode;
+
+  return (
+    <div className="mx-auto w-full max-w-6xl px-4 py-5 sm:px-6">
+      <CustomerHeader handle={handle} customerId={view.id} name={view.name} subtitle={view.subtitle} canWrite={canWrite} orderCount={view.orderCount} />
+
+      <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_320px]">
+        <div className="min-w-0 space-y-4">
+          <OverviewCard amountSpent={view.amountSpent} currency={currency} orders={view.numberOfOrders} customerSince={view.customerSince} customerSinceTitle={view.customerSinceTitle} />
+          <LastOrderCard order={view.lastOrder} lines={view.lastOrderLines} currency={currency} />
+          <OrdersCard orders={view.orders} total={view.orderCount} allHref={view.ordersSearchHref} currency={currency} />
+          <Timeline handle={handle} customerId={view.id} entries={view.timeline} canWrite={canWrite} todayLabel={todayLabel} yesterdayLabel={yesterdayLabel} />
+        </div>
+
+        <aside className="min-w-0 space-y-4 self-start" aria-label="Customer details">
+          <ContactCard handle={handle} customerId={view.id} contact={view.contact} canWrite={canWrite} />
+          <MarketingCard handle={handle} customerId={view.id} marketing={view.marketing} canWrite={canWrite} />
+          <AddressesCard
+            handle={handle}
+            customerId={view.id}
+            addresses={view.addresses}
+            defaultCountry={store.countryCode ?? "US"}
+            defaultName={{ firstName: view.contact.firstName, lastName: view.contact.lastName }}
+            canWrite={canWrite}
+          />
+          <TaxCard handle={handle} customerId={view.id} taxExempt={view.taxExempt} canWrite={canWrite} />
+          <TagsCard handle={handle} customerId={view.id} tags={view.tags} suggestions={tagSuggestions} canWrite={canWrite} />
+          <NotesCard handle={handle} customerId={view.id} note={view.note} canWrite={canWrite} />
+        </aside>
+      </div>
+    </div>
+  );
+});

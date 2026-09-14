@@ -13,11 +13,13 @@ export {
   getCheckoutView,
   onCartChanged,
   removeDiscountCode,
+  removeGiftCard,
   selectDelivery,
   setContact,
   setDeliveryMode,
   setShippingAddress,
   startCheckout,
+  syncCheckoutCustomer,
 } from "./service";
 export { convertStripePayment, handleStripeEvent, type WebhookOutcome } from "./stripe-orders";
 export { runCheckoutMaintenance } from "./maintenance";
