@@ -54,13 +54,20 @@ export function registerJobHandler(type: JobType, handler: Handler) {
   handlers.set(type, handler);
 }
 
-/** Claim the next due job with SKIP LOCKED so concurrent runners never process the same job. */
+/**
+ * Claim the next due job with SKIP LOCKED so concurrent runners never process the same job.
+ *
+ * Job.runAt and Job.lockedAt are `timestamp without time zone` holding UTC (Prisma's convention); a
+ * bare now() is a timestamptz that Postgres would read through the session's TimeZone, claiming a
+ * retry hours early on any server not set to UTC. `now() at time zone 'UTC'` is the naive UTC instant
+ * those columns hold.
+ */
 async function claim(worker: string): Promise<JobRow | null> {
   const rows = await db.$queryRaw<JobRow[]>`
-    UPDATE "Job" SET "status" = 'RUNNING', "lockedAt" = now(), "lockedBy" = ${worker}, "attempts" = "attempts" + 1, "updatedAt" = now()
+    UPDATE "Job" SET "status" = 'RUNNING', "lockedAt" = (now() at time zone 'UTC'), "lockedBy" = ${worker}, "attempts" = "attempts" + 1, "updatedAt" = (now() at time zone 'UTC')
     WHERE "id" = (
       SELECT "id" FROM "Job"
-      WHERE "status" = 'PENDING' AND "runAt" <= now()
+      WHERE "status" = 'PENDING' AND "runAt" <= (now() at time zone 'UTC')
       ORDER BY "priority", "runAt"
       LIMIT 1
       FOR UPDATE SKIP LOCKED
@@ -73,7 +80,7 @@ async function claim(worker: string): Promise<JobRow | null> {
 const STALE_MS = 10 * 60_000;
 
 async function recoverStale() {
-  await db.$executeRaw`UPDATE "Job" SET "status" = 'PENDING', "lockedAt" = NULL, "lockedBy" = NULL WHERE "status" = 'RUNNING' AND "lockedAt" < now() - (${STALE_MS} * interval '1 millisecond')`;
+  await db.$executeRaw`UPDATE "Job" SET "status" = 'PENDING', "lockedAt" = NULL, "lockedBy" = NULL WHERE "status" = 'RUNNING' AND "lockedAt" < (now() at time zone 'UTC') - (${STALE_MS} * interval '1 millisecond')`;
 }
 
 /** Process due jobs until none are left or the time budget runs out. */

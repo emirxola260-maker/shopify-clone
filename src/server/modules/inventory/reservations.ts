@@ -23,11 +23,11 @@ const byStockRow = (a: ClaimedRow, b: ClaimedRow) => (a.inventoryItemId + a.loca
 async function claimOpenForCart(tx: Tx, storeId: string, cartId: string, column: "consumedAt" | "releasedAt") {
   const rows = await (column === "consumedAt"
     ? tx.$queryRaw<ClaimedRow[]>`
-        UPDATE "InventoryReservation" SET "consumedAt" = now()
+        UPDATE "InventoryReservation" SET "consumedAt" = (now() at time zone 'UTC')
         WHERE "storeId" = ${storeId} AND "cartId" = ${cartId} AND "consumedAt" IS NULL AND "releasedAt" IS NULL
         RETURNING "id", "storeId", "cartId", "inventoryItemId", "locationId", "quantity"`
     : tx.$queryRaw<ClaimedRow[]>`
-        UPDATE "InventoryReservation" SET "releasedAt" = now()
+        UPDATE "InventoryReservation" SET "releasedAt" = (now() at time zone 'UTC')
         WHERE "storeId" = ${storeId} AND "cartId" = ${cartId} AND "consumedAt" IS NULL AND "releasedAt" IS NULL
         RETURNING "id", "storeId", "cartId", "inventoryItemId", "locationId", "quantity"`);
   // stock rows are always touched in the same order, so concurrent transactions can't deadlock
@@ -128,7 +128,7 @@ export async function consumeCartReservations(tx: Tx, storeId: string, cartId: s
 /** Release every reservation that has expired (run from a job). Returns how many carts were affected. */
 export async function releaseExpiredReservations(tx: Tx, now = new Date()) {
   const claimed = await tx.$queryRaw<ClaimedRow[]>`
-    UPDATE "InventoryReservation" SET "releasedAt" = now()
+    UPDATE "InventoryReservation" SET "releasedAt" = (now() at time zone 'UTC')
     WHERE "id" IN (
       SELECT "id" FROM "InventoryReservation"
       WHERE "consumedAt" IS NULL AND "releasedAt" IS NULL AND "expiresAt" <= ${now}

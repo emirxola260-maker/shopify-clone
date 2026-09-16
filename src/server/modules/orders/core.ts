@@ -13,7 +13,7 @@ type Tx = Prisma.TransactionClient;
  */
 export async function allocateOrderNumber(tx: Tx, storeId: string) {
   const rows = await tx.$queryRaw<{ number: number; prefix: string; suffix: string }[]>`
-    UPDATE "Store" SET "nextOrderNumber" = "nextOrderNumber" + 1, "updatedAt" = now()
+    UPDATE "Store" SET "nextOrderNumber" = "nextOrderNumber" + 1, "updatedAt" = (now() at time zone 'UTC')
     WHERE "id" = ${storeId}
     RETURNING "nextOrderNumber" - 1 AS "number", "orderNumberFormatPrefix" AS "prefix", "orderNumberFormatSuffix" AS "suffix"`;
   const row = rows[0];
@@ -23,7 +23,7 @@ export async function allocateOrderNumber(tx: Tx, storeId: string) {
 
 export async function allocateDraftOrderNumber(tx: Tx, storeId: string) {
   const rows = await tx.$queryRaw<{ number: number }[]>`
-    UPDATE "Store" SET "nextDraftOrderNumber" = "nextDraftOrderNumber" + 1, "updatedAt" = now()
+    UPDATE "Store" SET "nextDraftOrderNumber" = "nextDraftOrderNumber" + 1, "updatedAt" = (now() at time zone 'UTC')
     WHERE "id" = ${storeId} RETURNING "nextDraftOrderNumber" - 1 AS "number"`;
   if (!rows[0]) throw new Error(`Store ${storeId} not found`);
   return { number: rows[0].number, name: `#D${rows[0].number}` };
