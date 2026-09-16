@@ -134,6 +134,7 @@ export function IssueGiftCardForm({ handle, currency, presets, today, canPickCus
   return (
     <AdminPage title="Issue gift card" backHref={`/store/${handle}/products/gift-cards`}>
       <form
+        noValidate
         aria-label="Issue gift card"
         className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_320px]"
         onSubmit={(e) => {

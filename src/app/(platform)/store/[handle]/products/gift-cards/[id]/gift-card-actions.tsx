@@ -116,6 +116,7 @@ function ResendDialog({ handle, giftCardId, code, defaultRecipient, onClose }: {
           <DialogDescription>The email includes the full code and the current balance.</DialogDescription>
         </DialogHeader>
         <form
+          noValidate
           className="space-y-4"
           aria-label="Resend gift card"
           onSubmit={(e) => {
