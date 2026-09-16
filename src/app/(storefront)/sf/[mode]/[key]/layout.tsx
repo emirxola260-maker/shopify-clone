@@ -5,6 +5,7 @@ import { getTheme } from "@/server/storefront/queries";
 import { ThemeStyle, resolveThemeSettings } from "@/storefront/theme-style";
 import { StorefrontProvider } from "@/storefront/context";
 import { FONT_VARIABLES } from "@/storefront/fonts";
+import { AnalyticsBeacon } from "@/storefront/analytics/beacon";
 
 export async function generateMetadata({ params }: LayoutProps<"/sf/[mode]/[key]">): Promise<Metadata> {
   const { store } = await resolveStorefront(params);
@@ -32,6 +33,9 @@ async function StoreRoot({ params, children }: Pick<LayoutProps<"/sf/[mode]/[key
       <ThemeStyle settings={theme.settings} />
       <StorefrontProvider storeId={sf.store.id} base={sf.base} currencyCode={sf.store.currencyCode} cartType={settings.cart_type === "page" ? "page" : "drawer"}>
         {children}
+        <Suspense fallback={null}>
+          <AnalyticsBeacon base={sf.base} />
+        </Suspense>
       </StorefrontProvider>
     </div>
   );

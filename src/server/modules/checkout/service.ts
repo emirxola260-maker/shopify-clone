@@ -14,6 +14,7 @@ import { amountDueOf, assertReadyToPay, buildSnapshot, giftCardsFor, hashSnapsho
 import { findGiftCardByCode, giftCardProblem, giftCardRejectionMessage, looksLikeGiftCardCode } from "@/server/modules/gift-cards";
 import { convertStripePayment } from "./stripe-orders";
 import { maybeRunCheckoutMaintenance } from "./maintenance";
+import { trackServerEvent } from "@/server/modules/analytics/record";
 import type { CheckoutPaymentMethod, CheckoutSettingsView, CheckoutView } from "./types";
 
 /** Pseudo payment method offered when the order total is zero. */
@@ -166,6 +167,7 @@ function pickupDescription(ctx: CheckoutContext, locationId: string | null) {
 /** Mark the cart as a started checkout (abandoned-checkout tracking) and run due housekeeping. */
 export async function startCheckout(storeId: string, cartId: string) {
   await db.cart.updateMany({ where: { id: cartId, storeId, status: "ACTIVE", checkoutStartedAt: null }, data: { checkoutStartedAt: new Date(), lastActivityAt: new Date() } });
+  trackServerEvent(storeId, "CHECKOUT_STARTED", { cartId });
   maybeRunCheckoutMaintenance();
 }
 
@@ -188,6 +190,7 @@ export async function setContact(storeId: string, cartId: string, input: { email
   const accountEmail = ctx.cart.customer?.email?.toLowerCase() ?? null;
   if (ctx.cart.customerId && accountEmail && email !== accountEmail) throw new UserError("Log out to check out with a different email");
   await db.cart.update({ where: { id: cartId }, data: { email, acceptsMarketing: input.acceptsMarketing, lastActivityAt: new Date() } });
+  trackServerEvent(storeId, "CHECKOUT_CONTACT_INFO_SUBMITTED", { cartId });
   await retireOpenPayment(storeId, cartId);
 }
 
@@ -253,6 +256,7 @@ export async function setShippingAddress(storeId: string, cartId: string, addres
     const old = [...new Set([cart.shippingAddressId, cart.billingAddressId].filter((x): x is string => Boolean(x) && x !== row.id))];
     if (old.length) await tx.mailingAddress.deleteMany({ where: { id: { in: old }, storeId, ordersBilling: { none: {} }, ordersShipping: { none: {} }, fulfillmentOrders: { none: {} } } });
   });
+  trackServerEvent(storeId, "CHECKOUT_SHIPPING_INFO_SUBMITTED", { cartId });
   await retireOpenPayment(storeId, cartId);
 }
 
@@ -416,8 +420,8 @@ export async function completeWithManualPayment(storeId: string, cartId: string,
   const placed = await db.$transaction(async (tx) => {
     const locked = await tx.$queryRaw<{ id: string }[]>`SELECT "id" FROM "Cart" WHERE "id" = ${cartId} AND "storeId" = ${storeId} FOR UPDATE`;
     if (!locked[0]) throw new UserError("This checkout is no longer available");
-    const existing = await tx.order.findUnique({ where: { cartId }, select: { statusPageToken: true } });
-    if (existing) return { statusPageToken: existing.statusPageToken, replay: true };
+    const existing = await tx.order.findUnique({ where: { cartId }, select: { id: true, statusPageToken: true } });
+    if (existing) return { orderId: existing.id, statusPageToken: existing.statusPageToken, replay: true };
     const ctx = await loadCheckoutContext(tx, storeId, cartId, new Date());
     if (!ctx || ctx.cart.status !== "ACTIVE") throw new UserError("This checkout is no longer available");
     // a new card payment was started in another window after we settled the old one
@@ -442,10 +446,13 @@ export async function completeWithManualPayment(storeId: string, cartId: string,
       referringSite: ctx.cart.referringSite,
     });
     await tx.cart.update({ where: { id: cartId }, data: { paymentProviderId: provider?.id ?? null } });
-    return { statusPageToken: order.statusPageToken, replay: false };
+    return { orderId: order.orderId, statusPageToken: order.statusPageToken, replay: false };
   }, TX_OPTIONS);
 
-  if (!placed.replay) afterOrderPlaced(storeId);
+  if (!placed.replay) {
+    afterOrderPlaced(storeId);
+    trackServerEvent(storeId, "CHECKOUT_COMPLETED", { cartId, orderId: placed.orderId });
+  }
   return { orderToken: placed.statusPageToken };
 }
 
@@ -551,6 +558,7 @@ export async function finalizeCardPayment(storeId: string, cartId: string, payme
   if (pi.metadata?.cartId !== cartId || pi.metadata?.storeId !== storeId) throw new UserError("This payment doesn't belong to your checkout");
   if (pi.status === "succeeded" || pi.status === "requires_capture") {
     const order = await convertStripePayment(pi);
+    trackServerEvent(storeId, "CHECKOUT_COMPLETED", { cartId, orderId: order.orderId });
     return { orderToken: order.statusPageToken, pending: false };
   }
   if (pi.status === "processing") return { orderToken: null, pending: true };

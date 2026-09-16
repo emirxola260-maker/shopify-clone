@@ -1,0 +1,257 @@
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+
+/**
+ * Phase 3 "done when": the dashboard's numbers match an independent check of the same orders.
+ * The SQL sums in src/server/modules/analytics are compared with the reference implementation in
+ * src/lib/analytics/metrics.ts, computed from the order rows read back with Prisma.
+ */
+
+vi.mock("@/server/modules/checkout/maintenance", async (importOriginal) => ({ ...(await importOriginal<object>()), maybeRunCheckoutMaintenance: vi.fn() }));
+
+import { db } from "@/server/db";
+import { saveProduct } from "@/server/modules/products";
+import { ensureDefaultDeliveryProfile } from "@/server/modules/shipping";
+import { completeWithManualPayment, setContact, setShippingAddress } from "@/server/modules/checkout";
+import { createRefund, markAsPaid } from "@/server/modules/orders/operations";
+import { loadDashboard } from "@/server/modules/analytics/dashboard";
+import { customerCounts, orderSumsByBucket, productSales, refundSumsByBucket, salesByChannel, sessionCounts, totalOrderSums, totalRefundSums } from "@/server/modules/analytics/queries";
+import { orderSumsOf, refundSumsOf, returningCustomersOf, salesMetrics, type OrderRecord, type RefundRecord } from "@/lib/analytics/metrics";
+import { presetRange, resolveRange } from "@/lib/analytics/dates";
+import type { ProductInput, VariantInput } from "@/lib/schemas/product";
+import { createTestStore } from "../support/fixtures";
+
+let ctx: Awaited<ReturnType<typeof createTestStore>>;
+let codId: string;
+const storeId = () => ctx.store.id;
+const TZ = "America/New_York";
+
+beforeAll(async () => {
+  ctx = await createTestStore("Analytics");
+  await db.store.update({ where: { id: ctx.store.id }, data: { ianaTimezone: TZ } });
+  await db.$transaction((tx) => ensureDefaultDeliveryProfile(tx, ctx.store.id, { countryCode: "US", currency: "USD" }));
+  codId = (await db.paymentProvider.create({ data: { storeId: ctx.store.id, kind: "MANUAL", handle: "cod", name: "Cash on Delivery (COD)" } })).id;
+  await db.taxRate.create({ data: { storeId: ctx.store.id, countryCode: "US", provinceCode: null, title: "Sales tax", ratePpm: 50_000 } });
+});
+
+afterAll(async () => {
+  await db.order.deleteMany({ where: { storeId: ctx.store.id } });
+  await ctx.cleanup();
+});
+
+const variantInput = (over: Partial<VariantInput> = {}): VariantInput => ({
+  optionValues: [],
+  price: 2500,
+  compareAtPrice: null,
+  unitCost: null,
+  sku: null,
+  barcode: null,
+  taxable: true,
+  inventoryPolicy: "CONTINUE",
+  tracked: false,
+  requiresShipping: true,
+  weightGrams: 200,
+  weightUnit: "GRAMS",
+  mediaFileId: null,
+  inventory: [],
+  ...over,
+});
+
+const productInput = (over: Partial<ProductInput> = {}): ProductInput => ({
+  title: "Item",
+  handle: "",
+  descriptionHtml: "",
+  status: "ACTIVE",
+  vendor: "Acme",
+  productType: "",
+  tags: [],
+  seoTitle: null,
+  seoDescription: null,
+  templateSuffix: null,
+  options: [],
+  variants: [variantInput()],
+  mediaFileIds: [],
+  collectionIds: [],
+  ...over,
+});
+
+async function makeVariant(title: string, price: number) {
+  const { id } = await saveProduct(ctx.store.id, null, productInput({ title, variants: [variantInput({ price })] }));
+  await db.product.update({ where: { id }, data: { publishedAt: new Date() } });
+  return db.productVariant.findFirstOrThrow({ where: { productId: id } });
+}
+
+const address = { firstName: "Ada", lastName: "Lovelace", company: null, address1: "12 Market St", address2: null, city: "Springfield", province: null, provinceCode: "IL", country: null, countryCode: "US", zip: "62701", phone: null };
+
+/** An order placed through the checkout, then moved to `at` (orders are counted by processedAt). */
+async function placeOrder(variantId: string, quantity: number, email: string, at: Date) {
+  const cart = await db.cart.create({ data: { storeId: storeId(), currencyCode: "USD" } });
+  await db.cartLine.create({ data: { storeId: storeId(), cartId: cart.id, variantId, quantity } });
+  await setContact(storeId(), cart.id, { email, acceptsMarketing: false });
+  await setShippingAddress(storeId(), cart.id, address);
+  const { orderToken } = await completeWithManualPayment(storeId(), cart.id, codId);
+  const order = await db.order.findUniqueOrThrow({ where: { statusPageToken: orderToken } });
+  await db.order.update({ where: { id: order.id }, data: { processedAt: at, createdAt: at } });
+  return order;
+}
+
+/** Every order of the store as the reference implementation wants it. */
+async function orderRecords(): Promise<OrderRecord[]> {
+  const orders = await db.order.findMany({
+    where: { storeId: storeId() },
+    include: {
+      lineItems: { include: { discountAllocations: { include: { discountApplication: true } } } },
+      shippingLines: true,
+      taxLines: true,
+    },
+  });
+  return orders.map((o) => ({
+    processedAt: o.processedAt,
+    test: o.test,
+    taxesIncluded: o.taxesIncluded,
+    customerId: o.customerId,
+    lines: o.lineItems.map((l) => ({
+      originalTotal: l.originalTotal,
+      productDiscount: l.totalDiscount,
+      orderDiscount: l.discountAllocations.filter((a) => a.discountApplication.discountClass === "ORDER").reduce((s, a) => s + a.allocatedAmount, 0),
+    })),
+    shipping: o.shippingLines.map((s) => s.discountedPrice),
+    taxes: o.taxLines.map((t) => t.price),
+  }));
+}
+
+async function refundRecords(): Promise<RefundRecord[]> {
+  const refunds = await db.refund.findMany({ where: { storeId: storeId() }, include: { lineItems: true, shippingLines: true, order: true } });
+  return refunds.map((r) => ({
+    processedAt: r.processedAt ?? r.createdAt,
+    orderTest: r.order.test,
+    orderTaxesIncluded: r.order.taxesIncluded,
+    lines: r.lineItems.map((l) => ({ subtotal: l.subtotal, totalTax: l.totalTax })),
+    shipping: r.shippingLines.map((s) => ({ subtotal: s.subtotalAmount, tax: s.taxAmount })),
+  }));
+}
+
+const day = (iso: string) => new Date(`${iso}T15:00:00.000Z`);
+
+describe("analytics", () => {
+  it("every dashboard number matches the same figure computed from the order rows", async () => {
+    const mug = await makeVariant("Analytics Mug", 2000);
+    const tote = await makeVariant("Analytics Tote", 5000);
+
+    // two days of orders, one repeat customer, one refund
+    const first = await placeOrder(mug.id, 2, "buyer-a@example.com", day("2026-06-02"));
+    await placeOrder(tote.id, 1, "buyer-b@example.com", day("2026-06-03"));
+    const repeat = await placeOrder(mug.id, 1, "buyer-a@example.com", day("2026-06-04"));
+    // a test order never counts
+    const excluded = await placeOrder(tote.id, 3, "buyer-c@example.com", day("2026-06-03"));
+    await db.order.update({ where: { id: excluded.id }, data: { test: true } });
+
+    await markAsPaid(storeId(), first.id, null);
+    const lines = await db.lineItem.findMany({ where: { orderId: first.id } });
+    await createRefund(storeId(), first.id, { lines: [{ lineItemId: lines[0].id, quantity: 1, restockType: "NO_RESTOCK" }], shipping: null, notifyCustomer: false }, null);
+    await db.refund.updateMany({ where: { orderId: first.id }, data: { processedAt: day("2026-06-05") } });
+
+    const { range } = resolveRange({ range: "custom", since: "2026-06-01", until: "2026-06-30" }, TZ, day("2026-06-30"));
+    const [orderRows, refundRows, records, refunds] = await Promise.all([orderSumsByBucket(storeId(), range), refundSumsByBucket(storeId(), range), orderRecords(), refundRecords()]);
+
+    // the SQL sums equal the reference sums over the same rows
+    expect(totalOrderSums(orderRows)).toEqual(orderSumsOf(records, range.start, range.end));
+    expect(totalRefundSums(refundRows)).toEqual(refundSumsOf(refunds, range.start, range.end));
+
+    const expected = salesMetrics(orderSumsOf(records, range.start, range.end), refundSumsOf(refunds, range.start, range.end));
+    const dashboard = await loadDashboard(storeId(), range, null);
+    expect(dashboard.sales).toEqual(expected);
+    // three real orders: 2×$20 + $5 shipping, $50 + $5, $20 + $5, plus 5% tax on the items
+    expect(expected.orders).toBe(3);
+    expect(expected.grossSales).toBe(2 * 2000 + 5000 + 2000);
+    expect(expected.returns).toBe(2000);
+    expect(expected.netSales).toBe(expected.grossSales - expected.discounts - expected.returns);
+    // total sales = net sales + shipping + the taxes added on top of prices (this store is tax-exclusive)
+    const sums = orderSumsOf(records, range.start, range.end);
+    const refundSums = refundSumsOf(refunds, range.start, range.end);
+    expect(expected.totalSales).toBe(expected.netSales + expected.shipping + (sums.taxesOnTop - refundSums.taxesOnTopRefunded));
+
+    // the series adds up to the totals, and each bucket matches its own day
+    const seriesSales = dashboard.series.reduce((s, p) => s + p.totalSales, 0);
+    expect(seriesSales).toBe(expected.totalSales);
+    const june2 = dashboard.series.find((p) => p.key === "2026-06-02")!;
+    expect(june2.orders).toBe(1);
+
+    // customers: buyer-a ordered twice (the second is a returning order), buyer-b once
+    const customers = await customerCounts(storeId(), range);
+    expect(customers).toEqual({ customers: returningCustomersOf(records, range.start, range.end).customers, returning: returningCustomersOf(records, range.start, range.end).returning });
+    const later = resolveRange({ range: "custom", since: "2026-06-04", until: "2026-06-30" }, TZ, day("2026-06-30")).range;
+    expect(await customerCounts(storeId(), later)).toEqual({ customers: 1, returning: 1 });
+
+    // per product: the mug sold 3 and had 1 refunded
+    const products = await productSales(storeId(), range);
+    const mugRow = products.find((p) => p.title === "Analytics Mug")!;
+    expect(mugRow).toMatchObject({ quantity: 3, refundedQuantity: 1, grossSales: 6000, returns: 2000 });
+
+    // per channel: everything came from the online store
+    const channels = await salesByChannel(storeId(), range);
+    expect(channels.map((c) => c.channel)).toEqual(["web"]);
+    expect(channels[0].orders).toBe(3);
+    expect(channels[0].grossSales).toBe(expected.grossSales);
+
+    // a day with no orders is still a bucket, at zero
+    const empty = dashboard.series.find((p) => p.key === "2026-06-10")!;
+    expect(empty).toMatchObject({ orders: 0, totalSales: 0, sessions: 0 });
+    expect(repeat.id).toBeTruthy();
+  });
+
+  it("counts sessions, the funnel and conversion from storefront events", async () => {
+    const variant = await makeVariant("Session Item", 3000);
+    const order = await placeOrder(variant.id, 1, "session-buyer@example.com", day("2026-07-02"));
+    const cartId = (await db.order.findUniqueOrThrow({ where: { id: order.id }, select: { cartId: true } })).cartId!;
+
+    const event = (sessionId: string, type: string, at: string, extra: Record<string, unknown> = {}) =>
+      db.storefrontEvent.create({
+        data: { storeId: storeId(), type: type as never, visitorId: `v-${sessionId}`, sessionId, occurredAt: day(at), deviceType: "mobile", ...extra },
+      });
+
+    // one session that bought (through its cart), one that only browsed, one that reached checkout
+    await event("s-buyer", "PAGE_VIEW", "2026-07-02", { path: "/", referrer: "https://www.google.com/" });
+    await event("s-buyer", "ADD_TO_CART", "2026-07-02", { cartId });
+    await event("s-buyer", "CHECKOUT_STARTED", "2026-07-02", { cartId });
+    await event("s-browser", "PAGE_VIEW", "2026-07-02", { path: "/products/thing", deviceType: "desktop" });
+    await event("s-abandoner", "PAGE_VIEW", "2026-07-03", { path: "/" });
+    await event("s-abandoner", "ADD_TO_CART", "2026-07-03");
+    await event("s-abandoner", "CHECKOUT_STARTED", "2026-07-03");
+
+    const { range } = resolveRange({ range: "custom", since: "2026-07-01", until: "2026-07-31" }, TZ, day("2026-07-31"));
+    expect(await sessionCounts(storeId(), range)).toEqual({ sessions: 3, addedToCart: 2, reachedCheckout: 2, converted: 1 });
+
+    const dashboard = await loadDashboard(storeId(), range, null);
+    expect(dashboard.funnel.map((f) => [f.key, f.sessions])).toEqual([
+      ["sessions", 3],
+      ["addedToCart", 2],
+      ["reachedCheckout", 2],
+      ["converted", 1],
+    ]);
+    expect(dashboard.metrics.find((m) => m.key === "conversionRate")!.value).toBeCloseTo(33.33, 1);
+    expect(dashboard.devices).toEqual(expect.arrayContaining([expect.objectContaining({ label: "Mobile", sessions: 2 })]));
+    expect(dashboard.referrers).toEqual(expect.arrayContaining([expect.objectContaining({ label: "google.com", sessions: 1 })]));
+  });
+
+  it("compares a range with the period before it", async () => {
+    const variant = await makeVariant("Compare Item", 1000);
+    await placeOrder(variant.id, 1, "compare-a@example.com", day("2026-08-10"));
+    await placeOrder(variant.id, 2, "compare-b@example.com", day("2026-08-20"));
+
+    const now = day("2026-08-31");
+    const { range, comparison } = resolveRange({ range: "custom", since: "2026-08-16", until: "2026-08-31", compare: "previous_period" }, TZ, now);
+    expect(comparison).not.toBeNull();
+    const dashboard = await loadDashboard(storeId(), range, comparison);
+    const orders = dashboard.metrics.find((m) => m.key === "orders")!;
+    expect(orders.value).toBe(1);
+    expect(orders.previous).toBe(1);
+    expect(orders.change).toBe(0);
+    const sales = dashboard.metrics.find((m) => m.key === "totalSales")!;
+    // $20 of items in the range against $10 before it, both with $5 shipping and 5% tax
+    expect(sales.value).toBeGreaterThan(sales.previous!);
+    expect(sales.change).toBeGreaterThan(0);
+
+    // a preset range resolves against the store's zone without throwing
+    expect(presetRange("last_30_days", TZ, now).granularity).toBe("day");
+  });
+});

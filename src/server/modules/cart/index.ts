@@ -1,5 +1,6 @@
 import "server-only";
 import { db } from "@/server/db";
+import { trackServerEvent } from "@/server/modules/analytics/record";
 import { UserError } from "@/lib/action";
 
 const MAX_LINE_QUANTITY = 999;
@@ -69,6 +70,7 @@ export async function addToCart(storeId: string, cartId: string | null, variantI
   if (existing) await db.cartLine.update({ where: { id: existing.id }, data: { quantity: next } });
   else await db.cartLine.create({ data: { storeId, cartId: id, variantId, quantity: next } });
   await db.cart.update({ where: { id }, data: { lastActivityAt: new Date() } });
+  trackServerEvent(storeId, "ADD_TO_CART", { cartId: id, variantId, quantity });
   await cartChanged(storeId, id);
   return id;
 }
@@ -78,6 +80,7 @@ export async function updateCartLine(storeId: string, cartId: string, lineId: st
   if (!line) throw new UserError("That item is no longer in your cart");
   if (quantity <= 0) {
     await db.cartLine.delete({ where: { id: line.id } });
+    trackServerEvent(storeId, "REMOVE_FROM_CART", { cartId, variantId: line.variantId, quantity: line.quantity });
   } else {
     const q = Math.min(quantity, MAX_LINE_QUANTITY);
     await assertSellable(storeId, line.variantId, q, cartId);
