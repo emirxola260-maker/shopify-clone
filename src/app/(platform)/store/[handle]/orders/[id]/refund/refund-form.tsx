@@ -31,11 +31,19 @@ type Draft = {
 type Preview = { key: string; suggestion: SuggestedRefund; error: string | null };
 
 const PREVIEW_DELAY_MS = 250;
-const EMPTY_PREVIEW_KEY = JSON.stringify({ lines: [], shipping: null });
+
+/** The engine request a draft asks for: only quantities and shipping change the money. */
+function previewRequest(data: RefundPageData, draft: Pick<Draft, "quantities" | "shipping">): RefundDraftInput {
+  return {
+    lines: data.lines.filter((l) => (draft.quantities[l.id] ?? 0) > 0).map((l) => ({ lineItemId: l.id, quantity: draft.quantities[l.id] })),
+    shipping: draft.shipping != null && draft.shipping > 0 ? { amount: draft.shipping } : null,
+  };
+}
 
 function initialDraft(data: RefundPageData): Draft {
   return {
-    quantities: {},
+    // opened from a return: start on the units that arrived and have not been paid for yet
+    quantities: Object.fromEntries((data.fromReturn?.lines ?? []).filter((l) => l.defaultQuantity > 0).map((l) => [l.lineItemId, l.defaultQuantity])),
     restock: Object.fromEntries(data.lines.map((l) => [l.id, l.canRestock])),
     locations: Object.fromEntries(data.lines.filter((l) => l.locationId).map((l) => [l.id, l.locationId as string])),
     shipping: null,
@@ -72,7 +80,10 @@ export function RefundForm({ handle, data }: { handle: string; data: RefundPageD
   const { currency } = data;
   const money = (amount: number) => formatMoney(amount, currency);
   const [draft, setDraft] = useState<Draft>(() => initialDraft(data));
-  const [preview, setPreview] = useState<Preview>({ key: EMPTY_PREVIEW_KEY, suggestion: data.initialSuggestion, error: null });
+  // the page already previewed the draft it opens with (a return's units, or nothing at all), so the
+  // suggestion on screen is that request's answer: keyed as such, nothing is re-asked on mount
+  const startKey = useMemo(() => JSON.stringify(previewRequest(data, initialDraft(data))), [data]);
+  const [preview, setPreview] = useState<Preview>({ key: startKey, suggestion: data.initialSuggestion, error: null });
   const [amount, setAmount] = useState(data.initialSuggestion.total);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [submitting, startSubmit] = useTransition();
@@ -80,13 +91,9 @@ export function RefundForm({ handle, data }: { handle: string; data: RefundPageD
   const submitKey = useRef<string | null>(null);
   const requestSeq = useRef(0);
 
-  // Only quantities and shipping change the money; restock, reason and notify don't.
   const previewInput = useMemo<RefundDraftInput>(
-    () => ({
-      lines: data.lines.filter((l) => (draft.quantities[l.id] ?? 0) > 0).map((l) => ({ lineItemId: l.id, quantity: draft.quantities[l.id] })),
-      shipping: draft.shipping != null && draft.shipping > 0 ? { amount: draft.shipping } : null,
-    }),
-    [data.lines, draft.quantities, draft.shipping],
+    () => previewRequest(data, { quantities: draft.quantities, shipping: draft.shipping }),
+    [data, draft.quantities, draft.shipping],
   );
   const previewKey = JSON.stringify(previewInput);
   const pending = preview.key !== previewKey;
@@ -147,6 +154,9 @@ export function RefundForm({ handle, data }: { handle: string; data: RefundPageD
   const hasSomethingToRefund = amount > 0 || previewInput.lines.length > 0;
   const canSubmit = !pending && !submitting && !preview.error && engineErrors.length === 0 && !amountError && hasSomethingToRefund;
 
+  /** Units of this line that can still go back into stock: unshipped ones plus what no return took. */
+  const restockCap = (line: RefundLineView) => line.unfulfilled + line.restockableUnits;
+
   const update = (patch: Partial<Draft> | ((d: Draft) => Partial<Draft>)) => {
     setSubmitError(null);
     setDraft((d) => ({ ...d, ...(typeof patch === "function" ? patch(d) : patch) }));
@@ -160,7 +170,7 @@ export function RefundForm({ handle, data }: { handle: string; data: RefundPageD
     const input: RefundDraftInput = {
       lines: previewInput.lines.map(({ lineItemId, quantity }) => {
         const line = data.lines.find((l) => l.id === lineItemId)!;
-        const restock = line.canRestock && draft.restock[line.id] !== false;
+        const restock = line.canRestock && quantity <= restockCap(line) && draft.restock[line.id] !== false;
         // unshipped units are refunded first; any shipped unit in the refund makes it a return
         const restockType = !restock ? "NO_RESTOCK" : quantity > line.unfulfilled ? "RETURN" : "CANCEL";
         return { lineItemId, quantity, restockType, locationId: restock ? (draft.locations[line.id] ?? null) : null };
@@ -170,6 +180,7 @@ export function RefundForm({ handle, data }: { handle: string; data: RefundPageD
       amount,
       reason: draft.reason.trim() || null,
       notifyCustomer: draft.notify,
+      returnId: data.fromReturn?.id ?? null,
       idempotencyKey: (submitKey.current ??= crypto.randomUUID()),
     };
     startSubmit(async () => {
@@ -190,7 +201,7 @@ export function RefundForm({ handle, data }: { handle: string; data: RefundPageD
       // the route stays mounted (hidden) after navigating: start fresh next time
       requestSeq.current++;
       setDraft(initialDraft(data));
-      setPreview({ key: EMPTY_PREVIEW_KEY, suggestion: data.initialSuggestion, error: null });
+      setPreview({ key: startKey, suggestion: data.initialSuggestion, error: null });
       setAmount(data.initialSuggestion.total);
       setSubmitError(null);
       toast.success(refunded > 0 ? `Refunded ${money(refunded)}` : `${units} item${units === 1 ? "" : "s"} removed from the order`);
@@ -206,6 +217,7 @@ export function RefundForm({ handle, data }: { handle: string; data: RefundPageD
         <span className="mt-0.5 flex items-center gap-2">
           <span>{data.orderName}</span>
           <FinancialStatusBadge status={data.financialStatus} />
+          {data.fromReturn && <span className="text-[var(--p-text-subdued)]">Returned on {data.fromReturn.name}</span>}
         </span>
       }
     >
@@ -234,8 +246,12 @@ export function RefundForm({ handle, data }: { handle: string; data: RefundPageD
               <ul>
                 {group.lines.map((line) => {
                   const quantity = draft.quantities[line.id] ?? 0;
-                  const restock = line.canRestock && draft.restock[line.id] !== false;
+                  const overRestock = quantity > restockCap(line);
+                  const restock = line.canRestock && !overRestock && draft.restock[line.id] !== false;
                   const returning = quantity > line.unfulfilled;
+                  const restockNote =
+                    line.restockBlockedReason ??
+                    (overRestock ? `Only ${restockCap(line)} of these can go back into stock; the rest is already there` : null);
                   const error = lineError(line.id);
                   // the engine's share once computed (a plain estimate while it recalculates); none for a rejected quantity
                   const lineAmount = pending ? line.unitPrice * quantity : error ? null : (suggestion.lineItems.find((l) => l.lineItemId === line.id)?.discountedSubtotal ?? 0);
@@ -283,11 +299,12 @@ export function RefundForm({ handle, data }: { handle: string; data: RefundPageD
                             </span>
                           </div>
                         </div>
-                        {line.canRestock && (
+                        {(line.canRestock || restockNote) && (
                           <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[13px]">
                             <Checkbox
                               id={`restock-${line.id}`}
                               checked={restock}
+                              disabled={!line.canRestock || overRestock}
                               onCheckedChange={(v) => update((d) => ({ restock: { ...d.restock, [line.id]: v === true } }))}
                             />
                             <Label htmlFor={`restock-${line.id}`} className="text-[13px] font-normal">
@@ -312,6 +329,7 @@ export function RefundForm({ handle, data }: { handle: string; data: RefundPageD
                             ) : (
                               restock && line.locationName && <span className="text-[var(--p-text-subdued)]">at {line.locationName}</span>
                             )}
+                            {restockNote && <span className="text-xs text-[var(--p-text-subdued)]">{restockNote}</span>}
                           </div>
                         )}
                         {error && <p className="text-xs text-[var(--p-critical)]">{describe(error)}</p>}

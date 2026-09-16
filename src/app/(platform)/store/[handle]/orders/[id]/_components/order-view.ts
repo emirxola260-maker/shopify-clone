@@ -2,6 +2,8 @@ import "server-only";
 import { db } from "@/server/db";
 import type { OrderDetail } from "@/server/modules/orders/queries";
 import { formatAddressLines } from "@/server/modules/orders/core";
+import { outstandingUnits, refundableUnits, returnDeclineReasonLabel, returnReasonLabel } from "@/lib/commerce/returns";
+import { returnableUnits } from "@/server/modules/orders/returns";
 import { cancelReasonLabel, channelLabel, dateLabel, deliveryMethodLabel, holdReasonLabel, longDateLabel, timeLabel } from "../../_lib/format";
 import { lineItemImages } from "../../_lib/line-images";
 import type {
@@ -11,6 +13,7 @@ import type {
   LineView,
   OrderHeaderView,
   PaymentView,
+  ReturnView,
   SummaryRow,
   TimelineEventView,
   TransactionView,
@@ -144,6 +147,40 @@ export function buildOrderView(
     .filter((l) => removedOf(l) > 0 && (openRemaining.get(l.id) ?? 0) === 0)
     .map((l) => lineView(l, l.id, 0, removedOf(l)));
 
+  // ── returns ──
+  // every live return holds its units out of the returnable pool; a closed one holds only what
+  // arrived or was paid for, so closing an empty return gives the units back (Appendix P)
+  const returnable = returnableUnits(order);
+  const returns: ReturnView[] = order.returns.map((r) => ({
+    id: r.id,
+    name: r.name,
+    status: r.status,
+    createdLabel: longDateLabel(r.createdAt, tz),
+    note: r.note,
+    declineReasonLabel: r.declineReason ? returnDeclineReasonLabel(r.declineReason) : null,
+    declineNote: r.declineNote,
+    itemCount: r.lineItems.reduce((s, l) => s + l.quantity, 0),
+    receivedCount: r.lineItems.reduce((s, l) => s + l.receivedQuantity, 0),
+    outstandingCount: r.lineItems.reduce((s, l) => s + outstandingUnits(l), 0),
+    refundableCount: r.lineItems.reduce((s, l) => s + refundableUnits(l), 0),
+    refundedAmount: r.refunds.reduce((s, f) => s + f.totalRefunded, 0),
+    lines: r.lineItems.map((l) => ({
+      id: l.id,
+      lineItemId: l.lineItemId,
+      title: l.lineItem.title,
+      variantTitle: l.lineItem.variantTitle,
+      sku: l.lineItem.sku,
+      imageUrl: opts.imageFor(l.lineItem),
+      quantity: l.quantity,
+      receivedQuantity: l.receivedQuantity,
+      restockedQuantity: l.restockedQuantity,
+      damagedQuantity: l.damagedQuantity,
+      refundedQuantity: l.refundedQuantity,
+      reasonLabel: l.reason === "UNKNOWN" ? null : returnReasonLabel(l.reason),
+      reasonNote: l.reasonNote,
+    })),
+  }));
+
   // ── payment summary ──
   const discounts: SummaryRow[] = order.discountApplications
     .filter((a) => a.totalAllocated > 0)
@@ -219,6 +256,8 @@ export function buildOrderView(
     closed: Boolean(order.closedAt),
     refundLabel: refundable > 0 ? "Refund" : !cancelled && hasItems ? "Restock" : null,
     hasFulfilledItems: order.lineItems.some((l) => l.fulfilledQuantity > 0 && l.currentQuantity > 0),
+    canReturn: !cancelled && order.lineItems.some((l) => (returnable.get(l.id) ?? 0) > 0),
+    openReturnName: order.returns.find((r) => r.status === "REQUESTED" || r.status === "OPEN")?.name ?? null,
     refundableAmount: refundable,
     currency,
     hasEmail: Boolean(order.email),
@@ -255,6 +294,7 @@ export function buildOrderView(
     header,
     fulfillmentOrders,
     fulfillments,
+    returns,
     removed,
     payment,
     customer,

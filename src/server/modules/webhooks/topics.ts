@@ -53,8 +53,15 @@ export const TOPICS: readonly TopicInfo[] = [
   { topic: "FULFILLMENTS_CREATE", wire: "fulfillments/create", label: "Fulfillment created", group: "orders", description: "Items were fulfilled, with their tracking details.", emitted: true },
   notYet("ORDER_TRANSACTIONS_CREATE", "order_transactions/create", "Order transaction created", "orders", "Each payment, capture, refund or void as it is recorded."),
   notYet("ORDER_EDITS_CREATE", "order_edits/create", "Order edited", "orders", "An order's items were changed after it was placed."),
-  notYet("RETURNS_CREATE", "returns/create", "Return created", "orders", "A customer return was opened."),
-  notYet("RETURNS_UPDATE", "returns/update", "Return updated", "orders", "A return moved on (items received, closed)."),
+  { topic: "RETURNS_CREATE", wire: "returns/create", label: "Return created", group: "orders", description: "A customer return was recorded or requested.", emitted: true },
+  {
+    topic: "RETURNS_UPDATE",
+    wire: "returns/update",
+    label: "Return updated",
+    group: "orders",
+    description: "A return moved on: approved, declined, items received, closed, or refunded.",
+    emitted: true,
+  },
   notYet("FULFILLMENTS_UPDATE", "fulfillments/update", "Fulfillment updated", "orders", "A fulfillment's tracking or status changed."),
   notYet("FULFILLMENT_EVENTS_CREATE", "fulfillment_events/create", "Delivery progress", "orders", "In transit, out for delivery, delivered."),
   notYet("DRAFT_ORDERS_CREATE", "draft_orders/create", "Draft order created", "orders", "A draft order was created."),
@@ -152,6 +159,8 @@ const SAMPLE_DATA: Partial<Record<WebhookTopic, unknown>> = {
     shippingLines: [],
     transactions: [{ kind: "REFUND", status: "SUCCESS", amount: 2500, gateway: "stripe", currencyCode: "USD" }],
   },
+  RETURNS_CREATE: sampleReturn(),
+  RETURNS_UPDATE: sampleReturn(),
   FULFILLMENTS_CREATE: {
     id: "0199f0c2-0000-7000-8000-0000000000bb",
     orderId: "0199f0c2-0000-7000-8000-000000000001",
@@ -248,6 +257,47 @@ function sampleOrder() {
     createdAt: "2026-09-16T10:00:00.000Z",
     updatedAt: "2026-09-16T10:00:00.000Z",
     adminUrl: "https://example.com/store/demo/orders/0199f0c2-0000-7000-8000-000000000001",
+  };
+}
+
+function sampleReturn() {
+  return {
+    id: "0199f0c2-0000-7000-8000-0000000000dd",
+    name: "#1001-R1",
+    number: 1,
+    status: "OPEN",
+    orderId: "0199f0c2-0000-7000-8000-000000000001",
+    orderName: "#1001",
+    orderFinancialStatus: "PAID",
+    orderFulfillmentStatus: "FULFILLED",
+    note: "Customer is posting it back this week",
+    declineReason: null,
+    declineNote: null,
+    requestedAt: null,
+    approvedAt: null,
+    declinedAt: null,
+    closedAt: null,
+    createdAt: "2026-09-16T12:00:00.000Z",
+    updatedAt: "2026-09-16T12:00:00.000Z",
+    lineItems: [
+      {
+        id: "0199f0c2-0000-7000-8000-0000000000de",
+        lineItemId: "0199f0c2-0000-7000-8000-000000000011",
+        title: "Everyday Tee",
+        variantTitle: "Medium / Black",
+        sku: "TEE-M-BLK",
+        productId: "0199f0c2-0000-7000-8000-000000000021",
+        variantId: "0199f0c2-0000-7000-8000-000000000052",
+        quantity: 1,
+        receivedQuantity: 0,
+        restockedQuantity: 0,
+        damagedQuantity: 0,
+        refundedQuantity: 0,
+        reason: "SIZE_TOO_SMALL",
+        reasonNote: null,
+      },
+    ],
+    refundIds: [],
   };
 }
 

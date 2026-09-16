@@ -113,6 +113,12 @@ export async function getOrderDetail(storeId: string, orderId: string) {
         include: { trackingInfo: true, lineItems: { include: { lineItem: true } }, location: { select: { name: true } }, events: { orderBy: { happenedAt: "desc" } } },
       },
       refunds: { orderBy: { createdAt: "asc" }, include: { lineItems: { include: { lineItem: true } }, shippingLines: true, transactions: true } },
+      // the order page is the detail view of a return: its cards, the "Return items" button and the
+      // returnable quantities all come from here, so no screen needs a second query
+      returns: {
+        orderBy: { number: "asc" },
+        include: { lineItems: { orderBy: { lineItem: { createdAt: "asc" } }, include: { lineItem: true } }, refunds: { select: { id: true, totalRefunded: true } } },
+      },
     },
   });
   if (!order) return null;
@@ -137,6 +143,19 @@ export async function getOrderByStatusToken(storeId: string, token: string) {
       fulfillments: { where: { status: "SUCCESS" }, orderBy: { createdAt: "asc" }, include: { trackingInfo: true, lineItems: true } },
       transactions: { orderBy: { createdAt: "asc" } },
       discountApplications: { orderBy: { index: "asc" } },
+      // what the buyer may see of a return: never a declined one, and never who decided what
+      returns: {
+        where: { status: { not: "DECLINED" } },
+        orderBy: { number: "asc" },
+        select: {
+          id: true,
+          name: true,
+          status: true,
+          createdAt: true,
+          lineItems: { select: { lineItemId: true, quantity: true, receivedQuantity: true } },
+          refunds: { select: { totalRefunded: true } },
+        },
+      },
     },
   });
 }

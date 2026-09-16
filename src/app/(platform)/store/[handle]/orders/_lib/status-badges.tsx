@@ -4,6 +4,7 @@ import {
   type OrderFinancialStatus,
   type OrderFulfillmentStatus,
 } from "@/lib/commerce/order-status";
+import { returnStatusLabel, type ReturnStatus } from "@/lib/commerce/returns";
 import { cn } from "@/lib/utils";
 
 /**
@@ -115,6 +116,24 @@ export function DeliveryStatusBadge({ status }: { status: DeliveryStatus }) {
   const tone: BadgeTone =
     status === "DELIVERED" || status === "PICKED_UP" ? "success" : status === "FAILURE" || status === "ATTEMPTED_DELIVERY" ? "critical" : status === "FULFILLED" ? "neutral" : "info";
   return <Badge tone={tone}>{DELIVERY_STATUS_LABELS[status] ?? status}</Badge>;
+}
+
+const RETURN: Record<ReturnStatus, [BadgeTone, BadgeProgress]> = {
+  // a request nobody has answered yet is the one the merchant has to act on
+  REQUESTED: ["attention", "incomplete"],
+  OPEN: ["info", "partial"],
+  CLOSED: ["success", "complete"],
+  DECLINED: ["critical", "complete"],
+};
+
+/** Return status ("Requested", "Open", "Closed", "Declined"). */
+export function ReturnStatusBadge({ status }: { status: ReturnStatus }) {
+  const [tone, progress] = RETURN[status] ?? ["neutral", "incomplete"];
+  return (
+    <ProgressBadge tone={tone} progress={progress}>
+      {returnStatusLabel(status)}
+    </ProgressBadge>
+  );
 }
 
 export type DraftStatus = "OPEN" | "INVOICE_SENT" | "COMPLETED";

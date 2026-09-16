@@ -236,6 +236,57 @@ export async function fulfillmentPayload(client: Client, storeId: string, fulfil
   };
 }
 
+/**
+ * A customer return and what has happened to its units so far. Quantities, not money: the refund
+ * that settles a return arrives as its own refunds/create, and `refundIds` ties the two together.
+ */
+export async function returnPayload(client: Client, storeId: string, returnId: string) {
+  const row = await client.return.findFirstOrThrow({
+    where: { id: returnId, storeId },
+    include: {
+      order: { select: { id: true, name: true, financialStatus: true, fulfillmentStatus: true } },
+      lineItems: { include: { lineItem: { select: { title: true, variantTitle: true, sku: true, productId: true, variantId: true } } } },
+      refunds: { select: { id: true, totalRefunded: true } },
+    },
+  });
+  return {
+    id: row.id,
+    name: row.name,
+    number: row.number,
+    status: row.status,
+    orderId: row.order.id,
+    orderName: row.order.name,
+    orderFinancialStatus: row.order.financialStatus,
+    orderFulfillmentStatus: row.order.fulfillmentStatus,
+    note: row.note,
+    declineReason: row.declineReason,
+    declineNote: row.declineNote,
+    requestedAt: iso(row.requestedAt),
+    approvedAt: iso(row.approvedAt),
+    declinedAt: iso(row.declinedAt),
+    closedAt: iso(row.closedAt),
+    createdAt: iso(row.createdAt),
+    updatedAt: iso(row.updatedAt),
+    lineItems: row.lineItems.map((l) => ({
+      id: l.id,
+      lineItemId: l.lineItemId,
+      title: l.lineItem.title,
+      variantTitle: l.lineItem.variantTitle,
+      sku: l.lineItem.sku,
+      productId: l.lineItem.productId,
+      variantId: l.lineItem.variantId,
+      quantity: l.quantity,
+      receivedQuantity: l.receivedQuantity,
+      restockedQuantity: l.restockedQuantity,
+      damagedQuantity: l.damagedQuantity,
+      refundedQuantity: l.refundedQuantity,
+      reason: l.reason,
+      reasonNote: l.reasonNote,
+    })),
+    refundIds: row.refunds.map((r) => r.id),
+  };
+}
+
 // ───────────────────────── catalogue ─────────────────────────
 
 export async function productPayload(client: Client, storeId: string, productId: string) {
@@ -402,6 +453,8 @@ export const TOPIC_PAYLOAD_BUILDERS = {
   ORDERS_PARTIALLY_FULFILLED: orderPayload,
   REFUNDS_CREATE: refundPayload,
   FULFILLMENTS_CREATE: fulfillmentPayload,
+  RETURNS_CREATE: returnPayload,
+  RETURNS_UPDATE: returnPayload,
   PRODUCTS_CREATE: productPayload,
   PRODUCTS_UPDATE: productPayload,
   PRODUCTS_DELETE: deletePayload,

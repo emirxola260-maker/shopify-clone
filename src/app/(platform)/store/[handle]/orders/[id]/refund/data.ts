@@ -2,6 +2,8 @@ import "server-only";
 import { db } from "@/server/db";
 import type { OrderDetail } from "@/server/modules/orders/queries";
 import type { SuggestedRefund } from "@/lib/commerce/refunds";
+import { restockableFulfilledUnits, restockedByReturns } from "@/lib/commerce/returns";
+import { returnStatesOf } from "@/server/modules/orders/returns";
 import { lineItemImages } from "../../_lib/line-images";
 import type { RefundGatewayView, RefundLineView, RefundPageData } from "./types";
 
@@ -10,6 +12,25 @@ type Order = OrderDetail["order"];
 /** Units of a line that can still be refunded (same rule as the refund engine). */
 function refundableQuantity(li: Order["lineItems"][number]) {
   return Math.max(0, Math.min(li.currentQuantity, li.quantity - li.refundedQuantity));
+}
+
+/**
+ * How many units of each line a refund from this return should offer: what has arrived and has not
+ * been paid for yet, capped by what the order still allows to be refunded. Refunding units that
+ * have not arrived is allowed (a customer with proof of postage), it is just not the default.
+ */
+export function returnRefundSeed(ret: Order["returns"][number], order: Order) {
+  return ret.lineItems
+    .map((l) => {
+      const li = order.lineItems.find((x) => x.id === l.lineItemId);
+      const refundable = li ? refundableQuantity(li) : 0;
+      return {
+        lineItemId: l.lineItemId,
+        defaultQuantity: Math.max(0, Math.min(l.receivedQuantity - l.refundedQuantity, refundable)),
+        maxQuantity: Math.max(0, Math.min(l.quantity - l.refundedQuantity, refundable)),
+      };
+    })
+    .filter((l) => l.maxQuantity > 0);
 }
 
 /**
@@ -36,7 +57,7 @@ function refundGateways(order: Order): RefundGatewayView[] {
 }
 
 /** Everything the refund screen needs, as plain serializable data (storeId-scoped). */
-export async function loadRefundPageData(storeId: string, order: Order, initialSuggestion: SuggestedRefund): Promise<RefundPageData> {
+export async function loadRefundPageData(storeId: string, order: Order, initialSuggestion: SuggestedRefund, returnId: string | null = null): Promise<RefundPageData> {
   const variantIds = order.lineItems.map((l) => l.variant?.id).filter((x): x is string => Boolean(x));
   const [variants, locations, images] = await Promise.all([
     variantIds.length
@@ -50,12 +71,19 @@ export async function loadRefundPageData(storeId: string, order: Order, initialS
     lineItemImages(storeId, order.lineItems),
   ]);
   const tracked = new Map(variants.map((v) => [v.id, v.inventoryItem.tracked]));
+  const returnStates = returnStatesOf(order.returns);
+  const settling = returnId ? (order.returns.find((r) => r.id === returnId) ?? null) : null;
 
   const lines: RefundLineView[] = order.lineItems.map((li) => {
     const refundable = refundableQuantity(li);
     // the fulfillment order holding this line decides where unshipped units go back
     const fos = order.fulfillmentOrders.filter((fo) => fo.lineItems.some((x) => x.lineItemId === li.id));
     const fo = fos.find((f) => f.status !== "CLOSED" && f.status !== "CANCELLED") ?? fos[0];
+    const open = fos.filter((f) => f.status !== "CLOSED" && f.status !== "CANCELLED").reduce((sum, f) => sum + f.lineItems.filter((x) => x.lineItemId === li.id).reduce((s, x) => s + x.remainingQuantity, 0), 0);
+    const engineLine = { lineItemId: li.id, quantity: li.quantity, fulfilledQuantity: li.fulfilledQuantity, refundedQuantity: li.refundedQuantity, openRemaining: open };
+    const alreadyBack = restockedByReturns(li.id, returnStates);
+    // a refund that settles a return never restocks: the receipt already decided where those units went
+    const onSettlingReturn = Boolean(settling?.lineItems.some((l) => l.lineItemId === li.id));
     return {
       id: li.id,
       name: li.name,
@@ -65,10 +93,20 @@ export async function loadRefundPageData(storeId: string, order: Order, initialS
       imageUrl: images.get(li.id)?.url ?? null,
       refundable,
       refundedQuantity: li.refundedQuantity,
-      unfulfilled: Math.min(refundable, Math.max(0, li.currentQuantity - li.fulfilledQuantity)),
+      // the same count createRefund uses: what is still on an open fulfillment order, not
+      // currentQuantity − fulfilledQuantity, which stops being the unshipped count once a refund has
+      // taken shipped units off the line. A line this refund settles a return for is shipped units
+      // only, so none of it comes off a fulfillment order.
+      unfulfilled: onSettlingReturn ? 0 : Math.min(refundable, open),
       unitPrice: li.quantity > 0 ? Math.round(li.discountedTotal / li.quantity) : 0,
       originalUnitPrice: li.originalUnitPrice,
-      canRestock: Boolean(li.variant && tracked.get(li.variant.id)),
+      canRestock: Boolean(li.variant && tracked.get(li.variant.id)) && !onSettlingReturn,
+      restockableUnits: onSettlingReturn ? 0 : restockableFulfilledUnits(engineLine, returnStates),
+      restockBlockedReason: onSettlingReturn
+        ? `Stock was dealt with when ${settling!.name} was received`
+        : alreadyBack > 0
+          ? `${alreadyBack} came back on a return and ${alreadyBack === 1 ? "is" : "are"} already in stock`
+          : null,
       locationId: fo?.assignedLocation.id ?? locations[0]?.id ?? null,
       locationName: fo?.assignedLocation.name ?? locations[0]?.name ?? null,
     };
@@ -88,5 +126,6 @@ export async function loadRefundPageData(storeId: string, order: Order, initialS
     gateways: refundGateways(order),
     locations,
     initialSuggestion,
+    fromReturn: settling ? { id: settling.id, name: settling.name, lines: returnRefundSeed(settling, order) } : null,
   };
 }

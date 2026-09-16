@@ -5,6 +5,7 @@
  */
 
 import type { OrderFinancialStatus, OrderFulfillmentStatus } from "@/lib/commerce/order-status";
+import type { ReturnStatus } from "@/lib/commerce/returns";
 import type { DeliveryStatus } from "../../_lib/status-badges";
 
 export type FinancialStatus = OrderFinancialStatus;
@@ -55,6 +56,44 @@ export type FulfillmentView = {
   tracking: { company: string | null; number: string | null; url: string | null } | null;
   itemCount: number;
   lines: LineView[];
+};
+
+/** One line of a return card: what the customer said they would send back, and what arrived. */
+export type ReturnLineView = {
+  /** ReturnLineItem id — what the "Receive items" form posts */
+  id: string;
+  lineItemId: string;
+  title: string;
+  variantTitle: string | null;
+  sku: string | null;
+  imageUrl: string | null;
+  quantity: number;
+  receivedQuantity: number;
+  restockedQuantity: number;
+  damagedQuantity: number;
+  refundedQuantity: number;
+  reasonLabel: string | null;
+  reasonNote: string | null;
+};
+
+export type ReturnView = {
+  id: string;
+  /** "#1001-R1" */
+  name: string;
+  status: ReturnStatus;
+  createdLabel: string;
+  note: string | null;
+  declineReasonLabel: string | null;
+  declineNote: string | null;
+  itemCount: number;
+  receivedCount: number;
+  /** units still to arrive */
+  outstandingCount: number;
+  /** units a refund linked to this return may still cover */
+  refundableCount: number;
+  /** money already sent back through this return */
+  refundedAmount: number;
+  lines: ReturnLineView[];
 };
 
 export type SummaryRow = { key: string; label: string; detail: string; amount: number };
@@ -130,6 +169,10 @@ export type OrderHeaderView = {
   refundLabel: "Refund" | "Restock" | null;
   /** fulfilled items block cancelling */
   hasFulfilledItems: boolean;
+  /** some shipped units are still returnable, so "Return items" is worth offering */
+  canReturn: boolean;
+  /** a live return blocks cancelling, and the dialog says which one */
+  openReturnName: string | null;
   /** money that a cancel-with-refund would return */
   refundableAmount: number;
   currency: string;

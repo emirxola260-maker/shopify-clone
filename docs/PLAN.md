@@ -1918,7 +1918,7 @@ Per line: exclusive `tax = round(P × r)`, `charged = P + tax`; inclusive `tax =
 
 ## Appendix I — Left out on purpose, risks, unverified points
 
-Left out (each is additive later): multi-currency presentment / price lists (the hardest retrofit: it doubles every money column; `presentmentCurrencyCode` + `presentmentExchangeRateMicros` on Order keep display conversion possible), order editing (the original/current column pairs already follow Shopify's shape), returns objects (refund `RETURN` restock covers stock and money), fulfillment services and carrier-calculated rates, publications/sales channels, translations, saved searches, Shopify Functions, apps, risk analysis, payouts/disputes, POS, B2B, selling plans, duties, tipping, bundles, unit prices, compounded taxes, local-delivery radius.
+Left out (each is additive later): multi-currency presentment / price lists (the hardest retrofit: it doubles every money column; `presentmentCurrencyCode` + `presentmentExchangeRateMicros` on Order keep display conversion possible), order editing (the original/current column pairs already follow Shopify's shape), ~~returns objects (refund `RETURN` restock covers stock and money)~~ — built in Phase 5, see Appendix P, fulfillment services and carrier-calculated rates, publications/sales channels, translations, saved searches, Shopify Functions, apps, risk analysis, payouts/disputes, POS, B2B, selling plans, duties, tipping, bundles, unit prices, compounded taxes, local-delivery radius.
 
 Risks to manage from day one:
 - Polymorphic `Metafield.ownerType/ownerId` and `Event.subjectType/subjectId` have no FK; orphan cleanup is a job.
@@ -2133,3 +2133,339 @@ Things a reviewer would otherwise have to find out the hard way:
 **Placement.** Settings › Webhooks is a top-level settings section, like Shopify's, and because `settings:read`/`settings:write` gate the whole thing — today only owner and admin hold write. It is not under Notifications; Next would in fact resolve a static `/settings/notifications/webhooks` ahead of the sibling `[kind]` segment, so nothing forced the choice. Pointing a webhook at any server streams this store's orders and customers to it, which is a real data-exfiltration path; the `Event` row written on every subscription change is its audit trail.
 
 **Left out on purpose.** Managing subscriptions over HTTP belongs to the Admin API area. `StorefrontEvent` and the `/api/events` beacon stay Phase 3's analytics stream and are untouched.
+
+## Appendix O — Phase 5 as built: markets
+
+A market is a set of countries, one price adjustment in basis points, and — optionally — a currency
+the storefront prints with a rate the merchant types. Settings › Markets is where they live.
+
+**One invariant, two chokepoints.** Every money value that leaves the server toward the browser is
+already *market money*; the client only formats. The adjustment is applied in exactly two places, so
+the displayed price and the charged price cannot drift: the mappers `applyMarketToCard` /
+`applyMarketToProduct` where a cached storefront query's result enters the render, and
+`loadCheckoutContext`, which builds `CheckoutCartLine.unitPrice` as
+`marketPrice(variant.price, bps)`. Because the adjustment arrives as the unit price, everything
+downstream is already right — discounts, tax, the frozen snapshot and its hash, `paymentKey`,
+`LineItem.originalUnitPrice`, refunds. Cached reads stay market-independent: there is no per-market
+cache entry anywhere, and a collection's price filter converts the typed bound back with
+`toBaseAmount()` before it reaches the cached query.
+
+**The primary market** is the catch-all for every country no other market claims, pinned to the
+store currency and a zero adjustment, so "the variant's price" always means "the price in the
+primary market". It cannot be edited, deactivated, given countries or removed, and the screen says
+why. `seedStoreDefaults` creates it, the groundwork migration backfilled every existing store, and a
+store with **no** `Market` rows at all still works — `pickMarket` answers null and every caller falls
+back to `baseMarket(storeCurrency)`. That fallback is load-bearing, not a nicety: `createTestStore()`
+runs no store seed, so the whole integration suite depends on it.
+
+**Resolution costs non-market stores nothing.** `storefrontMarket()` copies the shape of `isLocked()`:
+it awaits the cached `marketRouting(storeId)` first and, when the store has no non-primary ACTIVE
+market, answers from that alone. Only a store that actually routes a country somewhere else reaches
+for `cookies()` and `x-vercel-ip-country` — so adding markets deferred no storefront route and no
+`generateMetadata` of any ordinary store to request time. The country itself is, first hit wins: the
+`sc_country_{storeId}` cookie (written by `setShippingAddressAction`, the only place it is written),
+then the edge header, then `Store.countryCode`; each is run through the same "two letters, not XX"
+rule `countryFromHeader` already applies.
+
+**The cart re-resolves, it does not remember.** `Cart.marketId` is refreshed on `ensureCart`, on
+`getCart` and at the top of the checkout service's `load()` — from the shipping address's country
+when the cart has one and from the request otherwise. Carts live 30 days, so pinning the market at
+creation would have let a cart made before the merchant created a market price at yesterday's rules
+next to a catalogue pricing at today's. `setShippingAddress` re-resolves inside its own transaction,
+and the `retireOpenPayment()` already at the end of it cancels an intent frozen at the old price —
+the changed line prices change `paymentKey`, so the buyer is told "your order changed" rather than
+charged the old amount. Both cart views print the *cart's* market rather than the page's, which is
+the honest answer when an address in one market is being bought from a page in another.
+
+**Presentment is display-only, and exactly this far.** The buyer is always charged
+`Store.currencyCode`: the PaymentIntent, every `Order`/`LineItem`/`OrderTransaction`/`Refund` column,
+every email and the whole admin stay in it. When a market has a display currency, the catalogue and
+the cart print the converted figure with its code ("€59.68 EUR") and an "Approximate — you'll be
+charged $55.00 USD at checkout" line under the product price and in the cart summary. The checkout
+prints the store currency only, with one line above the order summary ("Prices at checkout are in
+USD."). The JSON-LD `offers` stay in `Store.currencyCode` **with** the market's adjustment applied —
+that is the number Stripe will charge and the one the page promises; publishing a merchant-typed
+approximation as structured data would advertise a price nobody can be charged.
+
+**The rate is a `Decimal(18,6)`, not micros in an `Int`.** `Market.displayRate` and
+`Order.presentmentExchangeRate` hold it; `Int` micros would have capped the rate at ~2147 display
+units per 1 store-currency unit, which USD→VND (~25,000) and USD→IDR (~16,000) exceed. It is carried
+as a decimal *string* from the column to the browser and converted in `BigInt`, rounded half up once,
+so a price never drifts by a minor unit depending on where it was converted. Rounding is per unit and
+then multiplied by the quantity, because refunds and proration already assume
+`line total = unit × quantity`.
+
+**What the order remembers.** `marketId`, `marketPriceAdjustmentBps`, `presentmentCurrencyCode` and
+`presentmentExchangeRate` are written by `placeOrder` from the frozen snapshot, so an order still
+explains its own prices after the market is edited or deleted (both relations are `SetNull`). The
+snapshot carries them as optional fields at version 1 — omitted entirely when there is nothing to
+say — so snapshots frozen before this change still parse and a store with no markets hashes exactly
+as it did before. `placeOrder` checks the market still exists before writing the foreign key: a
+market deleted between the price freeze and the payment must not fail a write whose money has already
+been taken. The admin order page gains one read-only "Market" card; nothing on it is converted.
+
+**`/api` resolves its own market.** `/api` sits outside `src/proxy.ts`'s matcher, so those routes
+inherit no `StorefrontContext`: `marketForStore()` resolves from the token's store plus the request's
+cookie and edge header. `/api/storefront/search` (the header dropdown, whose prices go through the
+same `money()` as the rest of the page) and the Storefront API's product, collection and cart
+serializers all return market money in `currencyCode`, and the object-shaped answers carry a `market`
+block naming the adjustment and the presentment pair. The Storefront API does **not** convert: a
+headless client is handed the number the hosted checkout will charge and enough information to print
+whatever it likes. This closes the gap Appendix N recorded.
+
+**Events.** `market_created`, `market_updated`, `market_activated`, `market_deactivated` and
+`market_deleted` are STORE-subject `Event` rows, which the groundwork's `subjectPath` prefix table
+already routes to `/settings/markets`. Status is evented in its own right: activating a market
+changes the price every buyer in those countries sees.
+
+**Deliberate deviations and known gaps**
+- **No per-variant price lists.** One uniform bps adjustment per market. A price table per market
+  needs a price-resolution layer inside every catalogue query and every cache key — Appendix I's
+  "hardest retrofit". The bps adjustment gets the behaviour with one multiplication at two places.
+- **No charging in another currency**, no FX feed, no automatic rate refresh, no `.99` rounding
+  rules. A stale rate misprints a catalogue figure; it can never mis-charge an order.
+- **No per-market domains, subfolders or languages.** `subfolderSuffix` and `defaultLocale` exist as
+  A.16 declares them and nothing reads or writes them.
+- **No visitor-facing country or currency picker.** Routing is the checkout address, the edge header
+  and the store's own country.
+- **No per-market catalogues, shipping zones, duties, payment methods or tax overrides.** Those keep
+  working off the destination address. The consequence to know: a market's adjustment moves the
+  subtotal that shipping-rate conditions and free-shipping thresholds compare against.
+- **Fixed-amount discounts, gift cards and shipping rates are not adjusted** — they are
+  store-currency values. Percentage discounts scale, because they apply to the adjusted line prices.
+  The integration suite pins both.
+- **Draft and admin-created orders** pass no market, so they record `marketId = null` and price at the
+  primary market's rules. Behaviourally identical to recording the primary market; the column simply
+  does not name it.
+- **No markets in analytics.** `StorefrontEvent` gets no `marketId`.
+- The edge header is trusted the way `/api/events` already trusts it, so off Vercel a visitor can
+  choose the market their catalogue is priced in. Bounded: it only matters with a *negative*
+  adjustment, and the moment a shipping address is saved the cart is re-resolved from the destination.
+  A digital-only cart never gets an address, so its market stays whatever the header resolved.
+- A market's countries and a delivery profile's zones are separate lists that can drift: a merchant
+  can make a market for a country they do not ship to, and the checkout then refuses the address with
+  "We don't ship to this country yet" — honest, but not obvious from the Markets screen.
+- Changing `Store.currencyCode` after markets exist invalidates every typed rate. The screen warns
+  about it whenever any market converts, and a market left displaying the store's own currency is
+  flagged in red and has its conversion ignored rather than applied.
+- A store may have 20 markets, enforced in `createMarket`.
+
+**Tests.** `tests/unit/commerce/markets.test.ts` (the pure engine and the form's rules: rounding,
+routing precedence, the country fallback chain, conversion across 0/2/3 minor-unit currencies and a
+rate an `Int` could not have held, the `toBaseAmount` round trip);
+`tests/integration/markets.test.ts` (the primary market's rules and its partial unique index, the
+country clash by name, delete giving countries back, a +20% market through cart → totals → placed
+order with every column asserted, a country change moving the cart and changing `paymentKey`, a cart
+made before the market existed, percentage vs fixed discounts, and a store with no markets at all);
+`tests/e2e/settings-markets.spec.ts` (its own store: the two refusals a merchant meets, `€59.68 EUR`
+with the approximation line under `x-vercel-ip-country: IS` against `$50.00` without it, a real
+checkout whose order stores USD/1000/EUR/1.085, and deleting the market putting the storefront back
+without touching the order).
+
+### Appendix O, after review
+
+The review of Appendix O found one thing that would have failed in production and a handful worth
+fixing while the file was open. All of it is behaviour, not schema: still no migration, still no
+Prisma model touched.
+
+- **Saving a big market could time out and roll back.** `updateMarket` wrote its country list with
+  one awaited upsert per country inside an interactive transaction with the default 5-second budget.
+  Against localhost that is invisible; against a hosted database at ~20ms a round trip, a market
+  holding "Europe" or "rest of world" spends the whole budget before the row is saved and the
+  merchant gets a raw `P2028` instead of a sentence. The list is now rewritten in two statements
+  (`deleteMany` + `createMany`), the same shape `createMarket` always had. An integration test saves
+  a market holding every country there is, and then narrows it back to two.
+- **Two people saving at once got a raw unique-constraint error.** The handle and country checks ran
+  before the transaction, so a crossing save fell through to the index. They now run inside the
+  write's own transaction, and a `P2002` from either index is turned back into the sentence the
+  merchant was meant to read ("Iceland is already in the Nordics market"), or, if the clash has
+  already been undone, into "your markets changed while you were editing".
+- **The cart path stopped paying for the same two rows over and over.** `getCart` was reading the
+  cart twice — once to re-point its market, once for the view — and the store row and market rows on
+  every call, while the header's cart count and the cart page's own section both call `getCart` in
+  one render. The market now resolves from the row the caller has already loaded, and the store and
+  market reads are shared across a request with React's `cache()`. A store with no markets is back
+  to roughly what it paid before markets existed. What was *not* done is an early exit that skips
+  the cart's own `marketId` update: the checkout prices from `Cart.market`, so a cart left pointing
+  at a market the merchant has since turned off would be priced by it.
+- **Predictive search is public and unauthenticated**, and every keystroke was making two uncached
+  queries. It now resolves the market through the render path's cached, tagged read
+  (`storefrontMarket`), so a visitor's typing costs one uncached query — the store lookup. It still
+  has no rate window of its own; the versioned Storefront API routes have one and this does not.
+- **Editing an exchange rate no longer disturbs a checkout in progress.** The payment key hashed the
+  presentment pair, so retyping a display-only rate told every buyer mid-checkout that "your order
+  changed" and retired a perfectly good PaymentIntent for the identical amount. `hashSnapshot` now
+  hashes only what can be charged; the snapshot still stores the pair, and the placed order still
+  records it. A store with no markets hashes exactly as it did before.
+- **A market left displaying the store's own currency** (the state the page flags in red) lost its
+  currency and rate on any unrelated edit: the `<select>` filters the store currency out, so the
+  stale value matched no option and saving wrote null. Its current currency is now always in the
+  list.
+- Smaller: the approximation sentence ("you'll be charged $55.00 USD at checkout") is worded once, in
+  `ApproximateNote`, and the product page and both cart views render it — the dead `note` prop on
+  `<Price>` is gone; the Markets form's "$50.00 → $55.00" preview calls `marketPrice` instead of
+  repeating the arithmetic; and the catch around `cookies()`/`headers()` now swallows only Next's
+  "called outside a request scope" (E251) and rethrows everything else, so a framework control-flow
+  error can never be eaten by the market lookup.
+
+**Tests added.** `tests/integration/markets.test.ts` 11 → 17: the dynamic-API short circuit is
+pinned directly (with `cookies()` and `headers()` counted, a primary-only store and a draft market
+both resolve without touching either, and an active one touches both), a market holding every
+country, a rate edit that leaves the payment key alone next to an adjustment that moves it, the
+`placeOrder` guard for a market deleted between the price freeze and the payment, and the market an
+`/api` caller is in reaching the serializer's `market` block and its adjusted prices.
+`tests/e2e/settings-markets.spec.ts` now opens the header search from Iceland and reads €59.68 EUR
+in the dropdown — the one surface where a second market resolution could have disagreed with the
+page behind it.
+
+## Appendix P — Phase 5 as built: returns
+
+A real `Return` on an order (REQUESTED / OPEN / CLOSED / DECLINED) with `ReturnLineItem` rows, so
+"the customer is sending these units back" stops being implicit in a refund's `restockType = RETURN`.
+A return moves units; the refund engine still moves every penny.
+
+**The one rule everything else follows: stock comes back at receipt, not at refund.** "Receive items"
+is the only place a return touches stock, through `moveInventory` with reason `RESTOCK` or `DAMAGED`
+and `referenceDocumentUri: return:<id>`. That makes the double-restock hazard decidable, and it is
+decided in the service, not in the UI:
+
+- A refund that carries `returnId` must use `NO_RESTOCK` for that return's lines — those units are
+  already on the shelf — and is capped at `min(ReturnLineItem.quantity − refundedQuantity, shipped
+  units not yet refunded)`.
+- **Every** refund, return-linked or not, is capped: a `RETURN` restock may not cover more shipped
+  units than `restockableFulfilledUnits()` allows, which is shipped-and-unrefunded units minus the
+  units a return has already restocked or written off as damaged (its own settled refunds added
+  back). A refund screen left open in another tab before a receipt now gets "Only 2 of X can be
+  restocked; the rest came back on a return and is already in stock" instead of silently doubling
+  the stock. The UI guard is cosmetic; this one is load-bearing.
+- The cap is **per unit, not per line**: `RefundLineView.restockableUnits` sits next to `unfulfilled`,
+  so a line of 3 with 1 unit already returned still offers Restock for the other 2.
+
+**createRefund's unfulfilled-first attribution was wrong for a partly shipped line**, and returns is
+where it had to be fixed. `refundInputSchema` gained a per-line `fromFulfilled` flag ("these units
+have shipped; leave the fulfillment order alone"), which a refund sets for its return's lines by
+itself. Without it, refunding the 2 shipped units of a line of 3 stripped the third — still-unshipped
+— unit off the open fulfillment order and destroyed its committed stock, and the buyer lost an item
+they were still waiting for. Two smaller things followed: the unshipped count is now read from the
+open fulfillment orders (`min(currentQuantity, openRemaining)`) rather than from
+`currentQuantity − fulfilledQuantity`, which stops being true once shipped units have been refunded;
+and the integration suite has a 3-ordered / 2-shipped case asserting the fulfillment order still
+holds its unit afterwards.
+
+**Quantities.** `returnableQuantity()` (pure, `src/lib/commerce/returns.ts`) = shipped units, minus
+what live returns hold, minus shipped units a *plain* refund already sent back. A REQUESTED or OPEN
+return holds everything it asked for; a **CLOSED one holds only `max(receivedQuantity,
+refundedQuantity)`**, so closing a return the customer never posted gives the units back and the
+parcel that turns up a week later can still be recorded. DECLINED holds nothing. The engine needs
+the line's open fulfillment-order remaining quantity to tell "refunded an unshipped unit" from
+"refunded a shipped one" — `refundedQuantity` alone cannot.
+
+**Deliberate calls**
+- Refunding approved-but-not-yet-received units is allowed (capped at `ReturnLineItem.quantity`,
+  defaulted on screen to what has arrived): merchants do refund on proof of postage, and it is safe
+  because only a receipt ever restocks.
+- REQUESTED is reached from the admin ("Record a return request"), then Approve or Decline. There is
+  no self-serve return button, so nothing in the enum is unreachable.
+- There is no CANCELLED status: a return nothing came back on is **closed**, which frees its units.
+- **An order with a REQUESTED or OPEN return cannot be cancelled** — `cancelOrder` refuses with
+  "Close or decline return #1001-R1 before cancelling this order", before and again under the order
+  lock. The alternative (cancelling closes the return) would decide for the merchant what happens to
+  goods that are already in the post; refusing is reversible and says why. The More actions menu
+  disables Cancel order with the same sentence.
+- A receipt bumps `Order.updatedAt`. The refund screen keys its draft on that value precisely so a
+  draft written before the stock moved is dropped.
+- `lockOrder`/`TX_OPTIONS` come from `orders/core.ts` (the groundwork move); `done()` stayed in
+  operations.ts and is now exported, because core.ts may not import the cache or the job kick —
+  notifications import core, so that would close a cycle.
+
+**Screens.** Orders › Returns lists every return with status tabs, search and paging, and links to
+`/orders/{id}#return-{returnId}`: there is no separate return detail route, the order page is it.
+The order page grows one card per return (status badge, per-line requested/received/restocked/
+refunded, Approve/Decline, Receive items, Close, Refund) and a "Return items" button next to Refund.
+`/returns/new` records the units, a reason per line and a note, as a return or as a request;
+`/returns/receive?r=` counts items in with a disposition each (Restock / Damaged / Don't restock, one
+location for the receipt) and closes the return when nothing is outstanding. Untracked lines say so
+and take no disposition. Everything is `orders: ["write"]`; the money keeps needing `orders:
+["refund"]`, which the refund screen already checks.
+
+**Buyer-facing.** The order status page shows "Return requested" / "Return in progress" / "Return
+complete" with the items, units and the money that went back. Declined returns are never shown, and
+the buyer can do nothing from there — v1's customer-facing half is read-only.
+
+**Webhooks.** `returns/create` and `returns/update` are emitted now (20 topics, up from 18) with one
+payload builder: quantities, reasons, the order it belongs to and `refundIds`, never money that the
+refund payload already carries. `returns/update` fires on approve, decline, receipt, close and on the
+refund that settles the return — from inside the same transaction as the write, like every other
+topic. A return deliberately emits no `orders/updated`: nothing in the order payload changes, and the
+stock a receipt moves already has its own `inventory_levels/update`.
+
+**Left out on purpose.** Return shipping labels and reverse deliveries (no carrier integration
+exists), exchanges (they need order editing), customer-initiated requests, return policies and
+eligibility windows, restocking fees, inspection conditions beyond the three dispositions, a receipt
+object per shipment, returns on draft orders, a Returns column on the Orders list or any
+denormalized counter on `Order`, return-specific emails (money going back is already `ORDER_REFUND`),
+and returns in the Admin/Storefront API.
+
+**Known gaps and risks**
+- Returnable quantities are derived from denormalized counters (`LineItem.fulfilledQuantity`,
+  `refundedQuantity`, `FulfillmentOrderLineItem.remainingQuantity`) that Appendix I already flags as
+  reconcile-job territory. Cancelling a fulfillment under an existing return lowers the pool, which
+  is why `returnableQuantity` floors at 0 and no service call throws because a return exists.
+- A CLOSED return holding `max(received, refunded)` is the honest answer, but it means a return that
+  was refunded without ever arriving keeps holding those units after it is closed. That is deliberate:
+  the money says the units are settled.
+- Receipts are per return, not per parcel: two shipments against one return are two receipts and one
+  `return_received` event each, with no record of which box arrived when.
+
+**Tests.** `tests/unit/commerce/returns.test.ts` (22) covers the quantity rules — the closed-but-empty
+return, the refund counted once when it settled a return, refunds of unshipped units ignored, the
+restockable cap with damaged and settled units, and every legal and illegal transition.
+`tests/integration/returns.test.ts` (14) runs the whole area against Postgres: the receipt's single
+ledger row, damaged/no-restock/untracked dispositions, the linked refund that moves no stock, the
+stale-tab refund that is refused while the rest of the line still restocks, the partly shipped line
+whose fulfillment order survives its refund, refunding before the parcel arrives, tenancy, and the
+cancel guard. `tests/e2e/orders-returns.spec.ts` walks a demo-store order from fulfil to return to
+receipt to two refunds, asserting stock as a delta and leaving the demo store's stock where it found
+it.
+
+### Appendix P, after review
+
+The review found one real defect and three smaller ones. All four are fixed; the numbers above still
+hold, with these corrections.
+
+- **The refund screen read shipped and unshipped units differently from the service.** `createRefund`
+  takes a line's unshipped count from its open fulfillment orders, but the screen's loader still used
+  `currentQuantity − fulfilledQuantity`, which stops being true once a refund has taken shipped units
+  off the line — exactly the state a return-linked refund creates. On a line of 3 with 2 shipped,
+  returned, received and refunded through the return, the screen read the buyer's remaining unit as
+  *shipped*: Restock was forced off, and the only refund a merchant could make there would have
+  released the unit from `committed` without putting it back on the shelf, quietly losing one unit of
+  on-hand stock. The loader now derives the same number the service does (and treats a line the
+  refund settles a return for as shipped units only, as the service does). An integration test builds
+  that state and asserts the view model, and fails on the old formula.
+- **Money could go back on a return nobody had agreed to.** "Refund" was offered for a REQUESTED
+  return, and Decline still worked afterwards. The refund is now gated on OPEN or CLOSED in the return
+  card, on the refund route, and — the guard that matters — in `createRefund` itself, which answers
+  "Approve return #1001-R1 before refunding it".
+- **The Returns list's status tabs counted the whole store** while the table below them was filtered
+  by the search box. The `groupBy` now uses the same search clause as the rows.
+- **The refund screen re-previewed on mount when opened from a return**, leaving the Refund button
+  disabled for a debounce plus a round trip to recompute numbers the page had already computed. The
+  preview is now keyed by the request the page previewed.
+
+**Left as it is, deliberately.** The reviewer also asked for `restockableFulfilledUnits()` to stop
+subtracting a unit twice when a return restocked it and a *plain* (unlinked) refund then settled it.
+Nothing records which shipped unit an unlinked refund was for, so the engine has to guess. It keeps
+guessing "a unit still with the customer", which can refuse one legitimate goodwill restock later and
+makes the merchant adjust stock by hand. The other guess frees a unit the receipt already put back,
+and because each such refund frees another one, a run of them can add more to `available` than ever
+shipped — invented stock nobody can find, with no message. Recording disposition per refund would
+settle it properly and needs a column, so it waits for a schema change. The behaviour is pinned by a
+unit test and the cap's message now says "the rest has already come back on a return or been
+refunded".
+
+**Tests added.** `tests/unit/commerce/returns.test.ts` 22 → 23 (the unlinked-refund guess);
+`tests/integration/returns.test.ts` 14 → 17 (the refund screen's view model in the state a
+return-linked refund creates, the approval gate over `createRefund`, and the `returns/create` /
+`returns/update` deliveries queued with their payload and held to the webhook deny-list). The Returns
+list's tab counts are asserted against a search in the existing listing test.

@@ -41,6 +41,11 @@ export function OrderHeader({ handle, header, canWrite, canRefund }: { handle: s
       </div>
 
       <div className="flex items-center gap-2">
+        {header.canReturn && canWrite && (
+          <Button asChild variant="outline">
+            <Link href={`${base}/returns/new`}>Return items</Link>
+          </Button>
+        )}
         {header.refundLabel && canRefund && (
           <Button asChild variant="outline">
             <Link href={`${base}/refund`}>{header.refundLabel}</Link>
@@ -69,11 +74,20 @@ export function OrderHeader({ handle, header, canWrite, canRefund }: { handle: s
             {canWrite && !header.cancelled && (
               <>
                 <DropdownMenuSeparator />
-                <DropdownMenuItem variant="destructive" disabled={header.hasFulfilledItems} onClick={() => setCancelOpen(true)} className="items-start">
+                <DropdownMenuItem
+                  variant="destructive"
+                  disabled={header.hasFulfilledItems || Boolean(header.openReturnName)}
+                  onClick={() => setCancelOpen(true)}
+                  className="items-start"
+                >
                   <XCircle aria-hidden className="mt-0.5" />
                   <span className="grid">
                     <span>Cancel order</span>
-                    {header.hasFulfilledItems && <span className="text-xs text-[var(--p-text-subdued)]">Orders with fulfilled items can’t be cancelled</span>}
+                    {header.hasFulfilledItems ? (
+                      <span className="text-xs text-[var(--p-text-subdued)]">Orders with fulfilled items can’t be cancelled</span>
+                    ) : (
+                      header.openReturnName && <span className="text-xs text-[var(--p-text-subdued)]">Close or decline return {header.openReturnName} first</span>
+                    )}
                   </span>
                 </DropdownMenuItem>
               </>

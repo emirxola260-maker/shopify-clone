@@ -10,6 +10,7 @@ import { buildOrderView, loadOrderExtras } from "./_components/order-view";
 import { OrderHeader } from "./_components/order-header";
 import { FulfillmentOrderCard } from "./_components/fulfillment-order-card";
 import { FulfillmentCard } from "./_components/fulfillment-card";
+import { ReturnCard } from "./_components/return-card";
 import { CancelledBanner, RemovedCard } from "./_components/removed-card";
 import { PaymentCard } from "./_components/payment-card";
 import { Timeline } from "./_components/timeline";
@@ -48,6 +49,9 @@ export default suspended(async function OrderPage({ params }: PageProps<"/store/
           ))}
           {view.fulfillments.map((f) => (
             <FulfillmentCard key={f.id} handle={handle} fulfillment={f} currency={currency} canWrite={access.canWrite} hasEmail={header.hasEmail} />
+          ))}
+          {view.returns.map((r) => (
+            <ReturnCard key={r.id} handle={handle} orderId={header.id} view={r} currency={currency} canWrite={access.canWrite} canRefund={access.canRefund} />
           ))}
           {view.removed.length > 0 && <RemovedCard lines={view.removed} currency={currency} />}
           <PaymentCard handle={handle} orderId={header.id} orderName={header.name} payment={payment} canWrite={access.canWrite} />

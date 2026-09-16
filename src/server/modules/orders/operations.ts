@@ -23,9 +23,10 @@ import {
   orderShouldClose,
 } from "@/lib/commerce/order-status";
 import { distributeRefundAcrossTransactions, suggestRefund, type RefundRequest } from "@/lib/commerce/refunds";
+import { refundedFulfilledUnits, restockableFulfilledUnits, type ReturnState } from "@/lib/commerce/returns";
 import { emitWebhook } from "@/server/modules/webhooks/emit";
 import { kickWebhooks } from "@/server/modules/webhooks/kick";
-import { orderPayload, refundPayload, fulfillmentPayload } from "@/server/modules/webhooks/payloads";
+import { orderPayload, refundPayload, fulfillmentPayload, returnPayload } from "@/server/modules/webhooks/payloads";
 
 type Tx = Prisma.TransactionClient;
 
@@ -140,7 +141,12 @@ function sumCaptures(transactions: { kind: string; status: string; amount: numbe
   return transactions.filter((t) => t.kind === "CAPTURE" && t.parentTransactionId === authId && (t.status === "SUCCESS" || t.status === "PENDING")).reduce((s, t) => s + t.amount, 0);
 }
 
-function done(storeId: string, orderId: string) {
+/**
+ * After an order write commits: expire the storefront's product cache (stock may have moved) and
+ * drain the queue. Exported for the returns service, which ends its writes the same way; it stays
+ * here because core.ts must not import @/server/cache or the job kick (notifications import core).
+ */
+export function done(storeId: string, orderId: string) {
   invalidate(tags.products(storeId));
   kickJobs();
   return orderId;
@@ -379,13 +385,31 @@ export async function addFulfillmentEvent(storeId: string, fulfillmentId: string
 // ───────────────────────── refunds ─────────────────────────
 
 export const refundInputSchema = z.object({
-  lines: z.array(z.object({ lineItemId: z.string().min(1), quantity: z.number().int().min(0), restockType: z.enum(["CANCEL", "RETURN", "NO_RESTOCK"]).default("NO_RESTOCK"), locationId: z.string().nullish() })).default([]),
+  lines: z
+    .array(
+      z.object({
+        lineItemId: z.string().min(1),
+        quantity: z.number().int().min(0),
+        restockType: z.enum(["CANCEL", "RETURN", "NO_RESTOCK"]).default("NO_RESTOCK"),
+        locationId: z.string().nullish(),
+        /**
+         * These units have already shipped: take them off the line's shipped stock and leave the
+         * open fulfillment order alone. Without it a refund always attributes units to what has not
+         * shipped yet, which on a partly shipped line would strip units the buyer is still waiting
+         * for. A refund that settles a return sets it for the return's lines by itself.
+         */
+        fromFulfilled: z.boolean().default(false),
+      }),
+    )
+    .default([]),
   shipping: z.union([z.object({ fullRefund: z.literal(true) }), z.object({ amount: z.number().int().min(0) })]).nullish(),
   amount: z.number().int().min(0).nullish(),
   reason: z.string().trim().max(500).nullish(),
   notifyCustomer: z.boolean().default(true),
   /** one per submission (the refund form generates it): a repeated submit returns the first refund */
   idempotencyKey: z.uuid().nullish(),
+  /** the refund settles this return: its lines are shipped units, already restocked at receipt */
+  returnId: z.string().nullish(),
 });
 export type RefundInput = z.infer<typeof refundInputSchema>;
 
@@ -513,6 +537,57 @@ export async function createRefund(storeId: string, orderId: string, raw: unknow
     if (suggested.errors.length) throw new UserError(suggested.errors[0].message);
     const restockAt = [...new Set(input.lines.filter((l) => l.quantity > 0 && l.locationId).map((l) => l.locationId!))];
     if (restockAt.length && (await tx.location.count({ where: { storeId, id: { in: restockAt } } })) !== restockAt.length) throw new UserError("Choose one of your store's locations to restock at");
+
+    // ── returns: which units have shipped, and which of them are already back on the shelf ──
+    const returns = await tx.return.findMany({ where: { storeId, orderId }, include: { lineItems: true } });
+    const returnStates: ReturnState[] = returns.map((r) => ({
+      status: r.status,
+      lines: r.lineItems.map((l) => ({
+        lineItemId: l.lineItemId,
+        quantity: l.quantity,
+        receivedQuantity: l.receivedQuantity,
+        restockedQuantity: l.restockedQuantity,
+        damagedQuantity: l.damagedQuantity,
+        refundedQuantity: l.refundedQuantity,
+      })),
+    }));
+    const settling = input.returnId ? (returns.find((r) => r.id === input.returnId) ?? null) : null;
+    if (input.returnId && !settling) throw new UserError("That return isn't on this order");
+    // only a return staff agreed to can take money back: a request is approved (or declined) first
+    if (settling && settling.status !== "OPEN" && settling.status !== "CLOSED") {
+      throw new UserError(settling.status === "DECLINED" ? "A declined return can't be refunded" : `Approve return ${settling.name} before refunding it`);
+    }
+    const returnLineOf = (lineItemId: string) => settling?.lineItems.find((l) => l.lineItemId === lineItemId) ?? null;
+    /** units still on an open fulfillment order: neither shipped nor already taken off the order */
+    const openRemainingOf = (li: (typeof order.lineItems)[number]) =>
+      li.fulfillmentOrderLineItems
+        .filter((f) => f.fulfillmentOrder.status !== "CLOSED" && f.fulfillmentOrder.status !== "CANCELLED")
+        .reduce((sum, f) => sum + f.remainingQuantity, 0);
+    const returnableLine = (li: (typeof order.lineItems)[number]) => ({
+      lineItemId: li.id,
+      quantity: li.quantity,
+      fulfilledQuantity: li.fulfilledQuantity,
+      refundedQuantity: li.refundedQuantity,
+      openRemaining: openRemainingOf(li),
+    });
+    /** shipped units of a line that no refund has covered yet */
+    const shippedLeft = (li: (typeof order.lineItems)[number]) => Math.max(0, li.fulfilledQuantity - refundedFulfilledUnits(returnableLine(li)));
+
+    for (const line of suggested.lineItems) {
+      const requested = input.lines.find((l) => l.lineItemId === line.lineItemId)!;
+      const li = order.lineItems.find((l) => l.id === line.lineItemId)!;
+      const onReturn = returnLineOf(li.id);
+      if (onReturn && settling) {
+        // the receipt already put these units back (or wrote them off); restocking again doubles the stock
+        if (requested.restockType !== "NO_RESTOCK") throw new UserError(`${li.name} came back on return ${settling.name}, so this refund can't restock it again`);
+        const left = Math.min(onReturn.quantity - onReturn.refundedQuantity, shippedLeft(li));
+        if (line.quantity > left) throw new UserError(left > 0 ? `You can refund up to ${left} of ${li.name} on return ${settling.name}` : `${li.name} on return ${settling.name} has already been refunded`);
+      }
+      // a caller that claims shipped units must actually have them
+      if ((onReturn || requested.fromFulfilled) && line.quantity > shippedLeft(li)) {
+        throw new UserError(`Only ${shippedLeft(li)} of ${li.name} ${shippedLeft(li) === 1 ? "has" : "have"} shipped`);
+      }
+    }
     const amount = input.amount ?? suggested.total;
     if (amount <= 0 && suggested.lineItems.length === 0) throw new UserError("Select items or enter an amount to refund");
     if (amount > suggested.maxRefundable) throw new UserError(`You can refund up to ${formatMoney(suggested.maxRefundable, order.currencyCode)}`);
@@ -525,7 +600,7 @@ export async function createRefund(storeId: string, orderId: string, raw: unknow
     const distribution = distributeRefundAcrossTransactions(amount, parents);
     if (distribution.shortfall > 0 && amount > 0) throw new UserError(`Only ${formatMoney(distribution.allocated, order.currencyCode)} was paid through refundable payments`);
 
-    await tx.refund.create({ data: { id: refundId, storeId, orderId, note: input.reason ?? null, notifyCustomer: input.notifyCustomer, createdByUserId: userId } });
+    await tx.refund.create({ data: { id: refundId, storeId, orderId, returnId: settling?.id ?? null, note: input.reason ?? null, notifyCustomer: input.notifyCustomer, createdByUserId: userId } });
     for (const line of suggested.lineItems) {
       const requested = input.lines.find((l) => l.lineItemId === line.lineItemId)!;
       await tx.refundLineItem.create({
@@ -552,7 +627,11 @@ export async function createRefund(storeId: string, orderId: string, raw: unknow
         if (alloc) await tx.discountAllocation.update({ where: { id: alloc.id }, data: { refundedAmount: a.refundedAmount } });
       }
       const inventoryItemId = li.variant?.inventoryItem?.tracked ? li.variant.inventoryItemId : null;
-      const unfulfilled = Math.max(0, li.currentQuantity - li.fulfilledQuantity);
+      // Units the caller says have shipped (a return's, or an explicit fromFulfilled) never come off
+      // the fulfillment order. Everything else is refunded out of what has not shipped yet — read
+      // from the open fulfillment orders, because currentQuantity − fulfilledQuantity stops being
+      // the unshipped count as soon as a refund has taken shipped units off the line.
+      const unfulfilled = returnLineOf(li.id) || input.lines.find((l) => l.lineItemId === li.id)!.fromFulfilled ? 0 : Math.min(li.currentQuantity, openRemainingOf(li));
       const fromUnfulfilled = Math.min(line.quantity, unfulfilled);
       // units not yet shipped leave their fulfillment order
       let toRemove = fromUnfulfilled;
@@ -578,6 +657,18 @@ export async function createRefund(storeId: string, orderId: string, raw: unknow
       }
       // already-shipped units come back into stock only when returned
       const fromFulfilled = line.quantity - fromUnfulfilled;
+      if (fromFulfilled > 0 && requested.restockType === "RETURN") {
+        // a return that has already been received put its units back at receipt: this is the guard
+        // that stops a stale refund tab (or a direct action call) restocking them a second time
+        const restockable = restockableFulfilledUnits(returnableLine(li), returnStates);
+        if (fromFulfilled > restockable) {
+          throw new UserError(
+            restockable > 0
+              ? `Only ${restockable} of ${li.name} can be restocked; the rest has already come back on a return or been refunded`
+              : `${li.name} came back on a return and is already in stock. Refund it without restocking.`,
+          );
+        }
+      }
       if (fromFulfilled > 0 && inventoryItemId && requested.restockType === "RETURN") {
         const locationId = requested.locationId ?? li.fulfillmentOrderLineItems[0]?.fulfillmentOrder.assignedLocationId;
         if (locationId) await moveInventory(tx, { storeId, inventoryItemId, locationId, changes: { available: fromFulfilled }, reason: "REFUND_RESTOCK", referenceDocumentUri: `refund:${refundId}`, userId, groupId });
@@ -632,14 +723,23 @@ export async function createRefund(storeId: string, orderId: string, raw: unknow
     }
     const units = suggested.lineItems.reduce((s, l) => s + l.quantity, 0);
     const restocked = suggested.lineItems.some((l) => input.lines.find((r) => r.lineItemId === l.lineItemId)?.restockType !== "NO_RESTOCK");
+    const on = settling ? ` on return ${settling.name}` : "";
     const message =
       amount > 0
-        ? `Refunded ${formatMoney(amount, order.currencyCode)}${input.reason ? `: ${input.reason}` : ""}`
-        : `${units} item${units === 1 ? " was" : "s were"} removed from the order${restocked ? " and restocked" : ""}${input.reason ? `: ${input.reason}` : ""}`;
+        ? `Refunded ${formatMoney(amount, order.currencyCode)}${on}${input.reason ? `: ${input.reason}` : ""}`
+        : `${units} item${units === 1 ? " was" : "s were"} removed from the order${restocked ? " and restocked" : ""}${on}${input.reason ? `: ${input.reason}` : ""}`;
+    if (settling) {
+      for (const line of suggested.lineItems) {
+        const onReturn = returnLineOf(line.lineItemId);
+        if (onReturn) await tx.returnLineItem.update({ where: { id: onReturn.id }, data: { refundedQuantity: { increment: line.quantity } } });
+      }
+      await tx.return.update({ where: { id: settling.id }, data: { updatedAt: new Date() } });
+    }
     await logOrderEvent(tx, storeId, orderId, "refunded", message, { userId });
     await tx.refund.update({ where: { id: refundId }, data: { totalRefunded: amount - stripeParts.reduce((s, p) => s + p.amount, 0), processedAt: new Date() } });
     // a card refund Stripe hasn't answered for yet is reported with that state rather than withheld
     await emitWebhook(tx, storeId, "REFUNDS_CREATE", () => refundPayload(tx, storeId, refundId));
+    if (settling) await emitWebhook(tx, storeId, "RETURNS_UPDATE", () => returnPayload(tx, storeId, settling.id));
     await recomputeOrder(tx, orderId);
     return { replay: false as const, stripeParts, currency: order.currencyCode, amount };
   }, TX_OPTIONS);
@@ -680,10 +780,16 @@ export const cancelInputSchema = z.object({
 /** Cancel an order: refund what was paid (optional), void/fail pending payments, release stock. */
 export async function cancelOrder(storeId: string, orderId: string, raw: unknown, userId: string | null) {
   const input = cancelInputSchema.parse(raw);
-  const order = await db.order.findFirst({ where: { id: orderId, storeId }, include: { lineItems: true, transactions: true, shippingLines: true } });
+  const order = await db.order.findFirst({
+    where: { id: orderId, storeId },
+    include: { lineItems: true, transactions: true, shippingLines: true, returns: { where: { status: { in: ["REQUESTED", "OPEN"] } }, select: { name: true } } },
+  });
   if (!order) throw new UserError("Order not found");
   if (order.cancelledAt) throw new UserError("This order is already cancelled");
   if (order.lineItems.some((l) => l.fulfilledQuantity > 0 && l.currentQuantity > 0)) throw new UserError("Cancel or refund the fulfilled items first; fulfilled orders can't be cancelled");
+  // A live return expects items to come back and would restock them against a cancelled order, with
+  // nothing tying the two together. Closing or declining it first is the merchant's decision, not ours.
+  if (order.returns.length) throw new UserError(`Close or decline return ${order.returns[0].name} before cancelling this order`);
 
   // refund paid money for every remaining unit (+ shipping), restocking as requested
   if (input.refund && order.totalReceived - order.totalRefunded > 0) {
@@ -707,9 +813,13 @@ export async function cancelOrder(storeId: string, orderId: string, raw: unknown
   await db.$transaction(async (tx) => {
     await lockOrder(tx, storeId, orderId);
     // a concurrent cancel may have won while this request was refunding or voiding
-    const locked = await tx.order.findUniqueOrThrow({ where: { id: orderId }, select: { cancelledAt: true, lineItems: { select: { fulfilledQuantity: true, currentQuantity: true } } } });
+    const locked = await tx.order.findUniqueOrThrow({
+      where: { id: orderId },
+      select: { cancelledAt: true, lineItems: { select: { fulfilledQuantity: true, currentQuantity: true } }, returns: { where: { status: { in: ["REQUESTED", "OPEN"] } }, select: { name: true } } },
+    });
     if (locked.cancelledAt) throw new UserError("This order is already cancelled");
     if (locked.lineItems.some((l) => l.fulfilledQuantity > 0 && l.currentQuantity > 0)) throw new UserError("Cancel or refund the fulfilled items first; fulfilled orders can't be cancelled");
+    if (locked.returns.length) throw new UserError(`Close or decline return ${locked.returns[0].name} before cancelling this order`);
     const alreadyVoided = openAuth ? await tx.orderTransaction.findFirst({ where: { parentTransactionId: openAuth.id, kind: "VOID", status: "SUCCESS" }, select: { id: true } }) : null;
     if (openAuth && !alreadyVoided) {
       await tx.orderTransaction.create({ data: { storeId, orderId, kind: "VOID", status: "SUCCESS", amount: openAuth.amount - (children.get(openAuth.id) ?? 0), currencyCode: fresh.currencyCode, gateway: openAuth.gateway, formattedGateway: openAuth.formattedGateway, parentTransactionId: openAuth.id, stripePaymentIntentId: openAuth.stripePaymentIntentId, test: openAuth.test, createdByUserId: userId } });

@@ -18,8 +18,16 @@ export type RefundLineView = {
   /** Unit price after product-level discounts. */
   unitPrice: number;
   originalUnitPrice: number;
-  /** A tracked inventory item exists, so restocking moves stock. */
+  /** A tracked inventory item exists and nothing else has already put these units back. */
   canRestock: boolean;
+  /**
+   * Shipped units this refund may still put back itself. Units a return received are already on the
+   * shelf, so they are not in here — a per-unit cap, not a per-line switch: the rest of the line can
+   * still be restocked.
+   */
+  restockableUnits: number;
+  /** Why fewer units can be restocked than refunded (a return already handled them). */
+  restockBlockedReason: string | null;
   /** Where refunded units go back into stock by default (the line's fulfillment order location). */
   locationId: string | null;
   locationName: string | null;
@@ -48,17 +56,28 @@ export type RefundPageData = {
   hasShipping: boolean;
   gateways: RefundGatewayView[];
   locations: { id: string; name: string }[];
-  /** Engine suggestion for an empty request (max refundable, shipping left). */
+  /** Engine suggestion for the request the screen opens with (max refundable, shipping left). */
   initialSuggestion: SuggestedRefund;
+  /**
+   * The screen was opened from a return (`?return=`): it prefills that return's units, never
+   * restocks them again, and sends `returnId` so the service links the money to the return.
+   */
+  fromReturn: {
+    id: string;
+    name: string;
+    lines: { lineItemId: string; defaultQuantity: number; maxQuantity: number }[];
+  } | null;
 };
 
 /** The request the screen sends to preview/create (mirrors refundInputSchema). */
 export type RefundDraftInput = {
-  lines: { lineItemId: string; quantity: number; restockType?: "CANCEL" | "RETURN" | "NO_RESTOCK"; locationId?: string | null }[];
+  lines: { lineItemId: string; quantity: number; restockType?: "CANCEL" | "RETURN" | "NO_RESTOCK"; locationId?: string | null; fromFulfilled?: boolean }[];
   shipping: { amount: number } | null;
   amount?: number | null;
   reason?: string | null;
   notifyCustomer?: boolean;
   /** one per submission: a retried submit (e.g. after a network error) can't refund twice */
   idempotencyKey?: string | null;
+  /** the return this refund settles; its units are shipped units, already dealt with at receipt */
+  returnId?: string | null;
 };
