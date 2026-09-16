@@ -1,3 +1,4 @@
+import { Fragment } from "react";
 import { Body, Button, Column, Container, Head, Heading, Hr, Html, Img, Link, Preview, Row, Section, Text } from "react-email";
 
 /**
@@ -39,6 +40,7 @@ const styles = {
   store: { fontSize: 18, fontWeight: 700, margin: 0 },
   h1: { fontSize: 22, margin: "24px 0 8px" },
   muted: { color: "#6b6b6b", fontSize: 14, lineHeight: "22px", margin: "0 0 12px" },
+  intro: { color: "#303030", fontSize: 15, lineHeight: "23px", margin: "0 0 12px" },
   button: { backgroundColor: "#111111", borderRadius: 6, color: "#ffffff", fontSize: 15, padding: "12px 20px", textDecoration: "none" },
   label: { color: "#6b6b6b", fontSize: 14, margin: "4px 0" },
   value: { fontSize: 14, margin: "4px 0", textAlign: "right" as const },
@@ -76,6 +78,35 @@ export function Title({ children }: { children: React.ReactNode }) {
 
 export function Paragraph({ children }: { children: React.ReactNode }) {
   return <Text style={styles.muted}>{children}</Text>;
+}
+
+/**
+ * The store's own intro message (Settings › Notifications), above the built-in content. Plain
+ * text only: it is passed to React as text, so any markup in it is escaped. A blank line starts a
+ * new paragraph and a single line break becomes <br>, which every email client understands
+ * (unlike `white-space: pre-line`).
+ */
+export function Intro({ text }: { text?: string | null }) {
+  const paragraphs = (text ?? "")
+    .replace(/\r\n?/g, "\n")
+    .split(/\n[ \t]*\n/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+  if (!paragraphs.length) return null;
+  return (
+    <Section style={{ margin: "20px 0 4px" }} data-intro="">
+      {paragraphs.map((p, i) => (
+        <Text key={i} style={styles.intro}>
+          {p.split("\n").map((line, j) => (
+            <Fragment key={j}>
+              {j > 0 && <br />}
+              {line}
+            </Fragment>
+          ))}
+        </Text>
+      ))}
+    </Section>
+  );
 }
 
 export function Cta({ href, children }: { href: string; children: React.ReactNode }) {

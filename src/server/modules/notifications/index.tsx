@@ -1,15 +1,20 @@
 import "server-only";
 import { render } from "react-email";
+import type { NotificationDeliveryStatus, Prisma } from "@/generated/prisma/client";
 import { db } from "@/server/db";
 import { sendEmail } from "@/server/email";
 import { platformUrl, storefrontUrl } from "@/lib/hosts";
+import { PLATFORM_NAME } from "@/lib/brand";
+import { UserError } from "@/lib/action";
 import { getDraftInvoice } from "@/server/modules/draft-orders";
+import { logOrderEvent } from "@/server/modules/orders/core";
 import { carrierTrackingUrl } from "@/lib/carriers";
 import { readCheckoutSettings } from "@/lib/schemas/checkout-settings";
 import { decryptGiftCardCode, formatGiftCardCode } from "@/server/modules/gift-cards";
-import type { EmailOrder } from "@/emails/components";
+import { money, type EmailOrder } from "@/emails/components";
 import {
   AbandonedCheckoutEmail,
+  CustomerLoginCodeEmail,
   DraftOrderInvoiceEmail,
   GiftCardCreatedEmail,
   OrderCancelledEmail,
@@ -19,17 +24,26 @@ import {
   ShippingConfirmationEmail,
   StaffNewOrderEmail,
 } from "@/emails/templates";
+import { TEST_SENDS_PER_MINUTE, TEST_SUBJECT_PREFIX, notificationInfo, type SendableKind } from "./catalog";
+import { cleanIntro, cleanSubject, interpolate, type PlaceholderValues } from "./placeholders";
+import { defaultSubject, notificationOverrides, type NotificationOverrides } from "./templates";
+import { sampleNotification } from "./samples";
+import type { NotificationDraft } from "./validation";
 
-export type EmailKind =
-  | "ORDER_CONFIRMATION"
-  | "STAFF_NEW_ORDER"
-  | "SHIPPING_CONFIRMATION"
-  | "READY_FOR_PICKUP"
-  | "ORDER_REFUND"
-  | "ORDER_CANCELLED"
-  | "ABANDONED_CHECKOUT"
-  | "DRAFT_ORDER_INVOICE"
-  | "GIFT_CARD_CREATED";
+export { notificationOverrides, defaultSubject } from "./templates";
+
+/**
+ * Store notifications: every email a store sends to its customers and staff goes through
+ * dispatch() below, which
+ *  - applies the store's Settings › Notifications overrides (on/off, subject, intro message),
+ *  - writes the delivery log (NotificationDelivery): QUEUED before sending, then SENT or FAILED;
+ *    SUPPRESSED when the notification is turned off or there is nobody to send it to,
+ *  - adds "… email was sent to …" to the order's timeline for emails about an order.
+ * A transport error is re-thrown so the SEND_EMAIL job retries; a retry of the same job run picks
+ * up that run's row again instead of adding another one, and never sends twice once it is SENT.
+ */
+
+export type EmailKind = Exclude<SendableKind, "CUSTOMER_LOGIN_CODE">;
 
 export type EmailJobPayload =
   | { kind: "ORDER_CONFIRMATION" | "STAFF_NEW_ORDER" | "ORDER_CANCELLED"; orderId: string }
@@ -38,6 +52,35 @@ export type EmailJobPayload =
   | { kind: "ABANDONED_CHECKOUT"; cartId: string }
   | { kind: "DRAFT_ORDER_INVOICE"; draftOrderId: string; to: string; subject?: string; message?: string | null }
   | { kind: "GIFT_CARD_CREATED"; giftCardId: string; to?: string | null };
+
+/** The job a send runs in: its id and how many times it has been claimed in the current run. */
+export type JobRef = { id: string; attempts: number };
+
+type Tx = Prisma.TransactionClient;
+type StoreRow = { id: string; name: string; email: string; contactEmail: string | null };
+
+/** One email, ready to go: who it is for, what fills its placeholders and how to render it. */
+type Prepared = {
+  kind: SendableKind;
+  store: StoreRow;
+  to: (string | null | undefined)[];
+  vars: PlaceholderValues;
+  /** a subject chosen for this one email (a draft invoice's, a test's) instead of the store's */
+  subject?: string | null;
+  element: (intro: string | null) => React.ReactElement;
+  refs: { orderId?: string | null; customerId?: string | null; cartId?: string | null };
+  /** set when there is nothing to send, with the reason shown in the delivery log */
+  skip?: string | null;
+  /** values that must never be stored in the delivery log (a login code in its subject) */
+  secrets?: string[];
+  /** bookkeeping committed together with the SENT row (cart recovery state, draft status…) */
+  afterSend?: (tx: Tx) => Promise<unknown>;
+};
+
+export type DispatchResult = { status: NotificationDeliveryStatus; deliveryId: string; reason?: string | null };
+
+export const REASON_DISABLED = "Turned off in Settings › Notifications";
+export const REASON_NO_RECIPIENT = "No email address to send to";
 
 const addressLines = (a: { firstName: string | null; lastName: string | null; company: string | null; address1: string | null; address2: string | null; city: string | null; provinceCode: string | null; zip: string | null; countryCode: string | null; phone: string | null } | null) =>
   a
@@ -61,6 +104,7 @@ async function storeContext(storeId: string) {
   const url = storefrontUrl(store.organization.slug);
   return { store, handle: store.organization.slug, url };
 }
+type StoreContext = Awaited<ReturnType<typeof storeContext>>;
 
 async function loadOrder(orderId: string) {
   return db.order.findUniqueOrThrow({
@@ -77,10 +121,9 @@ async function loadOrder(orderId: string) {
 
 type LoadedOrder = Awaited<ReturnType<typeof loadOrder>>;
 
-async function toEmailOrder(order: LoadedOrder): Promise<EmailOrder> {
-  const { store, url } = await storeContext(order.storeId);
+async function toEmailOrder(order: LoadedOrder, { store, url }: StoreContext): Promise<EmailOrder> {
   const manual = order.transactions.find((t) => t.manualPaymentGateway && t.status === "PENDING");
-  const provider = manual?.paymentProviderId ? await db.paymentProvider.findUnique({ where: { id: manual.paymentProviderId } }) : null;
+  const provider = manual?.paymentProviderId ? await db.paymentProvider.findFirst({ where: { id: manual.paymentProviderId, storeId: order.storeId } }) : null;
   const shipping = order.shippingLines[0];
   const pickup = shipping?.deliveryMethodType === "PICK_UP" ? shipping.pickupLocation : null;
   // the checkout's convention: the discount line is item and order discounts; shipping is what was
@@ -109,75 +152,118 @@ async function toEmailOrder(order: LoadedOrder): Promise<EmailOrder> {
   };
 }
 
-async function deliver(storeId: string, to: string | null | undefined, subject: string, element: React.ReactElement) {
-  if (!to) return { skipped: true as const };
-  const { store } = await storeContext(storeId);
-  const [html, text] = await Promise.all([render(element), render(element, { plainText: true })]);
-  const from = process.env.EMAIL_FROM?.includes("<") ? process.env.EMAIL_FROM.replace(/^[^<]*/, `${store.name.replace(/[<>"]/g, "")} `) : undefined;
-  await sendEmail({ to, subject, html, text, from, replyTo: store.contactEmail ?? store.email });
-  return { skipped: false as const };
+/** Placeholder values every email about an order shares. */
+function orderVars(ctx: StoreContext, order: LoadedOrder, data: EmailOrder) {
+  return {
+    shop_name: ctx.store.name,
+    order_name: order.name,
+    customer_first_name: data.customerFirstName ?? "",
+    customer_email: order.email ?? "",
+    total: money(order.totalPrice, order.currencyCode),
+  };
 }
 
-/** Render and send one notification. Called by the SEND_EMAIL job handler. */
-export async function sendNotification(payload: EmailJobPayload) {
+const storeRow = (s: StoreRow): StoreRow => ({ id: s.id, name: s.name, email: s.email, contactEmail: s.contactEmail });
+
+/** Load everything one queued email needs. Tenant: every related row is read within the entity's own store. */
+async function prepare(payload: EmailJobPayload): Promise<Prepared> {
   switch (payload.kind) {
-    case "ORDER_CONFIRMATION": {
-      const order = await loadOrder(payload.orderId);
-      const data = await toEmailOrder(order);
-      return deliver(order.storeId, order.email, `Order ${order.name} confirmed`, <OrderConfirmationEmail order={data} />);
-    }
+    case "ORDER_CONFIRMATION":
+    case "ORDER_CANCELLED":
     case "STAFF_NEW_ORDER": {
       const order = await loadOrder(payload.orderId);
-      const { store, handle } = await storeContext(order.storeId);
-      const { staffNotificationEmails } = readCheckoutSettings(store.checkoutSettings);
-      const recipients = staffNotificationEmails.length ? staffNotificationEmails : [store.email];
-      const data = await toEmailOrder(order);
-      return deliver(order.storeId, recipients.join(","), `[${store.name}] Order ${order.name} placed by ${order.email ?? "a customer"}`, <StaffNewOrderEmail order={data} adminUrl={platformUrl(`/store/${handle}/orders/${order.id}`)} />);
+      const ctx = await storeContext(order.storeId);
+      const data = await toEmailOrder(order, ctx);
+      const refs = { orderId: order.id, customerId: order.customerId };
+      const vars = orderVars(ctx, order, data);
+      if (payload.kind === "ORDER_CONFIRMATION") {
+        return { kind: payload.kind, store: storeRow(ctx.store), to: [order.email], vars, refs, element: (intro) => <OrderConfirmationEmail order={data} intro={intro} /> };
+      }
+      if (payload.kind === "ORDER_CANCELLED") {
+        return { kind: payload.kind, store: storeRow(ctx.store), to: [order.email], vars, refs, element: (intro) => <OrderCancelledEmail order={data} reason={order.cancelReason} refunded={order.totalRefunded} intro={intro} /> };
+      }
+      const { staffNotificationEmails } = readCheckoutSettings(ctx.store.checkoutSettings);
+      return {
+        kind: payload.kind,
+        store: storeRow(ctx.store),
+        to: staffNotificationEmails.length ? staffNotificationEmails : [ctx.store.email],
+        vars: { ...vars, customer_email: order.email ?? "a customer" },
+        refs,
+        element: (intro) => <StaffNewOrderEmail order={data} adminUrl={platformUrl(`/store/${ctx.handle}/orders/${order.id}`)} intro={intro} />,
+      };
     }
     case "SHIPPING_CONFIRMATION":
     case "READY_FOR_PICKUP": {
       const order = await loadOrder(payload.orderId);
-      const fulfillment = await db.fulfillment.findUniqueOrThrow({
-        where: { id: payload.fulfillmentId },
+      const ctx = await storeContext(order.storeId);
+      const fulfillment = await db.fulfillment.findFirstOrThrow({
+        where: { id: payload.fulfillmentId, orderId: order.id, storeId: order.storeId },
         include: { trackingInfo: true, lineItems: { include: { lineItem: true } }, location: true },
       });
-      const data = await toEmailOrder(order);
+      const data = await toEmailOrder(order, ctx);
+      const refs = { orderId: order.id, customerId: order.customerId };
       const items = fulfillment.lineItems.map((fl) => ({ title: fl.lineItem.title, variantTitle: fl.lineItem.variantTitle, quantity: fl.quantity, total: Math.round((fl.lineItem.discountedTotal / fl.lineItem.quantity) * fl.quantity), imageUrl: data.lines.find((l) => l.title === fl.lineItem.title)?.imageUrl ?? null }));
       if (payload.kind === "READY_FOR_PICKUP") {
         const loc = fulfillment.location;
-        return deliver(order.storeId, order.email, `Order ${order.name} is ready for pickup`, <ReadyForPickupEmail order={data} location={{ name: loc.name, address: locationLines(loc), instructions: loc.localPickupInstructions }} />);
+        return {
+          kind: payload.kind,
+          store: storeRow(ctx.store),
+          to: [order.email],
+          vars: { ...orderVars(ctx, order, data), location_name: loc.name },
+          refs,
+          element: (intro) => <ReadyForPickupEmail order={data} location={{ name: loc.name, address: locationLines(loc), instructions: loc.localPickupInstructions }} intro={intro} />,
+        };
       }
       const t = fulfillment.trackingInfo[0];
-      return deliver(order.storeId, order.email, `A shipment from order ${order.name} is on the way`, <ShippingConfirmationEmail order={data} items={items} tracking={t ? { company: t.company, number: t.number, url: t.url ?? carrierTrackingUrl(t.company, t.number) } : null} />);
+      const tracking = t ? { company: t.company, number: t.number, url: t.url ?? carrierTrackingUrl(t.company, t.number) } : null;
+      return {
+        kind: payload.kind,
+        store: storeRow(ctx.store),
+        to: [order.email],
+        vars: { ...orderVars(ctx, order, data), tracking_company: t?.company ?? "", tracking_number: t?.number ?? "" },
+        refs,
+        element: (intro) => <ShippingConfirmationEmail order={data} items={items} tracking={tracking} intro={intro} />,
+      };
     }
     case "ORDER_REFUND": {
       const order = await loadOrder(payload.orderId);
-      const refund = await db.refund.findUniqueOrThrow({ where: { id: payload.refundId }, include: { lineItems: { include: { lineItem: true } } } });
-      const data = await toEmailOrder(order);
+      const ctx = await storeContext(order.storeId);
+      const refund = await db.refund.findFirstOrThrow({ where: { id: payload.refundId, orderId: order.id, storeId: order.storeId }, include: { lineItems: { include: { lineItem: true } } } });
+      const data = await toEmailOrder(order, ctx);
       // with tax-inclusive prices the refunded subtotal already contains its tax (totalTax is the included part)
       const items = refund.lineItems.map((rl) => ({ title: rl.lineItem.title, variantTitle: rl.lineItem.variantTitle, quantity: rl.quantity, total: rl.subtotal + (order.taxesIncluded ? 0 : rl.totalTax), imageUrl: null }));
-      return deliver(order.storeId, order.email, `Refund notification for order ${order.name}`, <RefundEmail order={data} amount={refund.totalRefunded} items={items} />);
-    }
-    case "ORDER_CANCELLED": {
-      const order = await loadOrder(payload.orderId);
-      const data = await toEmailOrder(order);
-      return deliver(order.storeId, order.email, `Order ${order.name} has been cancelled`, <OrderCancelledEmail order={data} reason={order.cancelReason} refunded={order.totalRefunded} />);
+      return {
+        kind: payload.kind,
+        store: storeRow(ctx.store),
+        to: [order.email],
+        vars: { ...orderVars(ctx, order, data), refund_amount: money(refund.totalRefunded, order.currencyCode) },
+        refs: { orderId: order.id, customerId: order.customerId },
+        element: (intro) => <RefundEmail order={data} amount={refund.totalRefunded} items={items} intro={intro} />,
+      };
     }
     case "ABANDONED_CHECKOUT": {
       const cart = await db.cart.findUniqueOrThrow({
         where: { id: payload.cartId },
         include: { lines: { include: { variant: { include: { product: { select: { title: true } } } } } } },
       });
-      if (cart.status !== "ACTIVE" || cart.recoveryEmailState === "SUPPRESSED" || !cart.email) return { skipped: true as const };
-      const { store, url } = await storeContext(cart.storeId);
+      const ctx = await storeContext(cart.storeId);
       const lines = cart.lines.map((l) => ({ title: l.variant.product.title, variantTitle: l.variant.title === "Default Title" ? null : l.variant.title, quantity: l.quantity, total: l.variant.price * l.quantity, imageUrl: null }));
-      const res = await deliver(cart.storeId, cart.email, `${store.name}: you left items in your cart`, <AbandonedCheckoutEmail storeName={store.name} storeUrl={url} recoverUrl={`${url.replace(/\/$/, "")}/checkouts/recover/${cart.recoveryToken}`} lines={lines} currency={cart.currencyCode} />);
-      await db.cart.update({ where: { id: cart.id }, data: { recoveryEmailState: "SENT", recoveryEmailSentAt: new Date() } });
-      return res;
+      const skip = cart.status !== "ACTIVE" ? "The checkout was completed or is no longer active" : cart.recoveryEmailState === "SUPPRESSED" ? "Recovery emails are stopped for this checkout" : null;
+      return {
+        kind: payload.kind,
+        store: storeRow(ctx.store),
+        to: [cart.email],
+        vars: { shop_name: ctx.store.name, customer_email: cart.email ?? "", item_count: String(lines.reduce((s, l) => s + l.quantity, 0)) },
+        refs: { cartId: cart.id, customerId: cart.customerId },
+        skip,
+        element: (intro) => <AbandonedCheckoutEmail storeName={ctx.store.name} storeUrl={ctx.url} recoverUrl={`${ctx.url.replace(/\/$/, "")}/checkouts/recover/${cart.recoveryToken}`} lines={lines} currency={cart.currencyCode} intro={intro} />,
+        afterSend: (tx) => tx.cart.update({ where: { id: cart.id }, data: { recoveryEmailState: "SENT", recoveryEmailSentAt: new Date() } }),
+      };
     }
     case "DRAFT_ORDER_INVOICE": {
       const draft = await db.draftOrder.findUniqueOrThrow({ where: { id: payload.draftOrderId }, include: { lineItems: { orderBy: { position: "asc" } } } });
-      const { store, url } = await storeContext(draft.storeId);
+      const ctx = await storeContext(draft.storeId);
+      const { store, url } = ctx;
       // the same pricing the invoice page shows: order discount, shipping and taxes included
       const invoice = await getDraftInvoice(draft.storeId, draft.invoiceToken);
       const priced = invoice && !invoice.completed ? invoice.pricing : null;
@@ -202,33 +288,203 @@ export async function sendNotification(payload: EmailJobPayload) {
         paymentMethod: null,
         paymentInstructions: null,
       };
-      const res = await deliver(draft.storeId, payload.to, payload.subject ?? `Invoice ${draft.name}`, <DraftOrderInvoiceEmail order={data} payUrl={`${url.replace(/\/$/, "")}/invoices/${draft.invoiceToken}`} message={payload.message ?? null} />);
-      await db.draftOrder.update({ where: { id: draft.id }, data: { status: draft.status === "COMPLETED" ? "COMPLETED" : "INVOICE_SENT", invoiceSentAt: new Date() } });
-      return res;
+      return {
+        kind: payload.kind,
+        store: storeRow(store),
+        to: [payload.to],
+        vars: { shop_name: store.name, order_name: draft.name, customer_email: payload.to, total: money(data.total, draft.currencyCode) },
+        subject: payload.subject ?? null,
+        refs: { customerId: draft.customerId },
+        element: (intro) => <DraftOrderInvoiceEmail order={data} payUrl={`${url.replace(/\/$/, "")}/invoices/${draft.invoiceToken}`} message={payload.message ?? null} intro={intro} />,
+        afterSend: (tx) => tx.draftOrder.update({ where: { id: draft.id }, data: { status: draft.status === "COMPLETED" ? "COMPLETED" : "INVOICE_SENT", invoiceSentAt: new Date() } }),
+      };
     }
     case "GIFT_CARD_CREATED": {
       const card = await db.giftCard.findUniqueOrThrow({ where: { id: payload.giftCardId }, include: { customer: { select: { email: true, firstName: true } }, order: { select: { email: true } } } });
       const code = decryptGiftCardCode(card.codeEncrypted);
-      if (!code || !card.enabled) return { skipped: true as const };
-      const { store, url } = await storeContext(card.storeId);
-      const to = payload.to || card.recipientEmail || card.customer?.email || card.order?.email;
-      const res = await deliver(
-        card.storeId,
-        to,
-        `Your ${store.name} gift card`,
-        <GiftCardCreatedEmail
-          storeName={store.name}
-          storeUrl={url}
-          code={formatGiftCardCode(code)}
-          value={card.balance}
-          currency={card.currencyCode}
-          expiresOn={card.expiresOn ? card.expiresOn.toISOString().slice(0, 10) : null}
-          recipientName={card.recipientPreferredName ?? card.customer?.firstName ?? null}
-          senderMessage={card.recipientEmail ? card.recipientMessage : null}
-        />,
-      );
-      if (!res.skipped) await db.giftCard.update({ where: { id: card.id }, data: { notificationSentAt: new Date() } });
-      return res;
+      const ctx = await storeContext(card.storeId);
+      const recipientName = card.recipientPreferredName ?? card.customer?.firstName ?? null;
+      return {
+        kind: payload.kind,
+        store: storeRow(ctx.store),
+        to: [payload.to || card.recipientEmail || card.customer?.email || card.order?.email],
+        vars: { shop_name: ctx.store.name, customer_first_name: recipientName ?? "", gift_card_value: money(card.balance, card.currencyCode) },
+        refs: { orderId: card.orderId, customerId: card.customerId },
+        skip: !card.enabled ? "The gift card is deactivated" : !code ? "The gift card code can't be read" : null,
+        element: (intro) => (
+          <GiftCardCreatedEmail
+            storeName={ctx.store.name}
+            storeUrl={ctx.url}
+            code={code ? formatGiftCardCode(code) : ""}
+            value={card.balance}
+            currency={card.currencyCode}
+            expiresOn={card.expiresOn ? card.expiresOn.toISOString().slice(0, 10) : null}
+            recipientName={recipientName}
+            senderMessage={card.recipientEmail ? card.recipientMessage : null}
+            intro={intro}
+          />
+        ),
+        afterSend: (tx) => tx.giftCard.update({ where: { id: card.id }, data: { notificationSentAt: new Date() } }),
+      };
     }
   }
 }
+
+/** "Store name <no-reply@…>" when EMAIL_FROM carries an address, else the transport default. */
+function fromHeader(storeName: string) {
+  return process.env.EMAIL_FROM?.includes("<") ? process.env.EMAIL_FROM.replace(/^[^<]*/, `${storeName.replace(/[<>"\r\n]/g, "")} `) : undefined;
+}
+
+function redact(text: string, secrets: string[] | undefined) {
+  return (secrets ?? []).filter(Boolean).reduce((s, secret) => s.split(secret).join("••••••"), text);
+}
+
+/**
+ * Send one prepared email and keep the delivery log. `job` identifies the SEND_EMAIL job run (null
+ * outside the queue); `overrides` replaces the store's saved ones (the editor's preview and tests).
+ */
+async function dispatch(p: Prepared, job: JobRef | null, overrides?: NotificationOverrides): Promise<DispatchResult> {
+  const storeId = p.store.id;
+  const info = notificationInfo(p.kind);
+  const o = overrides ?? (await notificationOverrides(storeId, p.kind, p.vars));
+  const subject = cleanSubject(p.subject ?? "") || o.subject || defaultSubject(p.kind, p.vars);
+  const recipients = [...new Set(p.to.map((t) => t?.trim()).filter((t): t is string => Boolean(t)))];
+  const recipient = recipients.join(", ");
+  const reason = p.skip ?? (!o.enabled ? REASON_DISABLED : !recipients.length ? REASON_NO_RECIPIENT : null);
+
+  // a retry of this job run continues its row; a new run (first claim, or a job re-armed by its
+  // uniqueKey) always starts a new one
+  const previous =
+    job && job.attempts > 1 ? await db.notificationDelivery.findFirst({ where: { storeId, jobId: job.id }, orderBy: [{ createdAt: "desc" }, { id: "desc" }], select: { id: true, status: true } }) : null;
+  if (previous?.status === "SENT") return { status: "SENT", deliveryId: previous.id };
+
+  const fields = {
+    kind: p.kind,
+    recipient,
+    subject: redact(subject, p.secrets).slice(0, 1000),
+    orderId: p.refs.orderId ?? null,
+    customerId: p.refs.customerId ?? null,
+    cartId: p.refs.cartId ?? null,
+    jobId: job?.id ?? null,
+  };
+  const write = (data: { status: NotificationDeliveryStatus; error: string | null }) =>
+    previous
+      ? db.notificationDelivery.update({ where: { id: previous.id }, data: { ...fields, ...data, sentAt: null, providerMessageId: null }, select: { id: true } })
+      : db.notificationDelivery.create({ data: { storeId, ...fields, ...data }, select: { id: true } });
+
+  if (reason) {
+    const row = await write({ status: "SUPPRESSED", error: reason });
+    return { status: "SUPPRESSED", deliveryId: row.id, reason };
+  }
+
+  const row = await write({ status: "QUEUED", error: null });
+  let providerMessageId: string | null;
+  try {
+    const element = p.element(o.intro);
+    const [html, text] = await Promise.all([render(element), render(element, { plainText: true })]);
+    const sent = await sendEmail({ to: recipients, subject, html, text, from: fromHeader(p.store.name), replyTo: p.store.contactEmail ?? p.store.email });
+    providerMessageId = sent.id ?? null;
+  } catch (e) {
+    const message = e instanceof Error ? e.message : String(e);
+    await db.notificationDelivery
+      .update({ where: { id: row.id }, data: { status: "FAILED", error: message.slice(0, 1000) } })
+      .catch((err) => console.error(`[notifications] could not record the failed delivery ${row.id}`, err));
+    throw e;
+  }
+
+  await db.$transaction(async (tx) => {
+    await tx.notificationDelivery.update({ where: { id: row.id }, data: { status: "SENT", sentAt: new Date(), providerMessageId, error: null } });
+    if (p.refs.orderId && info.timelineLabel) {
+      await logOrderEvent(tx, storeId, p.refs.orderId, "notification_sent", `${info.timelineLabel} was sent to ${recipient}`, { arguments: { kind: p.kind, deliveryId: row.id } });
+    }
+    await p.afterSend?.(tx);
+  });
+  return { status: "SENT", deliveryId: row.id };
+}
+
+/**
+ * The SEND_EMAIL job this send runs in, when the caller didn't say: the one RUNNING job with this
+ * exact payload (null when there is none, e.g. a direct call, or more than one to choose from).
+ */
+async function runningJob(storeId: string, payload: EmailJobPayload): Promise<JobRef | null> {
+  const jobs = await db.job.findMany({
+    where: { storeId, type: "SEND_EMAIL", status: "RUNNING", payload: { equals: payload as unknown as Prisma.InputJsonValue } },
+    select: { id: true, attempts: true },
+    take: 2,
+  });
+  return jobs.length === 1 ? jobs[0] : null;
+}
+
+/**
+ * Render and send one notification. Called by the SEND_EMAIL job handler; throws when the email
+ * couldn't be handed to the transport so the job is retried. Pass the job (id and attempts) when
+ * known; without it the running job is looked up by its payload.
+ */
+export async function sendNotification(payload: EmailJobPayload, job?: JobRef | null): Promise<DispatchResult> {
+  const prepared = await prepare(payload);
+  return dispatch(prepared, job === undefined ? await runningJob(prepared.store.id, payload) : job);
+}
+
+/**
+ * The customer login code email (Better Auth's email OTP plugin, src/server/auth.ts). The store's
+ * subject and intro apply to sign-in codes; the delivery log never stores the code itself.
+ * Throws when the email couldn't be sent, so the customer sees that asking for a code failed.
+ */
+export async function sendCustomerLoginCode(input: { store: { id: string; name: string; url: string } | null; email: string; code: string; purpose: string; minutes: number }) {
+  const storeName = input.store?.name ?? PLATFORM_NAME;
+  const storeUrl = input.store?.url ?? process.env.BETTER_AUTH_URL ?? "";
+  const vars = { shop_name: storeName, code: input.code };
+  const element = (intro: string | null) => <CustomerLoginCodeEmail storeName={storeName} storeUrl={storeUrl} code={input.code} minutes={input.minutes} intro={intro} />;
+  // only sign-in codes use the store's subject; other purposes say what the code is for
+  const subject = input.purpose === "sign-in" ? null : `${input.code} is your ${storeName} verification code`;
+
+  const store = input.store ? await db.store.findUnique({ where: { id: input.store.id }, select: { id: true, name: true, email: true, contactEmail: true } }) : null;
+  if (!store) {
+    // not on a store's host (the auth hooks refuse that before we get here): the plain built-in email
+    const plain = element(null);
+    await sendEmail({ to: input.email, subject: subject ?? defaultSubject("CUSTOMER_LOGIN_CODE", vars), html: await render(plain), text: await render(plain, { plainText: true }) });
+    return;
+  }
+  const customer = await db.customer.findFirst({ where: { storeId: store.id, email: { equals: input.email, mode: "insensitive" } }, select: { id: true } });
+  await dispatch({ kind: "CUSTOMER_LOGIN_CODE", store, to: [input.email], vars, subject, element, refs: { customerId: customer?.id ?? null }, secrets: [input.code] }, null);
+}
+
+// ───────────── editor: preview and test emails ─────────────
+
+/** The draft's subject and intro filled in with `vars`; an empty subject falls back to the default. */
+function resolveDraft(kind: SendableKind, draft: NotificationDraft, vars: PlaceholderValues) {
+  return {
+    subject: cleanSubject(interpolate(draft.subject, vars)) || defaultSubject(kind, vars),
+    intro: cleanIntro(interpolate(cleanIntro(draft.intro) ?? "", vars)),
+  };
+}
+
+/** The real template rendered with sample data and the editor's (possibly unsaved) subject and intro. */
+export async function renderNotificationPreview(storeId: string, kind: SendableKind, draft: NotificationDraft) {
+  const sample = await sampleNotification(storeId, kind);
+  const { subject, intro } = resolveDraft(kind, draft, sample.vars);
+  const html = await render(sample.element(intro));
+  return { subject, html, to: sample.to.join(", "), from: sample.store.name };
+}
+
+/**
+ * Email the sample to `to` (the signed-in staff member) with a "[Test] " subject. Logged like any
+ * other email; at most TEST_SENDS_PER_MINUTE per recipient and store in any rolling minute.
+ */
+export async function sendTestNotification(storeId: string, kind: SendableKind, draft: NotificationDraft, to: string) {
+  const recent = await db.notificationDelivery.count({
+    where: { storeId, recipient: to, subject: { startsWith: TEST_SUBJECT_PREFIX }, createdAt: { gte: new Date(Date.now() - 60_000) } },
+  });
+  if (recent >= TEST_SENDS_PER_MINUTE) throw new UserError(`You can send ${TEST_SENDS_PER_MINUTE} test emails a minute. Wait a moment and try again.`);
+  const sample = await sampleNotification(storeId, kind);
+  const { subject, intro } = resolveDraft(kind, draft, sample.vars);
+  return dispatch(
+    { kind, store: sample.store, to: [to], vars: sample.vars, subject: `${TEST_SUBJECT_PREFIX}${subject}`, element: sample.element, refs: {} },
+    null,
+    { enabled: true, subject: null, intro, customized: true },
+  );
+}
+
+export { listRecentDeliveries, type DeliveryView } from "./deliveries";
+export { getNotificationTemplate, listNotificationTemplates, NotificationFieldError, revertNotificationTemplate, saveNotificationTemplate } from "./templates";
+export { sampleNotification } from "./samples";

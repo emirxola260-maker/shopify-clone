@@ -137,12 +137,10 @@ export const auth = betterAuth({
       expiresIn: OTP_MINUTES * 60,
       sendVerificationOTP: async ({ email, otp, type }, ctx) => {
         const store = await storeForRequest(ctx);
-        const storeName = store?.name ?? PLATFORM_NAME;
-        const subject = type === "sign-in" ? `${otp} is your ${storeName} login code` : `${otp} is your ${storeName} verification code`;
-        const { render } = await import("react-email");
-        const { CustomerLoginCodeEmail } = await import("@/emails/templates");
-        const element = CustomerLoginCodeEmail({ storeName, storeUrl: store?.url ?? process.env.BETTER_AUTH_URL ?? "", code: otp, minutes: OTP_MINUTES });
-        await sendEmail({ to: email, subject, html: await render(element), text: await render(element, { plainText: true }) });
+        // the store's Settings › Notifications subject and intro apply, and the send is logged there
+        // (without the code); imported lazily so auth doesn't load the order and email modules up front
+        const { sendCustomerLoginCode } = await import("@/server/modules/notifications");
+        await sendCustomerLoginCode({ store, email, code: otp, purpose: type, minutes: OTP_MINUTES });
       },
     }),
     nextCookies(), // must be last
