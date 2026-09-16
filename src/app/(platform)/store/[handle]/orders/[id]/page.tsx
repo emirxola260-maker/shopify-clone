@@ -1,6 +1,8 @@
 import { notFound } from "next/navigation";
 import { requireStoreOrRedirect } from "@/server/session";
 import { getOrderDetail } from "@/server/modules/orders/queries";
+import { MetafieldsCard } from "@/components/admin/metafields/metafields-card";
+import { loadMetafieldCard } from "@/server/modules/metafields/card";
 import { suspended } from "@/components/suspended";
 import { orderPermissions } from "../_lib/access";
 import { dateLabel } from "../_lib/format";
@@ -24,7 +26,7 @@ export default suspended(async function OrderPage({ params }: PageProps<"/store/
   const detail = await getOrderDetail(store.id, id);
   if (!detail) notFound();
 
-  const [extras, access] = await Promise.all([loadOrderExtras(store.id, detail.order), orderPermissions(handle)]);
+  const [extras, access, metafields] = await Promise.all([loadOrderExtras(store.id, detail.order), orderPermissions(handle), loadMetafieldCard(store.id, "ORDER", detail.order.id)]);
   const view = buildOrderView(detail, { handle, timeZone: store.ianaTimezone, imageFor: extras.imageFor, customerOrdinal: extras.customerOrdinal, draftOrder: extras.draftOrder });
   const { header, payment, currency } = view;
 
@@ -62,6 +64,15 @@ export default suspended(async function OrderPage({ params }: PageProps<"/store/
           />
           <ConversionCard conversion={view.conversion} />
           <TagsCard handle={handle} orderId={header.id} tags={view.tags} suggestions={extras.tagSuggestions} canWrite={access.canWrite} />
+          <MetafieldsCard
+            handle={handle}
+            ownerType="ORDER"
+            ownerId={header.id}
+            fields={metafields}
+            currency={currency}
+            canWrite={access.canWrite}
+            settingsHref={`/store/${handle}/settings/custom-data/orders`}
+          />
         </aside>
 
         <div className="min-w-0 lg:col-start-1">

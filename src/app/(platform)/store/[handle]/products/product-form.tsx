@@ -39,6 +39,8 @@ export type ProductFormProps = {
   collections: CollectionOption[];
   smartCollections: { id: string; title: string }[];
   storefrontUrl: string;
+  /** Custom data card, rendered by the page (it reads the store's metafield definitions). */
+  metafields?: React.ReactNode;
 };
 
 const blankVariant = (template: VariantInput, optionValues: string[]): VariantInput => ({ ...template, id: undefined, optionValues, sku: null, barcode: null, mediaFileId: null });
@@ -355,6 +357,7 @@ export function ProductForm(props: ProductFormProps) {
                 </Field>
               </div>
             </Card>
+            {props.metafields}
           </div>
         </div>
 

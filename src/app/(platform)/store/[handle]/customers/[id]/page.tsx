@@ -2,6 +2,8 @@ import { notFound } from "next/navigation";
 import { requireStoreOrRedirect } from "@/server/session";
 import { customerTagSuggestions, getCustomerProfile } from "@/server/modules/customers";
 import { dateLabel } from "@/lib/customers/format";
+import { MetafieldsCard } from "@/components/admin/metafields/metafields-card";
+import { loadMetafieldCard } from "@/server/modules/metafields/card";
 import { suspended } from "@/components/suspended";
 import { customerPermissions } from "../_lib/access";
 import { buildProfileView } from "./_components/profile-view";
@@ -22,7 +24,7 @@ export default suspended(async function CustomerPage({ params }: PageProps<"/sto
   const profile = await getCustomerProfile(store.id, id);
   if (!profile) notFound();
 
-  const [{ canWrite }, tagSuggestions] = await Promise.all([customerPermissions(handle), customerTagSuggestions(store.id)]);
+  const [{ canWrite }, tagSuggestions, metafields] = await Promise.all([customerPermissions(handle), customerTagSuggestions(store.id), loadMetafieldCard(store.id, "CUSTOMER", id)]);
   // request-time (the session check above made this render dynamic): relative labels
   const now = new Date();
   const view = buildProfileView(profile, { handle, timeZone: store.ianaTimezone, now });
@@ -56,6 +58,15 @@ export default suspended(async function CustomerPage({ params }: PageProps<"/sto
           <TaxCard handle={handle} customerId={view.id} taxExempt={view.taxExempt} canWrite={canWrite} />
           <TagsCard handle={handle} customerId={view.id} tags={view.tags} suggestions={tagSuggestions} canWrite={canWrite} />
           <NotesCard handle={handle} customerId={view.id} note={view.note} canWrite={canWrite} />
+          <MetafieldsCard
+            handle={handle}
+            ownerType="CUSTOMER"
+            ownerId={view.id}
+            fields={metafields}
+            currency={currency}
+            canWrite={canWrite}
+            settingsHref={`/store/${handle}/settings/custom-data/customers`}
+          />
         </aside>
       </div>
     </div>

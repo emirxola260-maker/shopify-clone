@@ -68,7 +68,8 @@ export type EditorKind =
   | "rating"
   | "reference";
 
-export type ReferenceTarget = "product" | "variant" | "collection" | "customer" | "page" | "file" | "metaobject";
+export const REFERENCE_TARGETS = ["product", "variant", "collection", "customer", "page", "file", "metaobject"] as const;
+export type ReferenceTarget = (typeof REFERENCE_TARGETS)[number];
 export type MeasurementKind = "weight" | "volume" | "dimension";
 
 export type ValueContext = {

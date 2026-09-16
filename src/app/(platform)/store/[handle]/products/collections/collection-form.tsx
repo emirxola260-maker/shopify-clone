@@ -38,6 +38,8 @@ export function CollectionForm(props: {
   initialImageUrl: string | null;
   initialProducts: ProductLite[];
   productsCount: number;
+  /** Custom data card, rendered by the page (it reads the store's metafield definitions). */
+  metafields?: React.ReactNode;
 }) {
   const { handle, currency, collectionId } = props;
   const router = useRouter();
@@ -298,6 +300,7 @@ export function CollectionForm(props: {
                 </button>
               )}
             </Card>
+            {props.metafields}
           </div>
         </div>
         {collectionId && (
