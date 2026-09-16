@@ -33,6 +33,7 @@ test.beforeAll(() => {
  * which is what also clears the storefront's cached copy.
  */
 test.afterAll(() => {
+  sql(`delete from "Theme" where "storeId" in (select id from organization where slug = 'demo') and role <> 'MAIN'`);
   const id = themeId();
   sql(`update "ThemeTemplate" set "sectionsJson" = '${original.replace(/'/g, "''")}', "draftJson" = null where "themeId" = '${id}' and "templateType" = 'INDEX' and suffix = ''`);
   sql(`update "ThemeTemplate" set "draftJson" = null where "themeId" = '${id}'`);
@@ -134,4 +135,47 @@ test("a section can be added, filled in, hidden and removed", async ({ page }) =
   await expect(tree).toBeVisible({ timeout: 60_000 });
   await expect(home.getByText("Rich text")).toHaveCount(1); // only the seeded one
   expect(sql(`select count(*) from "ThemeTemplate" where "themeId" = '${themeId()}' and "draftJson" is not null`)).toBe("0");
+});
+
+test("the theme library: duplicate, rename, publish and delete", async ({ page }) => {
+  test.setTimeout(240_000);
+  const liveId = themeId();
+  const liveBefore = sql(`select name from "Theme" where id = '${liveId}'`);
+  await login(page);
+
+  // ── a copy to work on ──
+  await page.getByRole("button", { name: "Duplicate", exact: true }).click();
+  await expect(page.getByText(`“Copy of ${liveBefore}” added to your library`)).toBeVisible();
+  const copy = page.getByRole("listitem").filter({ hasText: `Copy of ${liveBefore}` });
+  await expect(copy).toBeVisible();
+  // the copy carries the live theme's templates
+  const copyId = sql(`select id from "Theme" where "storeId" in (select id from organization where slug = 'demo') and role = 'UNPUBLISHED' order by "createdAt" desc limit 1`);
+  expect(sql(`select count(*) from "ThemeTemplate" where "themeId" = '${copyId}'`)).toBe(sql(`select count(*) from "ThemeTemplate" where "themeId" = '${liveId}'`));
+
+  // ── renamed ──
+  await copy.getByRole("button", { name: "Rename" }).click();
+  await page.getByRole("dialog").getByLabel("Name").fill("Autumn refresh");
+  await page.getByRole("dialog").getByRole("button", { name: "Save" }).click();
+  await expect(page.getByText("Theme renamed")).toBeVisible();
+  const renamed = page.getByRole("listitem").filter({ hasText: "Autumn refresh" });
+  await expect(renamed).toBeVisible();
+
+  // ── made live, and the one it replaced lands in the library ──
+  await renamed.getByRole("button", { name: "Publish" }).click();
+  await expect(page.getByText("“Autumn refresh” is now your live theme")).toBeVisible();
+  expect(sql(`select name from "Theme" where "storeId" in (select id from organization where slug = 'demo') and role = 'MAIN'`)).toBe("Autumn refresh");
+  const old = page.getByRole("listitem").filter({ hasText: liveBefore });
+  await expect(old).toBeVisible();
+  // and the storefront still draws, now from the copy
+  expect((await liveOrder(page)).length).toBeGreaterThan(0);
+
+  // ── put the original back, then the copy can go ──
+  await page.goto(THEMES);
+  await old.getByRole("button", { name: "Publish" }).click();
+  await expect(page.getByText(`“${liveBefore}” is now your live theme`)).toBeVisible();
+  await renamed.getByRole("button", { name: "Delete" }).click();
+  await page.getByRole("alertdialog").getByRole("button", { name: "Delete" }).click();
+  await expect(page.getByText("“Autumn refresh” deleted")).toBeVisible();
+  expect(sql(`select count(*) from "Theme" where "storeId" in (select id from organization where slug = 'demo')`)).toBe("1");
+  expect(themeId()).toBe(liveId);
 });

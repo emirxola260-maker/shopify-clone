@@ -19,11 +19,18 @@ function url(path: string) {
 }
 
 async function call<T>(path: string, init?: RequestInit): Promise<{ ok: true; data: T } | { ok: false; error: string; status: number }> {
-  const res = await fetch(url(path), {
-    ...init,
-    headers: { "content-type": "application/json", authorization: `Bearer ${process.env.VERCEL_API_TOKEN}`, ...(init?.headers ?? {}) },
-    cache: "no-store",
-  });
+  let res: Response;
+  try {
+    res = await fetch(url(path), {
+      ...init,
+      headers: { "content-type": "application/json", authorization: `Bearer ${process.env.VERCEL_API_TOKEN}`, ...(init?.headers ?? {}) },
+      cache: "no-store",
+      // a merchant is waiting on this: give up rather than hold the page open
+      signal: AbortSignal.timeout(10_000),
+    });
+  } catch {
+    return { ok: false as const, error: "Vercel didn't answer. Try again in a moment.", status: 0 };
+  }
   const body = (await res.json().catch(() => ({}))) as { error?: { message?: string } };
   if (!res.ok) return { ok: false, error: body.error?.message ?? `Vercel returned ${res.status}`, status: res.status };
   return { ok: true, data: body as T };

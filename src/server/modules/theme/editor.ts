@@ -152,3 +152,89 @@ export async function discardDraft(storeId: string, themeId: string) {
     db.theme.update({ where: { id: theme.id }, data: { draftSettings: Prisma.DbNull, draftUpdatedAt: null } }),
   ]);
 }
+
+// ───────────────────────── the theme library ─────────────────────────
+
+/** Every theme of the store: the published one first, then the ones being worked on. */
+export async function listThemes(storeId: string) {
+  const themes = await db.theme.findMany({
+    where: { storeId },
+    orderBy: [{ role: "asc" }, { updatedAt: "desc" }],
+    include: { templates: { select: { draftJson: true } }, sectionGroups: { select: { draftJson: true } } },
+  });
+  return themes.map((t) => ({
+    id: t.id,
+    name: t.name,
+    role: t.role,
+    version: t.themeVersion,
+    updatedAt: t.updatedAt,
+    draftUpdatedAt: t.draftUpdatedAt,
+    hasDraft: t.draftSettings !== null || t.templates.some((x) => x.draftJson !== null) || t.sectionGroups.some((x) => x.draftJson !== null),
+  }));
+}
+
+/** Copy a theme, drafts and all, so a merchant can try something without touching the live one. */
+export async function duplicateTheme(storeId: string, themeId: string, actor: { id: string; name: string } | null = null) {
+  const source = await db.theme.findFirst({ where: { id: themeId, storeId }, include: { templates: true, sectionGroups: true } });
+  if (!source) throw new UserError("Theme not found");
+  if ((await db.theme.count({ where: { storeId } })) >= 20) throw new UserError("A store can have 20 themes. Delete one you no longer use.");
+  const copy = await db.$transaction(async (tx) => {
+    const theme = await tx.theme.create({
+      data: {
+        storeId,
+        name: `Copy of ${source.name}`.slice(0, 100),
+        role: "UNPUBLISHED",
+        themeKey: source.themeKey,
+        themeVersion: source.themeVersion,
+        settingsData: json(source.draftSettings ?? source.settingsData),
+        customCss: source.customCss,
+      },
+    });
+    if (source.templates.length)
+      await tx.themeTemplate.createMany({
+        data: source.templates.map((t) => ({ storeId, themeId: theme.id, templateType: t.templateType, suffix: t.suffix, name: t.name, sectionsJson: json(t.draftJson ?? t.sectionsJson) })),
+      });
+    if (source.sectionGroups.length)
+      await tx.themeSectionGroup.createMany({ data: source.sectionGroups.map((g) => ({ storeId, themeId: theme.id, name: g.name, json: json(g.draftJson ?? g.json) })) });
+    await tx.event.create({
+      data: { storeId, subjectType: "STORE", subjectId: storeId, action: "theme_duplicated", message: `${actor?.name ?? "Someone"} duplicated the theme “${source.name}”`, userId: actor?.id ?? null, attributeToUser: Boolean(actor) },
+    });
+    return theme;
+  });
+  return copy;
+}
+
+/** Make a theme the live one. Its draft comes with it, so publish that first if it matters. */
+export async function publishTheme(storeId: string, themeId: string, actor: { id: string; name: string } | null = null) {
+  const theme = await db.theme.findFirst({ where: { id: themeId, storeId }, select: { id: true, name: true, role: true } });
+  if (!theme) throw new UserError("Theme not found");
+  if (theme.role === "MAIN") return theme;
+  await db.$transaction([
+    db.theme.updateMany({ where: { storeId, role: "MAIN" }, data: { role: "UNPUBLISHED" } }),
+    db.theme.update({ where: { id: theme.id }, data: { role: "MAIN" } }),
+    db.event.create({
+      data: { storeId, subjectType: "STORE", subjectId: storeId, action: "theme_live", message: `${actor?.name ?? "Someone"} made “${theme.name}” the live theme`, userId: actor?.id ?? null, attributeToUser: Boolean(actor) },
+    }),
+  ]);
+  invalidate(tags.theme(storeId));
+  return theme;
+}
+
+export async function renameTheme(storeId: string, themeId: string, name: string) {
+  const theme = await db.theme.findFirst({ where: { id: themeId, storeId }, select: { id: true } });
+  if (!theme) throw new UserError("Theme not found");
+  return db.theme.update({ where: { id: theme.id }, data: { name } });
+}
+
+export async function deleteTheme(storeId: string, themeId: string, actor: { id: string; name: string } | null = null) {
+  const theme = await db.theme.findFirst({ where: { id: themeId, storeId }, select: { id: true, name: true, role: true } });
+  if (!theme) throw new UserError("Theme not found");
+  if (theme.role === "MAIN") throw new UserError("Publish another theme before deleting the live one");
+  await db.$transaction([
+    db.theme.delete({ where: { id: theme.id } }),
+    db.event.create({
+      data: { storeId, subjectType: "STORE", subjectId: storeId, action: "theme_deleted", message: `${actor?.name ?? "Someone"} deleted the theme “${theme.name}”`, userId: actor?.id ?? null, attributeToUser: Boolean(actor) },
+    }),
+  ]);
+  return { name: theme.name };
+}

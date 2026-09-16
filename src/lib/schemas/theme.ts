@@ -40,3 +40,5 @@ export const editorTargetSchema = z.union([
   z.object({ kind: z.literal("group"), group: z.enum(["header", "footer"]) }),
 ]);
 export type EditorTarget = z.infer<typeof editorTargetSchema>;
+
+export const themeNameSchema = z.string().trim().min(1, "Name your theme").max(100, "Use 100 characters or fewer");

@@ -1,11 +1,12 @@
 import Link from "next/link";
 import { ExternalLink, Paintbrush } from "lucide-react";
-import { db } from "@/server/db";
-import { requireStoreOrRedirect } from "@/server/session";
+import { requireStore, requireStoreOrRedirect } from "@/server/session";
+import { listThemes } from "@/server/modules/theme/editor";
 import { AdminPage, Card } from "@/components/admin/page";
 import { StatusBadge } from "@/components/admin/fields";
 import { Button } from "@/components/ui/button";
 import { suspended } from "@/components/suspended";
+import { ThemeLibrary } from "./theme-library";
 import { storefrontUrl } from "@/lib/hosts";
 import { shortDateLabel } from "@/lib/dates";
 
@@ -14,9 +15,16 @@ export const metadata = { title: "Themes" };
 export default suspended(async function ThemesPage({ params }: PageProps<"/store/[handle]/online-store/themes">) {
   const { handle } = await params;
   const { store } = await requireStoreOrRedirect(handle, { content: ["read"] });
-  const themes = await db.theme.findMany({ where: { storeId: store.id }, orderBy: [{ role: "asc" }, { updatedAt: "desc" }] });
+  const [themes, canWrite] = await Promise.all([
+    listThemes(store.id),
+    requireStore(handle, { content: ["write"] }).then(
+      () => true,
+      () => false,
+    ),
+  ]);
   const live = themes.find((t) => t.role === "MAIN");
   const draftSince = live?.draftUpdatedAt ?? null;
+  const row = (t: (typeof themes)[number]) => ({ id: t.id, name: t.name, role: t.role, version: t.version, updated: shortDateLabel(t.updatedAt, store.ianaTimezone), hasDraft: t.hasDraft });
   return (
     <AdminPage
       title="Themes"
@@ -40,7 +48,7 @@ export default suspended(async function ThemesPage({ params }: PageProps<"/store
                   {live.name} <StatusBadge tone="success">Current theme</StatusBadge>
                 </p>
                 <p className="mt-1 text-[13px] text-[var(--p-text-subdued)]">
-                  Version {live.themeVersion} · Last published {shortDateLabel(live.updatedAt, store.ianaTimezone)}
+                  Version {live.version} · Last published {shortDateLabel(live.updatedAt, store.ianaTimezone)}
                 </p>
                 {draftSince && (
                   <p className="mt-2 text-[13px]">
@@ -58,6 +66,12 @@ export default suspended(async function ThemesPage({ params }: PageProps<"/store
           </div>
         </Card>
       )}
+      <ThemeLibrary
+        handle={handle}
+        canWrite={canWrite}
+        live={live ? row(live) : null}
+        others={themes.filter((t) => t.role !== "MAIN").map(row)}
+      />
     </AdminPage>
   );
 });

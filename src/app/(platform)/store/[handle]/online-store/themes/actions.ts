@@ -4,9 +4,9 @@ import * as z from "zod";
 import { db } from "@/server/db";
 import { requireStore } from "@/server/session";
 import { updateThemeSettings } from "@/server/modules/theme";
-import { discardDraft, publishDraft, saveDraft, saveDraftSettings } from "@/server/modules/theme/editor";
+import { deleteTheme, discardDraft, duplicateTheme, publishDraft, publishTheme, renameTheme, saveDraft, saveDraftSettings } from "@/server/modules/theme/editor";
 import { sanitizeSettings } from "@/server/modules/theme/validate";
-import { editorTargetSchema, templateDataSchema } from "@/lib/schemas/theme";
+import { editorTargetSchema, templateDataSchema, themeNameSchema } from "@/lib/schemas/theme";
 import { THEME_SETTINGS_SCHEMA } from "@/storefront/theme/settings-schema";
 import type { TemplateData } from "@/storefront/theme/types";
 import { fail, guarded, UserError, type ActionResult } from "@/lib/action";
@@ -69,5 +69,40 @@ export async function discardDraftAction(handle: string, themeId: string): Promi
   return guarded(async () => {
     const { store, themeId: id } = await editor(handle, themeId);
     await discardDraft(store.id, id);
+  });
+}
+
+/** Copy a theme so it can be changed without touching the live one. */
+export async function duplicateThemeAction(handle: string, themeId: string): Promise<ActionResult<{ id: string; name: string }>> {
+  return guarded(async () => {
+    const { store, session, themeId: id } = await editor(handle, themeId);
+    const copy = await duplicateTheme(store.id, id, { id: session.user.id, name: session.user.name });
+    return { id: copy.id, name: copy.name };
+  });
+}
+
+/** Make a theme the one the storefront serves. */
+export async function publishThemeLiveAction(handle: string, themeId: string): Promise<ActionResult<{ name: string }>> {
+  return guarded(async () => {
+    const { store, session, themeId: id } = await editor(handle, themeId);
+    const theme = await publishTheme(store.id, id, { id: session.user.id, name: session.user.name });
+    return { name: theme.name };
+  });
+}
+
+export async function renameThemeAction(handle: string, themeId: string, rawName: unknown): Promise<ActionResult<{ name: string }>> {
+  const name = themeNameSchema.safeParse(rawName);
+  if (!name.success) return fail(name.error.issues[0]?.message ?? "Name your theme");
+  return guarded(async () => {
+    const { store, themeId: id } = await editor(handle, themeId);
+    const theme = await renameTheme(store.id, id, name.data);
+    return { name: theme.name };
+  });
+}
+
+export async function deleteThemeAction(handle: string, themeId: string): Promise<ActionResult<{ name: string }>> {
+  return guarded(async () => {
+    const { store, session, themeId: id } = await editor(handle, themeId);
+    return deleteTheme(store.id, id, { id: session.user.id, name: session.user.name });
   });
 }

@@ -15,6 +15,7 @@ import { domainHostSchema } from "@/lib/schemas/domain";
 
 export const TXT_PREFIX = "_shopcraft-challenge";
 const A_RECORD = process.env.PLATFORM_IP ?? "76.76.21.21";
+const MAX_DOMAINS = 20;
 
 type Actor = { id: string; name: string } | null;
 
@@ -46,6 +47,7 @@ export async function addDomain(storeId: string, rawHost: unknown, actor: Actor 
   if (classifyHost(host).kind !== "custom-domain") throw new UserError(`${host} belongs to the platform. Connect a domain you own.`);
   const taken = await db.domain.findUnique({ where: { host }, select: { storeId: true } });
   if (taken) throw new UserError(taken.storeId === storeId ? `${host} is already connected to this store` : `${host} is connected to another store`);
+  if ((await db.domain.count({ where: { storeId } })) >= MAX_DOMAINS) throw new UserError(`A store can have ${MAX_DOMAINS} domains. Remove one you no longer use.`);
 
   const domain = await db.domain.create({ data: { storeId, host, isPrimary: false } });
   const { addToVercel, vercelConfigured } = await import("./vercel");
