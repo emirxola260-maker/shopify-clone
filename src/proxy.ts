@@ -36,7 +36,10 @@ export function proxy(request: NextRequest) {
 function rewrite(request: NextRequest, pathname: string) {
   const url = request.nextUrl.clone();
   url.pathname = pathname;
-  return NextResponse.rewrite(url);
+  // the address the visitor actually asked for, so a store on a custom domain can redirect to it
+  const requestHeaders = new Headers(request.headers);
+  requestHeaders.set("x-storefront-path", `${request.nextUrl.pathname}${request.nextUrl.search}`);
+  return NextResponse.rewrite(url, { request: { headers: requestHeaders } });
 }
 
 export const config = {

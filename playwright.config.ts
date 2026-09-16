@@ -7,12 +7,13 @@ import { APP_URL } from "./tests/e2e/urls";
  */
 export default defineConfig({
   testDir: "tests/e2e",
-  // the dev server compiles routes on demand, and three workers can queue behind the same cold route
+  // the dev server compiles routes on demand, so a cold route can hold a step up for a while
   timeout: 90_000,
   expect: { timeout: 20_000 },
   fullyParallel: false,
-  // the dev server compiles routes on demand: more parallel browsers only make every request slower
-  workers: 3,
+  // the dev server compiles routes on demand: more parallel browsers only make every request slower,
+  // and a third one pushed server actions and their refreshes past the timeouts
+  workers: 2,
   retries: 0,
   reporter: [["list"]],
   use: {

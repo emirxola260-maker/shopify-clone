@@ -29,7 +29,7 @@ export default suspended(async function ThemePreviewPage({ params, searchParams 
   const theme = await loadDraftTheme(store.id, themeId).catch(() => null);
   if (!theme) notFound();
   const { page, missing } = await previewPageData(store.id, kind);
-  const sf: StorefrontContext = { store, handle, mode: "path", base: `/s/${handle}` };
+  const sf: StorefrontContext = { store, handle, key: handle, mode: "path", base: `/s/${handle}` };
   const ctx = await buildRenderContext(sf, page, theme);
   const settings = resolveThemeSettings(theme.settings);
 

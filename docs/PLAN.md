@@ -1988,3 +1988,34 @@ Recorded after the Phase 2 engine audit (2026-09-14) so later phases know what i
 - Sessions come from a first-party beacon: the page posts to the store's own /api/events, and the route derives the visitor, the session (30 minutes), the device and the country (only from a trusted edge header) itself. No IP is stored and bots are dropped. Cart and checkout events are written server-side so a page can't fake them. A session converts when it completes checkout or when one of its carts became a real order.
 - Notifications: a store can rename the subject (with a small {{placeholder}} syntax, validated on save), add a message of its own above the built-in content, and turn off the ones that aren't critical. Every send writes a NotificationDelivery row (queued → sent/failed, or suppressed with the reason) and emails about an order also land on its timeline. Previews render the real template with sample data in a sandboxed iframe.
 - Custom data: one type registry (src/lib/metafields/types.ts) validates metafield values, metaobject fields and the admin editors, so a value refused in the API is refused in the UI with the same message. A definition's type is fixed once values exist; deleting a definition deletes its values (the confirmation says how many); references are always checked against the same store. Metaobjects reuse all of it, and deleting an entry clears the metafield values pointing at it.
+
+## Appendix L — Phase 4 as built: online store, theme editor, domains
+
+**Content (pages, blogs, posts, redirects)**
+- Handles are unique per store, and per blog for posts, so two blogs can each have a `/hello`. An empty handle is derived from the title; a clash gets `-2`, `-3`, … (the scheme products already used).
+- A post keeps the day it was first published when it is edited again, and takes today's date the first time it is made visible. Hidden pages and posts are not served, and are not in the sitemap.
+- Bodies are merchant-written HTML, sanitized on the way in (the same `sanitizeRichText` product descriptions use).
+- Blog posts render through two new theme sections, `main-blog` and `main-article`, so their layout is the merchant's to change. `main-blog` paginates and filters by tag.
+- URL redirects catch anything no route handles: every storefront 404 asks for a redirect first (`redirectOrNotFound`). A target is a path on the store or a full `https://` address, and neither may contain whitespace. Comments on posts are in the schema but no UI writes them yet.
+
+**Theme editor**
+- The editor works on a draft. `Theme.draftSettings`, `ThemeTemplate.draftJson` and `ThemeSectionGroup.draftJson` hold it; Publish copies each draft over its live column and clears it, in one transaction, then expires the theme tag. Discard drops the draft. So nothing a merchant does in the editor reaches the storefront until they publish — the Phase 4 "done when", proved by tests/e2e/theme-editor.spec.ts.
+- Edits are saved to the draft a moment after they are made (a short debounce), and the preview frame is redrawn from what the server stored. The frame is a route of its own on the admin host (`/theme-preview/{handle}/{themeId}`), so the merchant's session guards an unpublished draft; it renders the storefront's own sections and theme variables, and picks the store's newest product, collection, page, blog or post when a template needs one to draw.
+- Clicking a section in the frame selects it in the tree, and selecting one scrolls the frame to it (`postMessage`, same origin). Links inside the frame are inert: it is a picture of one template, not a storefront to browse.
+- Everything the editor sends is sanitized against the section schemas before it is stored: unknown section and block types are dropped, as are sections a template may not have, settings are coerced to their type, and the order lists are deduplicated and capped (30 sections, 50 blocks).
+- The section catalogue reaches the browser as `SECTION_SCHEMAS` (schemas only, passed as props) — the components themselves stay on the server.
+
+**Preferences and the password page**
+- Preferences sets the home page's title and description (used by any page without its own), the social sharing image, and the password page.
+- The gate lives in `resolveStorefront`, which every storefront page and every `generateMetadata` already starts with: one check turns the whole storefront away before a page's own queries run. The store's root layout passes `allowLocked` (it draws no content of its own, and the password page lives under it). This matters — gating only the layout still leaves the page's content in the RSC payload.
+- The password is salted and hashed (scrypt). Getting it right sets a cookie whose value is derived from the stored hash, so changing the password ends every visitor's access. The page is a `PASSWORD` theme template with a `main-password` section, editable like the rest.
+
+**Domains**
+- A domain is connected, then verified: the merchant adds a `_shopcraft-challenge.{host}` TXT record carrying that domain's token, plus a CNAME (subdomain) or A record (apex). Verification checks the TXT record over DNS; where `VERCEL_PROJECT_ID` and `VERCEL_API_TOKEN` are set the domain is also added to the Vercel project and Vercel's own check has to pass. Without those the app still works — only the DNS records are checked, which is all a merchant can act on.
+- The first domain to verify becomes the store's primary one. Every other address — the other connected domains and `{handle}.{root}` — redirects there, unless that domain's "redirect to primary" is off. The redirect happens in `resolveStorefront` too, before any query, using the original path the proxy passes along in `x-storefront-path`.
+- A domain belongs to one store: connecting one another store has is refused. Removing a domain removes it from the Vercel project as well.
+- The "done when" half that needs a domain you own is a deployment step (Phase 5); locally the admin flow, the DNS instructions, a failed check, and a store answering on a custom domain (and its subdomain redirecting) are covered by tests/e2e/domains-admin.spec.ts.
+
+**E2E**
+- Two workers, not three: a third pushed server actions and their refreshes past the timeouts on a dev server that compiles routes on demand.
+- Specs that change what a whole store serves (the password page, a primary domain) create a store of their own instead of touching the shared demo store.
