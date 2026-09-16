@@ -1,4 +1,5 @@
 import { getCollectionProducts, searchProducts, type SortKey } from "@/server/storefront/queries";
+import { marketForStore } from "@/server/modules/markets";
 import { authenticateStorefront } from "@/server/api/auth";
 import { apiOk, assertApiVersion, corsPreflight, pageInfo, readPage, readQuery, STOREFRONT_CACHE_CONTROL, withApiRoute } from "@/server/api/http";
 import { storefrontProductCard } from "@/server/api/serialize";
@@ -14,6 +15,7 @@ export const GET = withApiRoute(
   async (request: Request, ctx: RouteContext<"/api/storefront/[version]/products">) => {
     assertApiVersion((await ctx.params).version);
     const { store, rateHeaders } = await authenticateStorefront(request);
+    const market = await marketForStore(store.id, store.currencyCode);
     const url = new URL(request.url);
     const { page, pageSize } = readPage(url);
     const q = readQuery(url, "q", 100);
@@ -21,7 +23,7 @@ export const GET = withApiRoute(
     if (q) {
       const found = await searchProducts(store.id, q, page, pageSize);
       return apiOk(
-        found.products.map((card) => storefrontProductCard(card, store.currencyCode)),
+        found.products.map((card) => storefrontProductCard(card, market)),
         { page: pageInfo(page, pageSize, found.total), headers: { ...rateHeaders, "Cache-Control": STOREFRONT_CACHE_CONTROL } },
       );
     }
@@ -35,7 +37,7 @@ export const GET = withApiRoute(
       filters: {},
     });
     return apiOk(
-      result.products.map((card) => storefrontProductCard(card, store.currencyCode)),
+      result.products.map((card) => storefrontProductCard(card, market)),
       { page: pageInfo(result.page, result.perPage, result.total), headers: { ...rateHeaders, "Cache-Control": STOREFRONT_CACHE_CONTROL } },
     );
   },

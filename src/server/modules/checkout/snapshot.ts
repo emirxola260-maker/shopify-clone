@@ -190,6 +190,15 @@ export type OrderSnapshot = {
   amountDue?: number;
   /** stock to hold while the buyer pays: (item, location) quantities from routing */
   reservations: { inventoryItemId: string; locationId: string; quantity: number }[];
+  /**
+   * What the buyer was priced in (optional everywhere, so a snapshot frozen before markets existed
+   * still parses at version 1, and a store with no markets hashes exactly as it did before).
+   * Money stays in `currencyCode`: the presentment pair is what the storefront *printed*.
+   */
+  marketId?: string;
+  marketPriceAdjustmentBps?: number;
+  presentmentCurrencyCode?: string;
+  presentmentExchangeRate?: string;
 };
 
 export function buildSnapshot(ctx: CheckoutContext, pricing: PricingResult): OrderSnapshot {
@@ -248,6 +257,7 @@ export function buildSnapshot(ctx: CheckoutContext, pricing: PricingResult): Ord
     }
   }
 
+  const market = ctx.market;
   return {
     version: 1,
     currencyCode: ctx.store.currencyCode,
@@ -289,11 +299,22 @@ export function buildSnapshot(ctx: CheckoutContext, pricing: PricingResult): Ord
     giftCards: gift.payments.map((p) => ({ giftCardId: p.giftCardId, lastCharacters: lastFour.get(p.giftCardId) ?? "", amount: p.amount })),
     amountDue: gift.amountDue,
     reservations: [...reservations.values()],
+    ...(market.id ? { marketId: market.id } : {}),
+    ...(market.priceAdjustmentBps ? { marketPriceAdjustmentBps: market.priceAdjustmentBps } : {}),
+    ...(market.displayCurrency && market.displayRate ? { presentmentCurrencyCode: market.displayCurrency, presentmentExchangeRate: market.displayRate } : {}),
   };
 }
 
+/**
+ * The payment key: what the buyer agreed to pay, and nothing else. The presentment pair is left out
+ * on purpose — it is what the storefront *printed*, and can never change what the card is charged.
+ * Hashing it would make a merchant retyping an exchange rate tell every buyer in mid-checkout that
+ * "your order changed", and retire a perfectly good PaymentIntent for the identical amount.
+ */
 export function hashSnapshot(snapshot: OrderSnapshot) {
-  return createHash("sha256").update(canonicalJson(snapshot)).digest("hex");
+  // canonicalJson drops undefined keys, so this hashes exactly as a snapshot that never had them
+  const charged = { ...snapshot, presentmentCurrencyCode: undefined, presentmentExchangeRate: undefined };
+  return createHash("sha256").update(canonicalJson(charged)).digest("hex");
 }
 
 export function parseSnapshot(json: unknown): OrderSnapshot | null {
@@ -322,6 +343,10 @@ export function snapshotToOrder(snapshot: OrderSnapshot): Omit<PlaceOrderInput, 
     expectedTotal: snapshot.total,
     note: snapshot.note,
     giftCards: (snapshot.giftCards ?? []).map((g) => ({ giftCardId: g.giftCardId, amount: g.amount })),
+    marketId: snapshot.marketId ?? null,
+    marketPriceAdjustmentBps: snapshot.marketPriceAdjustmentBps ?? 0,
+    presentmentCurrencyCode: snapshot.presentmentCurrencyCode ?? null,
+    presentmentExchangeRate: snapshot.presentmentExchangeRate ?? null,
   };
 }
 

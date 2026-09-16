@@ -3,19 +3,23 @@
 import Link from "next/link";
 import { useEffect, useState, useTransition } from "react";
 import { useStorefront } from "@/storefront/context";
+import { formatMarketMoney } from "@/lib/commerce/markets";
+import { ApproximateNote } from "@/storefront/components/price";
 import { updateCartLineAction, updateCartNoteAction } from "@/storefront/actions";
 import type { CartView } from "@/server/modules/cart";
 import { CartLineRow } from "./cart-drawer";
 import { cn } from "@/lib/utils";
 
 export function CartPage({ initialCart }: { initialCart: CartView | null }) {
-  const { storeId, money, href, setCart, cart } = useStorefront();
+  const { storeId, href, setCart, cart } = useStorefront();
   const [pending, start] = useTransition();
   const [error, setError] = useState<string | null>(null);
   const [note, setNote] = useState(initialCart?.note ?? "");
 
   useEffect(() => setCart(initialCart), [initialCart, setCart]);
   const view = cart ?? initialCart;
+  // the cart prints its own market, which follows the shipping address once there is one
+  const money = (amount: number) => (view ? formatMarketMoney(amount, view.market) : String(amount));
 
   if (!view || view.lines.length === 0) {
     return (
@@ -67,6 +71,7 @@ export function CartPage({ initialCart }: { initialCart: CartView | null }) {
           <span>Subtotal</span>
           <span>{money(view.subtotal)}</span>
         </div>
+        <ApproximateNote amount={view.subtotal} market={view.market} className="text-sm" />
         <p className="text-sm opacity-70">Taxes, discounts and shipping calculated at checkout.</p>
         <Link href={href("/checkout")} className="sf-button w-full">
           Check out

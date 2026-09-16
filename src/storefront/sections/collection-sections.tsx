@@ -2,6 +2,7 @@ import Link from "next/link";
 import { getCollectionProducts, listStorefrontCollections, SORT_OPTIONS } from "@/server/storefront/queries";
 import { ProductCard, ProductGrid } from "@/storefront/components/product-card";
 import { CollectionToolbar } from "@/storefront/components/collection-toolbar";
+import { applyMarketToCard, marketPrice } from "@/lib/commerce/markets";
 import { settingValue, type SectionSchema } from "@/storefront/theme/types";
 import type { SectionDefinition, SectionProps } from "./types";
 
@@ -53,7 +54,14 @@ async function CollectionGrid({ section, ctx }: SectionProps) {
   if (!c || !listing) return null;
   const s = (id: string) => settingValue<number | boolean>(gridSchema.settings, section.settings, id);
   const perPage = Number(s("products_per_page"));
-  const result = await getCollectionProducts(ctx.sf.store.id, c.id, { sort: listing.sort, page: listing.page, perPage, filters: listing.filters });
+  const cached = await getCollectionProducts(ctx.sf.store.id, c.id, { sort: listing.sort, page: listing.page, perPage, filters: listing.filters });
+  // the cached query is market-independent; the market is applied on the way out, here and nowhere else
+  const market = ctx.sf.market;
+  const result = {
+    ...cached,
+    products: cached.products.map((p) => applyMarketToCard(p, market)),
+    facets: { ...cached.facets, priceMax: marketPrice(cached.facets.priceMax, market.priceAdjustmentBps) },
+  };
   const pages = Math.max(1, Math.ceil(result.total / perPage));
   const pageHref = (n: number) => {
     const qs = new URLSearchParams();
@@ -70,7 +78,7 @@ async function CollectionGrid({ section, ctx }: SectionProps) {
         enableFiltering={Boolean(s("enable_filtering"))}
         enableSorting={Boolean(s("enable_sorting"))}
         facets={result.facets}
-        currency={ctx.sf.store.currencyCode}
+        market={ctx.sf.market}
       />
       {result.products.length === 0 ? (
         <div className="py-20 text-center">
@@ -80,7 +88,7 @@ async function CollectionGrid({ section, ctx }: SectionProps) {
       ) : (
         <ProductGrid columns={Number(s("columns"))}>
           {result.products.map((p) => (
-            <ProductCard key={p.id} product={p} base={ctx.sf.base} currency={ctx.sf.store.currencyCode} options={ctx.card} />
+            <ProductCard key={p.id} product={p} base={ctx.sf.base} market={ctx.sf.market} options={ctx.card} />
           ))}
         </ProductGrid>
       )}

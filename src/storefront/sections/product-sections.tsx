@@ -1,6 +1,7 @@
 import { getRecommendations } from "@/server/storefront/queries";
 import { ProductMain, type ProductBlock } from "@/storefront/components/product-main";
 import { ProductCard, ProductGrid } from "@/storefront/components/product-card";
+import { applyMarketToCard, applyMarketToProduct } from "@/lib/commerce/markets";
 import { settingValue, type SectionSchema } from "@/storefront/theme/types";
 import type { SectionDefinition, SectionProps } from "./types";
 
@@ -58,7 +59,8 @@ const mainProductSchema: SectionSchema = {
 };
 
 function MainProduct({ section, ctx }: SectionProps) {
-  const product = ctx.page.product;
+  // every variant price the picker can show is this market's money before it reaches the client
+  const product = ctx.page.product && applyMarketToProduct(ctx.page.product, ctx.sf.market);
   if (!product) return null;
   const blocks: ProductBlock[] = (section.block_order ?? [])
     .map((id) => ({ id, block: section.blocks?.[id] }))
@@ -106,14 +108,14 @@ async function ProductRecommendations({ section, ctx }: SectionProps) {
   const product = ctx.page.product;
   if (!product) return null;
   const limit = Number(settingValue(recommendationsSchema.settings, section.settings, "products_to_show"));
-  const products = await getRecommendations(ctx.sf.store.id, product.id, limit);
+  const products = (await getRecommendations(ctx.sf.store.id, product.id, limit)).map((p) => applyMarketToCard(p, ctx.sf.market));
   if (products.length === 0) return null;
   return (
     <div className="mx-auto max-w-[var(--sf-page-width)] px-5 py-16">
       <h2 className="sf-heading mb-8 text-[calc(1.75rem*var(--sf-heading-scale))]">{String(settingValue(recommendationsSchema.settings, section.settings, "heading"))}</h2>
       <ProductGrid columns={Math.min(limit, 4)}>
         {products.map((p) => (
-          <ProductCard key={p.id} product={p} base={ctx.sf.base} currency={ctx.sf.store.currencyCode} options={ctx.card} />
+          <ProductCard key={p.id} product={p} base={ctx.sf.base} market={ctx.sf.market} options={ctx.card} />
         ))}
       </ProductGrid>
     </div>

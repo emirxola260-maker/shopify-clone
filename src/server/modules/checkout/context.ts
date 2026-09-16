@@ -6,6 +6,7 @@ import type { DeliveryProfileInput } from "@/lib/commerce/shipping";
 import type { TaxOverrideInput, TaxRateInput } from "@/lib/commerce/tax";
 import type { RoutingLocation, StockLevel } from "@/lib/commerce/routing";
 import type { AddressInput } from "@/server/modules/orders/core";
+import { baseMarket, marketPrice, marketPricing, type MarketPricing } from "@/lib/commerce/markets";
 import { readCheckoutSettings } from "@/lib/schemas/checkout-settings";
 
 type Client = Prisma.TransactionClient | typeof db;
@@ -170,6 +171,7 @@ export async function loadCheckoutContext(client: Client, storeId: string, cartI
       },
       shippingAddress: true,
       billingAddress: true,
+      market: { include: { regions: { select: { countryCode: true } } } },
       customer: { select: { id: true, taxExempt: true, email: true, firstName: true, lastName: true } },
       order: { select: { id: true, statusPageToken: true } },
     },
@@ -180,6 +182,16 @@ export async function loadCheckoutContext(client: Client, storeId: string, cartI
     where: { id: storeId },
     select: { id: true, name: true, currencyCode: true, taxesIncluded: true, taxShipping: true, countryCode: true, provinceCode: true, checkoutSettings: true, customerAccounts: true, giftCardsEnabled: true },
   });
+
+  /**
+   * The one place the market's adjustment enters checkout. Because it arrives as the line's unit
+   * price, everything downstream is already right: discounts, tax, the frozen snapshot and its
+   * hash, LineItem.originalUnitPrice, refunds. The cart's market is re-resolved by the cart module
+   * and by setShippingAddress; here it is simply read.
+   */
+  const market: MarketPricing = cart.market
+    ? marketPricing({ ...cart.market, displayRate: cart.market.displayRate ? cart.market.displayRate.toString() : null, countryCodes: cart.market.regions.map((r) => r.countryCode) }, store.currencyCode)
+    : baseMarket(store.currencyCode);
 
   const lines: CheckoutCartLine[] = cart.lines.map((l) => {
     const v = l.variant;
@@ -193,7 +205,7 @@ export async function loadCheckoutContext(client: Client, storeId: string, cartI
       vendor: v.product.vendor,
       imageUrl: v.media?.mediaFile.url ?? v.product.media[0]?.mediaFile.url ?? null,
       quantity: l.quantity,
-      unitPrice: v.price,
+      unitPrice: marketPrice(v.price, market.priceAdjustmentBps),
       taxable: v.taxable,
       requiresShipping: v.inventoryItem.requiresShipping,
       weightGrams: v.inventoryItem.weightGrams,
@@ -296,6 +308,7 @@ export async function loadCheckoutContext(client: Client, storeId: string, cartI
     now,
     store,
     settings,
+    market,
     cart: {
       id: cart.id,
       status: cart.status,

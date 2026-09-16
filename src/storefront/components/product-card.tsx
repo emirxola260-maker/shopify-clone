@@ -1,5 +1,6 @@
 import Link from "next/link";
 import type { ProductCard as Card } from "@/server/storefront/queries";
+import type { MarketPricing } from "@/lib/commerce/markets";
 import { Badge, Price } from "./price";
 import { cn } from "@/lib/utils";
 
@@ -7,7 +8,8 @@ export type CardOptions = { imageRatio: string; showVendor: boolean; showSecondI
 
 const RATIO: Record<string, string> = { square: "aspect-square", portrait: "aspect-[4/5]", adapt: "aspect-[4/5]" };
 
-export function ProductCard({ product, base, currency, options }: { product: Card; base: string; currency: string; options: CardOptions }) {
+/** `product` arrives already priced for the market (applyMarketToCard); this only prints it. */
+export function ProductCard({ product, base, market, options }: { product: Card; base: string; market: MarketPricing; options: CardOptions }) {
   const onSale = product.compareAtPrice != null;
   return (
     <li className="group relative list-none">
@@ -38,7 +40,7 @@ export function ProductCard({ product, base, currency, options }: { product: Car
         <div className="mt-3 space-y-1">
           {options.showVendor && product.vendor && <p className="text-xs uppercase tracking-wider opacity-60">{product.vendor}</p>}
           <h3 className="text-[15px] leading-snug underline-offset-4 group-hover:underline">{product.title}</h3>
-          <Price amount={product.price} compareAt={product.compareAtPrice} currency={currency} from={product.priceVaries} size="sm" />
+          <Price amount={product.price} compareAt={product.compareAtPrice} market={market} from={product.priceVaries} size="sm" />
         </div>
       </Link>
     </li>

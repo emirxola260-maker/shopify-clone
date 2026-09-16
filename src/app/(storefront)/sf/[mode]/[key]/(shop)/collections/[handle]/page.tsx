@@ -5,6 +5,7 @@ import { defaultSortFor, getCollectionByHandle, SORT_OPTIONS, type ProductFilter
 import { RenderTemplate } from "@/storefront/render";
 import { suspended } from "@/components/suspended";
 import { parseMoney } from "@/lib/money";
+import { isPresenting, toBaseAmount } from "@/lib/commerce/markets";
 
 export async function generateMetadata({ params }: PageProps<"/sf/[mode]/[key]/collections/[handle]">): Promise<Metadata> {
   const { handle } = await params;
@@ -29,10 +30,17 @@ export default suspended(async function CollectionPage({ params, searchParams }:
   const available = one(sp.available);
   const min = one(sp.min);
   const max = one(sp.max);
+  // the shopper types bounds in whatever the toolbar printed; the cached query only knows catalogue
+  // prices, so they go back through the market's rate and adjustment before they reach it
+  const bound = (text: string | undefined) => {
+    if (!text) return undefined;
+    const typed = parseMoney(text, isPresenting(sf.market) ? sf.market.displayCurrency! : sf.store.currencyCode);
+    return typed == null ? undefined : toBaseAmount(typed, sf.market);
+  };
   const filters: ProductFilters = {
     available: available === "1" || available === "0" ? available : undefined,
-    priceMin: min ? (parseMoney(min, sf.store.currencyCode) ?? undefined) : undefined,
-    priceMax: max ? (parseMoney(max, sf.store.currencyCode) ?? undefined) : undefined,
+    priceMin: bound(min),
+    priceMax: bound(max),
     types: many(sp.type).slice(0, 20),
     vendors: many(sp.vendor).slice(0, 20),
   };

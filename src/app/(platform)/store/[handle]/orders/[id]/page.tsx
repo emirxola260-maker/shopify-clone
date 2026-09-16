@@ -16,6 +16,7 @@ import { Timeline } from "./_components/timeline";
 import { NotesCard } from "./_components/notes-card";
 import { CustomerCard } from "./_components/customer-card";
 import { ConversionCard } from "./_components/conversion-card";
+import { MarketNote } from "./_components/market-note";
 import { TagsCard } from "./_components/tags-card";
 
 export const metadata = { title: "Order" };
@@ -63,6 +64,7 @@ export default suspended(async function OrderPage({ params }: PageProps<"/store/
             requiresShipping={view.requiresShipping}
           />
           <ConversionCard conversion={view.conversion} />
+          <MarketNote storeId={store.id} order={detail.order} />
           <TagsCard handle={handle} orderId={header.id} tags={view.tags} suggestions={extras.tagSuggestions} canWrite={access.canWrite} />
           <MetafieldsCard
             handle={handle}

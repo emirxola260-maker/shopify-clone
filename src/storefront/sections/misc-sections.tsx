@@ -3,6 +3,7 @@ import { cookies } from "next/headers";
 import { searchProducts } from "@/server/storefront/queries";
 import { getCart } from "@/server/modules/cart";
 import { ProductCard, ProductGrid } from "@/storefront/components/product-card";
+import { applyMarketToCard } from "@/lib/commerce/markets";
 import { CartPage } from "@/storefront/components/cart-page";
 import { PasswordForm } from "@/storefront/components/password-form";
 import { settingValue, type SectionSchema } from "@/storefront/theme/types";
@@ -19,7 +20,8 @@ async function MainSearch({ section, ctx }: SectionProps) {
   const q = ctx.page.search?.q ?? "";
   const page = ctx.page.search?.page ?? 1;
   const perPage = Number(settingValue(searchSchema.settings, section.settings, "products_per_page"));
-  const result = q ? await searchProducts(ctx.sf.store.id, q, page, perPage) : { total: 0, products: [] };
+  const found = q ? await searchProducts(ctx.sf.store.id, q, page, perPage) : { total: 0, products: [] };
+  const result = { ...found, products: found.products.map((p) => applyMarketToCard(p, ctx.sf.market)) };
   const pages = Math.ceil(result.total / perPage);
   return (
     <div className="mx-auto max-w-[var(--sf-page-width)] px-5 py-12">
@@ -47,7 +49,7 @@ async function MainSearch({ section, ctx }: SectionProps) {
         ) : (
           <ProductGrid>
             {result.products.map((p) => (
-              <ProductCard key={p.id} product={p} base={ctx.sf.base} currency={ctx.sf.store.currencyCode} options={ctx.card} />
+              <ProductCard key={p.id} product={p} base={ctx.sf.base} market={ctx.sf.market} options={ctx.card} />
             ))}
           </ProductGrid>
         )}

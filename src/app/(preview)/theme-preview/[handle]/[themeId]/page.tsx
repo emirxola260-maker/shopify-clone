@@ -3,6 +3,7 @@ import { requireStoreOrRedirect } from "@/server/session";
 import { loadDraftTheme } from "@/server/modules/theme/editor";
 import { previewPageData } from "@/server/storefront/preview";
 import type { StorefrontContext } from "@/server/storefront/context";
+import { baseMarket } from "@/lib/commerce/markets";
 import { buildRenderContext, RenderSections } from "@/storefront/render";
 import { ThemeStyle, resolveThemeSettings } from "@/storefront/theme-style";
 import { StorefrontProvider } from "@/storefront/context";
@@ -29,7 +30,8 @@ export default suspended(async function ThemePreviewPage({ params, searchParams 
   const theme = await loadDraftTheme(store.id, themeId).catch(() => null);
   if (!theme) notFound();
   const { page, missing } = await previewPageData(store.id, kind);
-  const sf: StorefrontContext = { store, handle, key: handle, mode: "path", base: `/s/${handle}` };
+  // the editor previews the store's own prices: the primary market's rules, with nothing converted
+  const sf: StorefrontContext = { store, handle, key: handle, mode: "path", base: `/s/${handle}`, market: baseMarket(store.currencyCode) };
   const ctx = await buildRenderContext(sf, page, theme);
   const settings = resolveThemeSettings(theme.settings);
 
@@ -37,7 +39,7 @@ export default suspended(async function ThemePreviewPage({ params, searchParams 
     <div className={`sf-root ${FONT_VARIABLES}`}>
       <ThemeStyle settings={theme.settings} />
       <style>{`[data-section-id]{position:relative;outline-offset:-2px}[data-section-id]:hover{outline:2px dashed color-mix(in srgb, var(--sf-text) 30%, transparent)}[data-section-id].sf-selected{outline:2px solid var(--sf-accent)}`}</style>
-      <StorefrontProvider storeId={store.id} base={sf.base} currencyCode={store.currencyCode} cartType={settings.cart_type === "page" ? "page" : "drawer"}>
+      <StorefrontProvider storeId={store.id} base={sf.base} market={sf.market} cartType={settings.cart_type === "page" ? "page" : "drawer"}>
         <RenderSections template={ctx.theme.groups.header} ctx={ctx} />
         <main id="main" className="flex-1">
           {missing ? <p className="mx-auto max-w-xl px-5 py-24 text-center text-sm opacity-70">{missing}</p> : <RenderSections template={ctx.theme.templates[kind] ?? { sections: {}, order: [] }} ctx={ctx} />}

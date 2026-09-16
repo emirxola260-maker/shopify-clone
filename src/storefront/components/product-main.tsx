@@ -4,6 +4,7 @@ import { useEffect, useState, useTransition } from "react";
 import { useSearchParams } from "next/navigation";
 import { Minus, Plus } from "lucide-react";
 import { useStorefront } from "@/storefront/context";
+import { ApproximateNote } from "@/storefront/components/price";
 import { addToCartAction } from "@/storefront/actions";
 import type { StorefrontProduct } from "@/server/storefront/queries";
 import { cn } from "@/lib/utils";
@@ -26,7 +27,7 @@ export function ProductMain({
   slots: Record<string, React.ReactNode>;
   mediaSize: "small" | "medium" | "large";
 }) {
-  const { storeId, money, setCart, openDrawer, cartType, href } = useStorefront();
+  const { storeId, money, market, setCart, openDrawer, cartType, href } = useStorefront();
 
   const searchParams = useSearchParams();
   const initialVariant =
@@ -123,11 +124,15 @@ export function ProductMain({
               );
             case "price":
               return (
-                <div key={block.id} className="flex flex-wrap items-center gap-3 text-xl">
-                  {variant?.compareAtPrice && <s className="opacity-50">{money(variant.compareAtPrice)}</s>}
-                  <span className={cn(variant?.compareAtPrice && "text-[var(--sf-sale)]")}>{variant ? money(variant.price) : "Unavailable"}</span>
-                  {variant?.compareAtPrice && <span className="rounded-full bg-[var(--sf-sale)] px-2.5 py-0.5 text-xs text-white">Sale</span>}
-                  {variant && !variant.available && <span className="rounded-full bg-[var(--sf-text)] px-2.5 py-0.5 text-xs text-[var(--sf-bg)]">Sold out</span>}
+                <div key={block.id} className="space-y-1">
+                  <div className="flex flex-wrap items-center gap-3 text-xl">
+                    {variant?.compareAtPrice && <s className="opacity-50">{money(variant.compareAtPrice)}</s>}
+                    <span className={cn(variant?.compareAtPrice && "text-[var(--sf-sale)]")}>{variant ? money(variant.price) : "Unavailable"}</span>
+                    {variant?.compareAtPrice && <span className="rounded-full bg-[var(--sf-sale)] px-2.5 py-0.5 text-xs text-white">Sale</span>}
+                    {variant && !variant.available && <span className="rounded-full bg-[var(--sf-text)] px-2.5 py-0.5 text-xs text-[var(--sf-bg)]">Sold out</span>}
+                  </div>
+                  {/* the page prints one currency and the checkout charges another: say which, next to the number */}
+                  {variant && <ApproximateNote amount={variant.price} market={market} className="text-sm" />}
                 </div>
               );
             case "variant_picker":

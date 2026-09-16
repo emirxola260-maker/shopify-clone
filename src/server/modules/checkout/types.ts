@@ -47,6 +47,11 @@ export type CheckoutView = {
   cartId: string;
   storeName: string;
   currencyCode: string;
+  /**
+   * The market this checkout is priced in. Every amount below is in `currencyCode`, always — the
+   * display currency is only what the catalogue printed, so the page can say so once at the top.
+   */
+  market: { name: string; displayCurrencyCode: string | null };
   taxesIncluded: boolean;
   email: string | null;
   acceptsMarketing: boolean;

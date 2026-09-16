@@ -1,6 +1,8 @@
 import "server-only";
 import { db } from "@/server/db";
 import { trackServerEvent } from "@/server/modules/analytics/record";
+import { marketForRequest, resolveCartMarket } from "@/server/modules/markets";
+import { marketPrice } from "@/lib/commerce/markets";
 import { UserError } from "@/lib/action";
 
 const MAX_LINE_QUANTITY = 999;
@@ -50,13 +52,24 @@ async function assertSellable(storeId: string, variantId: string, desiredQuantit
   }
 }
 
+/**
+ * The cart for this shopper, created if there isn't one — and always re-pointed at the market they
+ * are in now. A cart lives 30 days: one made before the merchant created a market, or before the
+ * buyer's country changed, would otherwise price at different rules from the catalogue it is
+ * standing next to. Its shipping address wins over the request once there is one.
+ */
 async function ensureCart(storeId: string, cartId: string | null) {
   if (cartId) {
-    const cart = await db.cart.findFirst({ where: { id: cartId, storeId, status: "ACTIVE" }, select: { id: true } });
-    if (cart) return cart.id;
+    // the fields the market decision needs come back with the row we are reading anyway
+    const existing = await db.cart.findFirst({ where: { id: cartId, storeId, status: "ACTIVE" }, select: { id: true, marketId: true, countryCode: true, status: true } });
+    if (existing) {
+      await resolveCartMarket(storeId, existing);
+      return existing.id;
+    }
   }
-  const store = await db.store.findUniqueOrThrow({ where: { id: storeId }, select: { currencyCode: true } });
-  const cart = await db.cart.create({ data: { storeId, currencyCode: store.currencyCode, expiresAt: new Date(Date.now() + 30 * 86400_000) } });
+  const store = await db.store.findUniqueOrThrow({ where: { id: storeId }, select: { id: true, currencyCode: true, countryCode: true } });
+  const market = await marketForRequest(db, store);
+  const cart = await db.cart.create({ data: { storeId, currencyCode: store.currencyCode, marketId: market.id, expiresAt: new Date(Date.now() + 30 * 86400_000) } });
   return cart.id;
 }
 
@@ -96,7 +109,10 @@ export async function updateCartNote(storeId: string, cartId: string, note: stri
 
 export type CartView = Awaited<ReturnType<typeof getCart>>;
 
-/** Cart with live prices and availability (never cached: per shopper). */
+/**
+ * Cart with live prices and availability (never cached: per shopper). Prices leave here as market
+ * money — already adjusted — so the drawer, the cart page and the catalogue can never disagree.
+ */
 export async function getCart(storeId: string, cartId: string | null) {
   if (!cartId) return null;
   const cart = await db.cart.findFirst({
@@ -117,12 +133,16 @@ export async function getCart(storeId: string, cartId: string | null) {
     },
   });
   if (!cart) return null;
+  // the market this cart is in now, from the row just read rather than a second one of its own
+  const market = await resolveCartMarket(storeId, cart);
+  if (!market) return null;
   const holds = await ownHolds(cart.id);
   const lines = cart.lines.map((l) => {
     const v = l.variant;
     const stock = v.inventoryItem.inventoryLevels.reduce((s, x) => s + x.available, 0) + (holds.get(v.inventoryItemId) ?? 0);
     const limited = v.inventoryItem.tracked && v.inventoryPolicy === "DENY";
     const sellable = v.product.status === "ACTIVE" && Boolean(v.product.publishedAt) && (!limited || stock >= l.quantity);
+    const unit = marketPrice(v.price, market.priceAdjustmentBps);
     return {
       id: l.id,
       variantId: v.id,
@@ -132,9 +152,9 @@ export async function getCart(storeId: string, cartId: string | null) {
       vendor: v.product.vendor,
       variantTitle: v.title === "Default Title" ? null : v.title,
       imageUrl: v.media?.mediaFile.url ?? v.product.media[0]?.mediaFile.url ?? null,
-      unitPrice: v.price,
-      compareAtPrice: v.compareAtPrice && v.compareAtPrice > v.price ? v.compareAtPrice : null,
-      lineTotal: v.price * l.quantity,
+      unitPrice: unit,
+      compareAtPrice: v.compareAtPrice && v.compareAtPrice > v.price ? marketPrice(v.compareAtPrice, market.priceAdjustmentBps) : null,
+      lineTotal: unit * l.quantity,
       maxQuantity: limited ? Math.max(stock, 0) : MAX_LINE_QUANTITY,
       sellable,
       requiresShipping: v.inventoryItem.requiresShipping,
@@ -144,6 +164,7 @@ export async function getCart(storeId: string, cartId: string | null) {
   return {
     id: cart.id,
     currencyCode: cart.currencyCode,
+    market,
     note: cart.note,
     lines,
     itemCount: lines.reduce((s, l) => s + l.quantity, 0),

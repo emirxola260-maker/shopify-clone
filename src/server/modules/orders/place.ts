@@ -127,6 +127,15 @@ export type PlaceOrderInput = {
   giftCards?: { giftCardId: string; amount: number }[];
   /** total the buyer saw/paid; a mismatch is a pricing bug */
   expectedTotal?: number;
+  /**
+   * The market the buyer bought in, and what the storefront printed for them. Every money column
+   * below stays in `currencyCode`; the adjustment is already baked into the line prices and is kept
+   * here so the order still explains its own prices after the market is edited or removed.
+   */
+  marketId?: string | null;
+  marketPriceAdjustmentBps?: number;
+  presentmentCurrencyCode?: string | null;
+  presentmentExchangeRate?: string | null;
   note?: string | null;
   customAttributes?: { key: string; value: string }[];
   tags?: string[];
@@ -266,6 +275,10 @@ export async function placeOrder(tx: Tx, input: PlaceOrderInput): Promise<Placed
   const liveRedeemIds = idSet(await tx.discountRedeemCode.findMany({ where: { storeId, id: { in: uniq(input.applications.map((a) => a.redeemCodeId)) } }, select: { id: true } }));
   const requestedPickup = input.shipping?.pickupLocationId ?? null;
   const livePickupId = requestedPickup && (await tx.location.findFirst({ where: { id: requestedPickup, storeId }, select: { id: true } })) ? requestedPickup : null;
+  // a market deleted between the price freeze and the payment must not fail the write: the order
+  // keeps its adjustment and presentment columns, which is what those denormalized columns are for
+  const requestedMarket = input.marketId ?? null;
+  const liveMarketId = requestedMarket && (await tx.market.findFirst({ where: { id: requestedMarket, storeId }, select: { id: true } })) ? requestedMarket : null;
 
   const { number, name } = await allocateOrderNumber(tx, storeId);
   const nameParts = input.shippingAddress ?? input.billingAddress;
@@ -330,6 +343,10 @@ export async function placeOrder(tx: Tx, input: PlaceOrderInput): Promise<Placed
       cartId: input.cartId ?? null,
       draftOrderId: input.draftOrderId ?? null,
       createdByUserId: input.createdByUserId ?? null,
+      marketId: liveMarketId,
+      marketPriceAdjustmentBps: input.marketPriceAdjustmentBps ?? 0,
+      presentmentCurrencyCode: input.presentmentCurrencyCode ?? null,
+      presentmentExchangeRate: input.presentmentExchangeRate ?? null,
     },
   });
   const orderId = order.id;

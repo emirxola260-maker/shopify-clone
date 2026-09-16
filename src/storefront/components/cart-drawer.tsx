@@ -4,12 +4,17 @@ import Link from "next/link";
 import { useEffect, useState, useTransition } from "react";
 import { Minus, Plus, X } from "lucide-react";
 import { useStorefront } from "@/storefront/context";
+import { formatMarketMoney } from "@/lib/commerce/markets";
+import { ApproximateNote } from "@/storefront/components/price";
 import { fetchCartAction, updateCartLineAction } from "@/storefront/actions";
 import type { CartView } from "@/server/modules/cart";
 import { cn } from "@/lib/utils";
 
 export function CartDrawer() {
-  const { storeId, drawerOpen, closeDrawer, cart, setCart, href, money } = useStorefront();
+  const { storeId, drawerOpen, closeDrawer, cart, setCart, href } = useStorefront();
+  // a cart prints its *own* market: once a shipping address exists the cart follows the destination,
+  // which can differ from the market the catalogue on this page is in
+  const money = (amount: number) => (cart ? formatMarketMoney(amount, cart.market) : String(amount));
   const [pending, start] = useTransition();
   const [error, setError] = useState<string | null>(null);
 
@@ -74,6 +79,7 @@ export function CartDrawer() {
                 <span>Subtotal</span>
                 <span className="font-medium">{money(cart.subtotal)}</span>
               </div>
+              <ApproximateNote amount={cart.subtotal} market={cart.market} className="text-xs" />
               <p className="text-xs opacity-70">Taxes, discounts and shipping calculated at checkout.</p>
               {/* the drawer's open state outlives the shop pages: close it so it isn't open again after checkout */}
               <Link href={href("/checkout")} onClick={closeDrawer} className="sf-button w-full">

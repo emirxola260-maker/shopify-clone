@@ -14,6 +14,7 @@ export const tags = {
   pages: (storeId: string) => `store:${storeId}:pages`,
   blogs: (storeId: string) => `store:${storeId}:blogs`,
   redirects: (storeId: string) => `store:${storeId}:redirects`,
+  markets: (storeId: string) => `store:${storeId}:markets`,
 };
 
 /**

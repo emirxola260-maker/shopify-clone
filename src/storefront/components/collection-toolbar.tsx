@@ -3,7 +3,7 @@
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { useOptimistic, useState, useTransition } from "react";
 import { SlidersHorizontal, X } from "lucide-react";
-import { toMajorString } from "@/lib/money";
+import { formatMarketMoney, type MarketPricing } from "@/lib/commerce/markets";
 import { cn } from "@/lib/utils";
 
 type Props = {
@@ -13,11 +13,12 @@ type Props = {
   enableFiltering: boolean;
   enableSorting: boolean;
   facets: { types: string[]; vendors: string[]; priceMax: number };
-  currency: string;
+  /** priceMax arrives as market money; the bounds the shopper types are read the same way */
+  market: MarketPricing;
 };
 
 /** Sort + filter controls. State lives in the URL so pages stay cacheable and shareable. */
-export function CollectionToolbar({ sortOptions, sort, total, enableFiltering, enableSorting, facets, currency }: Props) {
+export function CollectionToolbar({ sortOptions, sort, total, enableFiltering, enableSorting, facets, market }: Props) {
   const router = useRouter();
   const pathname = usePathname();
   const searchParams = useSearchParams();
@@ -80,7 +81,8 @@ export function CollectionToolbar({ sortOptions, sort, total, enableFiltering, e
         }}
       >
         <p className="text-sm font-medium">Price</p>
-        <p className="text-xs opacity-60">The highest price is {toMajorString(facets.priceMax, currency)}</p>
+        {/* the bounds are typed in whatever this page prints; the page converts them back for the cached query */}
+        <p className="text-xs opacity-60">The highest price is {formatMarketMoney(facets.priceMax, market)}</p>
         <div className="flex items-center gap-2">
           <input name="min" inputMode="decimal" placeholder="From" defaultValue={params.get("min") ?? ""} className="h-10 w-full rounded-[var(--sf-radius)] border border-[color-mix(in_srgb,var(--sf-text)_25%,transparent)] bg-transparent px-3 text-sm" />
           <input name="max" inputMode="decimal" placeholder="To" defaultValue={params.get("max") ?? ""} className="h-10 w-full rounded-[var(--sf-radius)] border border-[color-mix(in_srgb,var(--sf-text)_25%,transparent)] bg-transparent px-3 text-sm" />

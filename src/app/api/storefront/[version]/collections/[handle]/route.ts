@@ -1,7 +1,8 @@
 import { defaultSortFor, getCollectionByHandle, getCollectionProducts, type SortKey } from "@/server/storefront/queries";
+import { marketForStore } from "@/server/modules/markets";
 import { authenticateStorefront } from "@/server/api/auth";
 import { ApiError, apiOk, assertApiVersion, corsPreflight, pageInfo, readPage, readQuery, STOREFRONT_CACHE_CONTROL, withApiRoute } from "@/server/api/http";
-import { storefrontCollection, storefrontProductCard } from "@/server/api/serialize";
+import { storefrontCollection, storefrontMarketInfo, storefrontProductCard } from "@/server/api/serialize";
 
 /**
  * One collection and its products, sorted and paged by the theme's own rules — including "all",
@@ -23,12 +24,14 @@ export const GET = withApiRoute(
     const asked = readQuery(url, "sort", 32);
     const sort = SORTS.includes(asked as SortKey) ? (asked as SortKey) : defaultSortFor(collection.sortOrder);
     const result = await getCollectionProducts(store.id, collection.id, { sort, page, perPage: pageSize, filters: {} });
+    const market = await marketForStore(store.id, store.currencyCode);
 
     return apiOk(
       {
         collection: storefrontCollection(collection),
         sort,
-        products: result.products.map((card) => storefrontProductCard(card, store.currencyCode)),
+        market: storefrontMarketInfo(market),
+        products: result.products.map((card) => storefrontProductCard(card, market)),
       },
       { page: pageInfo(result.page, result.perPage, result.total), headers: { ...rateHeaders, "Cache-Control": STOREFRONT_CACHE_CONTROL } },
     );

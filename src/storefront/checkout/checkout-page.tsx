@@ -331,6 +331,12 @@ export function CheckoutPage({ storeId, base, initial, defaultCountry }: { store
 
   const summary = (
     <div className="space-y-5">
+      {/* the catalogue may print another currency; there is one number that can be paid and it is this one */}
+      {view.market.displayCurrencyCode && view.market.displayCurrencyCode !== view.currencyCode && (
+        <p className="rounded-[var(--sf-radius)] bg-[color-mix(in_srgb,var(--sf-text)_6%,transparent)] px-3 py-2 text-xs opacity-80">
+          Prices at checkout are in {view.currencyCode}.
+        </p>
+      )}
       <ul className="space-y-4">
         {view.lines.map((l) => (
           <li key={l.id} className="flex items-center gap-4 text-sm">

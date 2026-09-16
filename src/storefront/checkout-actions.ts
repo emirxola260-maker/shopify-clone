@@ -18,6 +18,7 @@ import {
 } from "@/server/modules/checkout";
 import type { CheckoutActionResult } from "@/server/modules/checkout/types";
 import { UserError } from "@/lib/action";
+import { marketCountryCookie } from "@/server/modules/markets";
 import { addressInputSchema } from "@/server/modules/orders/core";
 
 const idSchema = z.string().min(1).max(64);
@@ -52,7 +53,15 @@ export async function setContactAction(storeId: string, input: { email: string; 
 }
 
 export async function setShippingAddressAction(storeId: string, input: unknown) {
-  return run(storeId, (cartId) => setShippingAddress(storeId, cartId, addressInputSchema.parse(input)));
+  const result = await run(storeId, (cartId) => setShippingAddress(storeId, cartId, addressInputSchema.parse(input)));
+  // the catalogue follows the address the buyer entered: this is the only place the cookie is written
+  if (result.ok) {
+    const address = addressInputSchema.safeParse(input);
+    if (address.success) {
+      (await cookies()).set(marketCountryCookie(storeId), address.data.countryCode, { httpOnly: true, sameSite: "lax", path: "/", maxAge: 30 * 86_400 });
+    }
+  }
+  return result;
 }
 
 export async function setDeliveryModeAction(storeId: string, mode: "SHIP" | "PICKUP") {

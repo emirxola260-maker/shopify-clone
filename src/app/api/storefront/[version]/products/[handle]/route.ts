@@ -1,4 +1,5 @@
 import { getProductByHandle } from "@/server/storefront/queries";
+import { marketForStore } from "@/server/modules/markets";
 import { authenticateStorefront } from "@/server/api/auth";
 import { ApiError, apiOk, assertApiVersion, corsPreflight, STOREFRONT_CACHE_CONTROL, withApiRoute } from "@/server/api/http";
 import { storefrontProduct } from "@/server/api/serialize";
@@ -12,7 +13,8 @@ export const GET = withApiRoute(
     const { store, rateHeaders } = await authenticateStorefront(request);
     const product = await getProductByHandle(store.id, decodeURIComponent(handle).slice(0, 255));
     if (!product) throw new ApiError("not_found", "Product not found");
-    return apiOk(storefrontProduct(product, store.currencyCode), { headers: { ...rateHeaders, "Cache-Control": STOREFRONT_CACHE_CONTROL } });
+    const market = await marketForStore(store.id, store.currencyCode);
+    return apiOk(storefrontProduct(product, market), { headers: { ...rateHeaders, "Cache-Control": STOREFRONT_CACHE_CONTROL } });
   },
   { cors: true },
 );

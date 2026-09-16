@@ -6,6 +6,7 @@ import { stripHtml } from "@/server/sanitize";
 import { RenderTemplate } from "@/storefront/render";
 import { suspended } from "@/components/suspended";
 import { formatMoney } from "@/lib/money";
+import { marketPrice } from "@/lib/commerce/markets";
 
 export async function generateMetadata({ params }: PageProps<"/sf/[mode]/[key]/products/[handle]">): Promise<Metadata> {
   const { handle } = await params;
@@ -33,10 +34,12 @@ export default suspended(async function ProductPage({ params }: PageProps<"/sf/[
     image: product.media.map((m) => m.url),
     description: stripHtml(product.descriptionHtml).slice(0, 500),
     brand: product.vendor ? { "@type": "Brand", name: product.vendor } : undefined,
+    // structured data stays in the store's own currency — the only one anything can be charged in —
+    // with this market's adjustment applied, so it names the price the page promises
     offers: product.variants.map((v) => ({
       "@type": "Offer",
       sku: v.sku ?? undefined,
-      price: formatMoney(v.price, sf.store.currencyCode).replace(/[^0-9.]/g, ""),
+      price: formatMoney(marketPrice(v.price, sf.market.priceAdjustmentBps), sf.store.currencyCode).replace(/[^0-9.]/g, ""),
       priceCurrency: sf.store.currencyCode,
       availability: v.available ? "https://schema.org/InStock" : "https://schema.org/OutOfStock",
     })),

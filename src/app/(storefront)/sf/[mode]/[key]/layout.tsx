@@ -42,7 +42,7 @@ async function StoreRoot({ params, children }: Pick<LayoutProps<"/sf/[mode]/[key
   return (
     <div className={`sf-root ${FONT_VARIABLES}`}>
       <ThemeStyle settings={theme.settings} />
-      <StorefrontProvider storeId={sf.store.id} base={sf.base} currencyCode={sf.store.currencyCode} cartType={settings.cart_type === "page" ? "page" : "drawer"}>
+      <StorefrontProvider storeId={sf.store.id} base={sf.base} market={sf.market} cartType={settings.cart_type === "page" ? "page" : "drawer"}>
         {children}
         <Suspense fallback={null}>
           <AnalyticsBeacon base={sf.base} />

@@ -9,6 +9,7 @@ import { getStripe, stripeConfigured } from "@/server/payments/stripe";
 import { releaseCartReservations, reserveForCart } from "@/server/modules/inventory/reservations";
 import { afterOrderPlaced, placeOrder } from "@/server/modules/orders/place";
 import { snapshotAddress, type AddressInput } from "@/server/modules/orders/core";
+import { marketForCountry, refreshCartMarket } from "@/server/modules/markets";
 import { loadCheckoutContext, resolveDiscountCodes, type CheckoutContext } from "./context";
 import { amountDueOf, assertReadyToPay, buildSnapshot, giftCardsFor, hashSnapshot, priceContext, problemMessages, rejectMessage, snapshotToOrder } from "./snapshot";
 import { findGiftCardByCode, giftCardProblem, giftCardRejectionMessage, looksLikeGiftCardCode } from "@/server/modules/gift-cards";
@@ -26,6 +27,9 @@ const MAX_GIFT_CARDS = 5;
 const OPEN_PI_STATUSES = new Set(["requires_payment_method", "requires_confirmation", "requires_action"]);
 
 async function load(storeId: string, cartId: string) {
+  // the buyer's market first: a cart made before the merchant created one, or before the buyer's
+  // country changed, must not be priced by yesterday's rules on today's page
+  await refreshCartMarket(storeId, cartId);
   const ctx = await loadCheckoutContext(db, storeId, cartId, new Date());
   if (!ctx || ctx.cart.status !== "ACTIVE") return null;
   return ctx;
@@ -84,6 +88,7 @@ function toView(ctx: CheckoutContext, pricing: PricingResult, paymentMethods: Ch
     cartId: ctx.cart.id,
     storeName: ctx.store.name,
     currencyCode: ctx.store.currencyCode,
+    market: { name: ctx.market.name, displayCurrencyCode: ctx.market.displayCurrency },
     taxesIncluded: ctx.store.taxesIncluded,
     email: ctx.cart.email,
     acceptsMarketing: ctx.cart.acceptsMarketing,
@@ -249,9 +254,12 @@ export async function setShippingAddress(storeId: string, cartId: string, addres
   await db.$transaction(async (tx) => {
     const cart = await tx.cart.findUniqueOrThrow({ where: { id: cartId }, select: { shippingAddressId: true, billingAddressId: true } });
     const row = await snapshotAddress(tx, storeId, clean);
+    // the destination the order really ships to decides the market from here on, whatever the edge
+    // header guessed; retireOpenPayment below cancels an intent frozen at the old price
+    const market = await marketForCountry(tx, ctx.store, clean.countryCode);
     await tx.cart.update({
       where: { id: cartId },
-      data: { shippingAddressId: row.id, billingAddressId: row.id, billingSameAsShipping: true, countryCode: clean.countryCode, phone: clean.phone ?? undefined, lastActivityAt: new Date() },
+      data: { shippingAddressId: row.id, billingAddressId: row.id, billingSameAsShipping: true, countryCode: clean.countryCode, marketId: market.id, phone: clean.phone ?? undefined, lastActivityAt: new Date() },
     });
     const old = [...new Set([cart.shippingAddressId, cart.billingAddressId].filter((x): x is string => Boolean(x) && x !== row.id))];
     if (old.length) await tx.mailingAddress.deleteMany({ where: { id: { in: old }, storeId, ordersBilling: { none: {} }, ordersShipping: { none: {} }, fulfillmentOrders: { none: {} } } });

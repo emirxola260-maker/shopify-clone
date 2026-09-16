@@ -10,6 +10,7 @@ import { suspended } from "@/components/suspended";
 import { formatMoney } from "@/lib/money";
 import { countryName } from "@/lib/countries";
 import { cn } from "@/lib/utils";
+import { OrderReturns } from "@/storefront/checkout/order-returns";
 
 export const metadata: Metadata = { title: "Order status", robots: { index: false } };
 
@@ -96,6 +97,8 @@ export default suspended(async function OrderStatusPage({ params }: PageProps<"/
             ))}
           </section>
         ))}
+
+        <OrderReturns returns={order.returns} lines={order.lineItems} money={m} />
 
         <section className="grid gap-6 rounded-[var(--sf-radius)] border border-[color-mix(in_srgb,var(--sf-text)_12%,transparent)] p-5 text-sm sm:grid-cols-2">
           <div>

@@ -24,7 +24,7 @@ export function ComingSoon({ title, phase }: { title: string; phase: number }) {
 const PHASES: Record<string, number> = {
   "gift-cards": 3, drafts: 2, abandoned: 2, segments: 3, metaobjects: 5, reports: 3,
   themes: 4, blogs: 4, pages: 4, preferences: 4,
-  plan: 5, billing: 5, users: 3, payments: 2, checkout: 2, "customer-accounts": 3, shipping: 2, taxes: 2, markets: 5,
+  plan: 5, billing: 5, users: 3, payments: 2, checkout: 2, "customer-accounts": 3, shipping: 2, taxes: 2,
   domains: 4, notifications: 3, "custom-data": 3, languages: 5, policies: 3, activity: 3,
 };
 export const phaseFor = (slug: string) => PHASES[slug] ?? 4;

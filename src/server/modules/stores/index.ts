@@ -5,6 +5,7 @@ import type { Prisma } from "@/generated/prisma/client";
 import { invalidate, tags } from "@/server/cache";
 import { installDefaultTheme } from "@/server/modules/theme";
 import { ensureDefaultDeliveryProfile } from "@/server/modules/shipping";
+import { ensurePrimaryMarket } from "@/server/modules/markets";
 import { DEFAULT_MENUS, defaultPolicies } from "@/storefront/theme/defaults";
 import { auth } from "@/server/auth";
 import { db } from "@/server/db";
@@ -34,7 +35,7 @@ export async function listStoresForUser(userId: string) {
 export const storeTag = tags.store;
 
 /**
- * Everything Shopify creates with a new shop: default location, published theme,
+ * Everything Shopify creates with a new shop: default location, primary market, published theme,
  * main + footer menus and starter policies. Idempotent per resource.
  */
 export async function seedStoreDefaults(tx: Prisma.TransactionClient, store: { id: string; name: string; countryCode: string | null; currencyCode?: string }) {
@@ -42,6 +43,8 @@ export async function seedStoreDefaults(tx: Prisma.TransactionClient, store: { i
     await tx.location.create({ data: { storeId: store.id, name: "Shop location", countryCode: store.countryCode ?? "US", isDefault: true } });
   }
   await ensureDefaultDeliveryProfile(tx, store.id, { countryCode: store.countryCode, currency: store.currencyCode ?? "USD" });
+  // the catch-all market: every country no other market claims, at the store's own prices
+  await ensurePrimaryMarket(tx, store);
   if (!(await tx.theme.findFirst({ where: { storeId: store.id, role: "MAIN" } }))) {
     await installDefaultTheme(tx, store.id);
   }

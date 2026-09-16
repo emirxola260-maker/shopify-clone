@@ -1,6 +1,7 @@
 import Link from "next/link";
 import { getProductCardsForCollection, listStorefrontCollections } from "@/server/storefront/queries";
 import { ProductCard, ProductGrid } from "@/storefront/components/product-card";
+import { applyMarketToCard } from "@/lib/commerce/markets";
 import { settingValue, type SectionSchema } from "@/storefront/theme/types";
 import { cn } from "@/lib/utils";
 import type { RenderContext, SectionDefinition, SectionProps } from "./types";
@@ -102,7 +103,7 @@ const featuredCollectionSchema: SectionSchema = {
 async function FeaturedCollection({ section, ctx }: SectionProps) {
   const s = (id: string) => settingValue<string | number | boolean>(featuredCollectionSchema.settings, section.settings, id);
   const collection = typeof section.settings.collection === "string" && section.settings.collection ? section.settings.collection : null;
-  const products = await getProductCardsForCollection(ctx.sf.store.id, collection, Number(s("products_to_show")));
+  const products = (await getProductCardsForCollection(ctx.sf.store.id, collection, Number(s("products_to_show")))).map((p) => applyMarketToCard(p, ctx.sf.market));
   if (products.length === 0) {
     return (
       <Container className="py-16">
@@ -116,7 +117,7 @@ async function FeaturedCollection({ section, ctx }: SectionProps) {
       <SectionHeading>{String(s("heading"))}</SectionHeading>
       <ProductGrid columns={Number(s("columns"))}>
         {products.map((p) => (
-          <ProductCard key={p.id} product={p} base={ctx.sf.base} currency={ctx.sf.store.currencyCode} options={ctx.card} />
+          <ProductCard key={p.id} product={p} base={ctx.sf.base} market={ctx.sf.market} options={ctx.card} />
         ))}
       </ProductGrid>
       {s("show_view_all") && (

@@ -1,5 +1,6 @@
 import type { ProductCard, StorefrontProduct } from "@/server/storefront/queries";
 import type { CartView } from "@/server/modules/cart";
+import { applyMarketToCard, applyMarketToProduct, type MarketPricing } from "@/lib/commerce/markets";
 import type { ProductInput } from "@/lib/schemas/product";
 import type { CollectionInput } from "@/lib/schemas/collection";
 
@@ -340,37 +341,55 @@ export function adminInventoryLevel(row: InventoryRow, locationId: string) {
 
 // ───────────────────────── Storefront ─────────────────────────
 
-export function storefrontProductCard(card: ProductCard, currencyCode: string) {
+/**
+ * Which market answered, on the answers that are objects rather than bare lists. Prices below it
+ * are market money in `currencyCode` — the number the hosted checkout will charge — and the
+ * presentment pair is only what a browser storefront would *print* for the same buyer.
+ */
+export function storefrontMarketInfo(market: MarketPricing) {
   return {
-    id: card.id,
-    title: card.title,
-    handle: card.handle,
-    vendor: card.vendor,
-    productType: card.productType,
-    image: card.image,
-    price: card.price,
-    compareAtPrice: card.compareAtPrice,
-    priceVaries: card.priceVaries,
-    currencyCode,
-    available: card.available,
-    variantCount: card.variantCount,
-    firstVariantId: card.firstVariantId,
+    id: market.id,
+    name: market.name,
+    priceAdjustmentBps: market.priceAdjustmentBps,
+    presentmentCurrencyCode: market.displayCurrency,
+    presentmentExchangeRate: market.displayRate,
   };
 }
 
-export function storefrontProduct(product: StorefrontProduct, currencyCode: string) {
+export function storefrontProductCard(card: ProductCard, market: MarketPricing) {
+  const priced = applyMarketToCard(card, market);
   return {
-    id: product.id,
-    title: product.title,
-    handle: product.handle,
-    vendor: product.vendor,
-    productType: product.productType,
-    tags: product.tags,
-    descriptionHtml: product.descriptionHtml,
-    currencyCode,
-    options: product.options.map((o) => ({ name: o.name, values: o.values.map((v) => v.name) })),
-    media: product.media,
-    variants: product.variants.map((v) => ({
+    id: priced.id,
+    title: priced.title,
+    handle: priced.handle,
+    vendor: priced.vendor,
+    productType: priced.productType,
+    image: priced.image,
+    price: priced.price,
+    compareAtPrice: priced.compareAtPrice,
+    priceVaries: priced.priceVaries,
+    currencyCode: market.shopCurrency,
+    available: priced.available,
+    variantCount: priced.variantCount,
+    firstVariantId: priced.firstVariantId,
+  };
+}
+
+export function storefrontProduct(product: StorefrontProduct, market: MarketPricing) {
+  const priced = applyMarketToProduct(product, market);
+  return {
+    id: priced.id,
+    title: priced.title,
+    handle: priced.handle,
+    vendor: priced.vendor,
+    productType: priced.productType,
+    tags: priced.tags,
+    descriptionHtml: priced.descriptionHtml,
+    currencyCode: market.shopCurrency,
+    market: storefrontMarketInfo(market),
+    options: priced.options.map((o) => ({ name: o.name, values: o.values.map((v) => v.name) })),
+    media: priced.media,
+    variants: priced.variants.map((v) => ({
       id: v.id,
       title: v.title,
       sku: v.sku,
@@ -404,6 +423,8 @@ export function storefrontCart(cart: NonNullable<CartView>, checkoutUrl: string 
   return {
     id: cart.id,
     currencyCode: cart.currencyCode,
+    // getCart already priced every line in this market; nothing here adjusts anything twice
+    market: storefrontMarketInfo(cart.market),
     note: cart.note,
     itemCount: cart.itemCount,
     subtotal: cart.subtotal,

@@ -2,7 +2,9 @@ import "server-only";
 import { notFound, redirect } from "next/navigation";
 import { getStoreByDomain, getStoreByHandle } from "@/server/modules/stores";
 import { isLocked } from "@/server/storefront/lock";
+import { storefrontMarket } from "@/server/storefront/market";
 import { primaryRedirect } from "@/server/storefront/domains";
+import { baseMarket, type MarketPricing } from "@/lib/commerce/markets";
 
 export type StorefrontMode = "sub" | "path" | "domain";
 
@@ -14,6 +16,11 @@ export type StorefrontContext = {
   key: string;
   /** Prefix for every storefront link: "" on subdomains/custom domains, "/s/{handle}" in path mode. */
   base: string;
+  /**
+   * What this visitor's prices are adjusted by and printed in. Every money value that leaves the
+   * server toward the browser has already been through it; the client only formats.
+   */
+  market: MarketPricing;
 };
 
 export type StorefrontParams = { mode: string; key: string };
@@ -31,6 +38,7 @@ export async function resolveStorefront(params: Promise<StorefrontParams> | Stor
   const elsewhere = await primaryRedirect(ctx.store.id, { mode: ctx.mode, key: ctx.key });
   if (elsewhere) redirect(elsewhere);
   if (!opts.allowLocked && (await isLocked(ctx.store.id))) redirect(`${ctx.base}/password`);
+  ctx.market = await storefrontMarket(ctx.store.id, ctx.store.currencyCode, ctx.store.countryCode);
   return ctx;
 }
 
@@ -39,12 +47,12 @@ async function resolveStore(params: Promise<StorefrontParams> | StorefrontParams
   if (mode === "sub" || mode === "path") {
     const store = await getStoreByHandle(key);
     if (!store) notFound();
-    return { store, handle: key, key, mode, base: mode === "path" ? `/s/${key}` : "" };
+    return { store, handle: key, key, mode, base: mode === "path" ? `/s/${key}` : "", market: baseMarket(store.currencyCode) };
   }
   if (mode === "domain") {
     const hit = await getStoreByDomain(decodeURIComponent(key));
     if (!hit) notFound();
-    return { store: hit.store, handle: hit.handle, key: decodeURIComponent(key).toLowerCase(), mode, base: "" };
+    return { store: hit.store, handle: hit.handle, key: decodeURIComponent(key).toLowerCase(), mode, base: "", market: baseMarket(hit.store.currencyCode) };
   }
   notFound();
 }
