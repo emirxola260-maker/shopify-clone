@@ -166,7 +166,11 @@ export async function updateMetaobjectDefinition(storeId: string, id: string, in
       for (const entry of entries) {
         const fields = { ...((entry.fields as Record<string, string>) ?? {}) };
         let changed = false;
-        for (const f of removed) if (f.key in fields) (delete fields[f.key], (changed = true));
+        for (const f of removed)
+          if (f.key in fields) {
+            delete fields[f.key];
+            changed = true;
+          }
         if (changed) await tx.metaobject.update({ where: { id: entry.id }, data: { fields } });
       }
     }

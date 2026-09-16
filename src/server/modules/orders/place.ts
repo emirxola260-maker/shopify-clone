@@ -444,7 +444,6 @@ export async function placeOrder(tx: Tx, input: PlaceOrderInput): Promise<Placed
   // cover its share stops the order, afterwards the shortfall stays owed and is flagged
   const giftCardMessages: string[] = [];
   const giftCardCritical: string[] = [];
-  let giftCardUsed = 0;
   for (const g of giftCardPayments) {
     const spent = await spendGiftCard(tx, storeId, g.giftCardId, g.amount, { orderId, orderName: name, currencyCode: input.currencyCode, now: new Date() });
     const label = spent.lastCharacters ? `gift card ending in ${spent.lastCharacters}` : "a gift card";
@@ -454,7 +453,6 @@ export async function placeOrder(tx: Tx, input: PlaceOrderInput): Promise<Placed
       giftCardCritical.push(`The ${label} covered ${formatMoney(spent.used, input.currencyCode)} of the ${formatMoney(g.amount, input.currencyCode)} it was meant to pay (${why}); the rest is still owed`);
     }
     if (spent.used <= 0) continue;
-    giftCardUsed += spent.used;
     await tx.orderTransaction.create({
       data: { storeId, orderId, kind: "SALE", status: "SUCCESS", amount: spent.used, currencyCode: input.currencyCode, gateway: "gift_card", formattedGateway: "Gift card", accountNumber: spent.lastCharacters ? `•••• ${spent.lastCharacters}` : null, giftCardId: g.giftCardId },
     });

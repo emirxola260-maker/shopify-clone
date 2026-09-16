@@ -16,7 +16,6 @@ export const CLIENT_EVENT_TYPES = ["PAGE_VIEW", "PRODUCT_VIEW", "COLLECTION_VIEW
 export const SERVER_EVENT_TYPES = ["ADD_TO_CART", "REMOVE_FROM_CART", "CHECKOUT_STARTED", "CHECKOUT_CONTACT_INFO_SUBMITTED", "CHECKOUT_SHIPPING_INFO_SUBMITTED", "PAYMENT_INFO_SUBMITTED", "CHECKOUT_COMPLETED"] as const;
 export type ServerEventType = (typeof SERVER_EVENT_TYPES)[number];
 
-// eslint-disable-next-line no-control-regex
 const CONTROL = /[\u0000-\u001f\u007f]/g;
 
 /** Trim, drop control characters and cut to `max` characters. */

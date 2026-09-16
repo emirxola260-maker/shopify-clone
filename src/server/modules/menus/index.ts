@@ -126,12 +126,18 @@ export async function resolveMenu(storeId: string, handle: string): Promise<Reso
   const menu = await db.menu.findFirst({ where: { storeId, handle }, include: { items: true } });
   if (!menu) return [];
   const ids = (type: string) => menu.items.filter((i) => i.type === type && i.resourceId).map((i) => i.resourceId!);
-  const [products, collections] = await Promise.all([
+  const [products, collections, pages, blogs, articles] = await Promise.all([
     db.product.findMany({ where: { storeId, id: { in: ids("PRODUCT") } }, select: { id: true, handle: true } }),
     db.collection.findMany({ where: { storeId, id: { in: ids("COLLECTION") } }, select: { id: true, handle: true } }),
+    db.page.findMany({ where: { storeId, id: { in: ids("PAGE") } }, select: { id: true, handle: true } }),
+    db.blog.findMany({ where: { storeId, id: { in: ids("BLOG") } }, select: { id: true, handle: true } }),
+    db.article.findMany({ where: { storeId, id: { in: ids("ARTICLE") } }, select: { id: true, handle: true, blog: { select: { handle: true } } } }),
   ]);
   const productHandle = new Map(products.map((p) => [p.id, p.handle]));
   const collectionHandle = new Map(collections.map((c) => [c.id, c.handle]));
+  const pageHandle = new Map(pages.map((p) => [p.id, p.handle]));
+  const blogHandle = new Map(blogs.map((b) => [b.id, b.handle]));
+  const articlePath = new Map(articles.map((a) => [a.id, `/blogs/${a.blog.handle}/${a.handle}`]));
   const urlFor = (r: ItemRow): string => {
     switch (r.type) {
       case "FRONTPAGE":
@@ -151,9 +157,11 @@ export async function resolveMenu(storeId: string, handle: string): Promise<Reso
       case "CUSTOMER_ACCOUNT_PAGE":
         return "/account";
       case "PAGE":
+        return r.resourceId && pageHandle.get(r.resourceId) ? `/pages/${pageHandle.get(r.resourceId)}` : (r.url ?? "/");
       case "BLOG":
+        return r.resourceId && blogHandle.get(r.resourceId) ? `/blogs/${blogHandle.get(r.resourceId)}` : (r.url ?? "/");
       case "ARTICLE":
-        return r.url ?? "/";
+        return r.resourceId && articlePath.get(r.resourceId) ? articlePath.get(r.resourceId)! : (r.url ?? "/");
       default:
         return r.url || "/";
     }

@@ -80,11 +80,21 @@ model Store {
   abandonedCheckoutDelayMinutes Int                         @default(600)
   checkoutSettings              Json                        @default("{}")
   giftCardsEnabled              Boolean                     @default(true)
+  /// homepage title and description used when a page has none of its own
+  seoTitle                      String?
+  seoDescription                String?
+  socialImageFileId             String?
+  socialImage                   MediaFile?                  @relation("StoreSocialImage", fields: [socialImageFileId], references: [id], onDelete: SetNull)
   setupRequired                 Boolean                     @default(true)
   createdAt                     DateTime                    @default(now())
   updatedAt                     DateTime                    @updatedAt
 
   staffProfiles StaffMemberProfile[]
+  pages         Page[]
+  blogs         Blog[]
+  articles      Article[]
+  comments      Comment[]
+  urlRedirects  UrlRedirect[]
   domains       Domain[]
   locations     Location[]
   mediaFiles    MediaFile[]
@@ -288,6 +298,8 @@ model MediaFile {
   productMedia        ProductMedia[]
   optionValueSwatches ProductOptionValue[]
   collections         Collection[]
+  articles            Article[]
+  socialImageOf       Store[]              @relation("StoreSocialImage")
 
   @@index([storeId, createdAt(sort: Desc)])
   @@index([storeId, mediaContentType])
@@ -846,6 +858,121 @@ model ShopPolicy {
 
   @@unique([storeId, type])
 }
+enum CommentPolicy {
+  AUTO_PUBLISHED
+  CLOSED
+  MODERATED
+}
+
+enum CommentStatus {
+  PENDING
+  PUBLISHED
+  REMOVED
+  SPAM
+  UNAPPROVED
+}
+
+model Page {
+  id             String    @id @default(uuid(7))
+  storeId        String
+  store          Store     @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  title          String
+  handle         String
+  body           String    @default("")
+  isPublished    Boolean   @default(true)
+  publishedAt    DateTime?
+  templateSuffix String?
+  seoTitle       String?
+  seoDescription String?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  @@unique([storeId, handle])
+  @@index([storeId, updatedAt(sort: Desc)])
+}
+
+model Blog {
+  id             String        @id @default(uuid(7))
+  storeId        String
+  store          Store         @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  title          String
+  handle         String
+  commentPolicy  CommentPolicy @default(CLOSED)
+  templateSuffix String?
+  seoTitle       String?
+  seoDescription String?
+  createdAt      DateTime      @default(now())
+  updatedAt      DateTime      @updatedAt
+  articles       Article[]
+
+  @@unique([storeId, handle])
+}
+
+model Article {
+  id             String     @id @default(uuid(7))
+  storeId        String
+  store          Store      @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  blogId         String
+  blog           Blog       @relation(fields: [blogId], references: [id], onDelete: Cascade)
+  title          String
+  handle         String
+  body           String     @default("")
+  summary        String?
+  authorName     String
+  authorUserId   String?
+  imageFileId    String?
+  image          MediaFile? @relation(fields: [imageFileId], references: [id], onDelete: SetNull)
+  isPublished    Boolean    @default(false)
+  publishedAt    DateTime?
+  tags           String[]   @default([])
+  templateSuffix String?
+  seoTitle       String?
+  seoDescription String?
+  createdAt      DateTime   @default(now())
+  updatedAt      DateTime   @updatedAt
+  comments       Comment[]
+
+  @@unique([blogId, handle])
+  @@index([storeId, publishedAt(sort: Desc)])
+  @@index([tags], type: Gin)
+}
+
+model Comment {
+  id          String        @id @default(uuid(7))
+  storeId     String
+  store       Store         @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  articleId   String
+  article     Article       @relation(fields: [articleId], references: [id], onDelete: Cascade)
+  authorName  String
+  authorEmail String
+  body        String
+  bodyHtml    String
+  status      CommentStatus @default(PENDING)
+  ip          String?
+  userAgent   String?
+  publishedAt DateTime?
+  createdAt   DateTime      @default(now())
+  updatedAt   DateTime      @updatedAt
+
+  @@index([articleId, status, createdAt])
+  @@index([storeId, status, createdAt(sort: Desc)])
+}
+
+model UrlRedirect {
+  id        String   @id @default(uuid(7))
+  storeId   String
+  store     Store    @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  /// the old path, always starting with "/" and stored lower case
+  path      String
+  /// where it goes: a path on this store or an absolute URL
+  target    String
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([storeId, path])
+  @@index([storeId, createdAt(sort: Desc)])
+}
+
 
 // ───────────────────────── Theme (JSON sections) ─────────────────────────
 
@@ -885,6 +1012,9 @@ model Theme {
   themeKey         String
   themeVersion     String
   settingsData     Json      @default("{}")
+  /// unsaved theme settings of the editor; null when there are none
+  draftSettings    Json?
+  draftUpdatedAt   DateTime?
   customCss        String?
   processing       Boolean   @default(false)
   processingFailed Boolean   @default(false)
@@ -907,6 +1037,8 @@ model ThemeTemplate {
   suffix       String            @default("")
   name         String?
   sectionsJson Json
+  /// the editor's unsaved version of sectionsJson; null when there is none
+  draftJson    Json?
   createdAt    DateTime          @default(now())
   updatedAt    DateTime          @updatedAt
 
@@ -922,6 +1054,8 @@ model ThemeSectionGroup {
   theme     Theme    @relation(fields: [themeId], references: [id], onDelete: Cascade)
   name      String
   json      Json
+  /// the editor's unsaved version of json; null when there is none
+  draftJson Json?
   updatedAt DateTime @updatedAt
 
   @@unique([themeId, name])

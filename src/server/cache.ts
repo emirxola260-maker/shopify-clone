@@ -11,6 +11,9 @@ export const tags = {
   menus: (storeId: string) => `store:${storeId}:menus`,
   theme: (storeId: string) => `store:${storeId}:theme`,
   policies: (storeId: string) => `store:${storeId}:policies`,
+  pages: (storeId: string) => `store:${storeId}:pages`,
+  blogs: (storeId: string) => `store:${storeId}:blogs`,
+  redirects: (storeId: string) => `store:${storeId}:redirects`,
 };
 
 /**

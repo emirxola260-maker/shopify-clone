@@ -1,5 +1,5 @@
 import type { Metadata } from "next";
-import { notFound } from "next/navigation";
+import { redirectOrNotFound } from "@/server/storefront/redirects";
 import { resolveStorefront } from "@/server/storefront/context";
 import { defaultSortFor, getCollectionByHandle, SORT_OPTIONS, type ProductFilters, type SortKey } from "@/server/storefront/queries";
 import { RenderTemplate } from "@/storefront/render";
@@ -21,7 +21,7 @@ export default suspended(async function CollectionPage({ params, searchParams }:
   const sp = await searchParams;
   const sf = await resolveStorefront(params);
   const collection = await getCollectionByHandle(sf.store.id, handle);
-  if (!collection) notFound();
+  if (!collection) return redirectOrNotFound(sf.store.id, sf.base, `/collections/${handle}`);
 
   const requested = one(sp.sort);
   const sort = (SORT_OPTIONS.some((o) => o.value === requested) ? requested : defaultSortFor(collection.sortOrder)) as SortKey;

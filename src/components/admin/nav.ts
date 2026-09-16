@@ -82,6 +82,7 @@ export const salesChannels: NavItem[] = [
       { label: "Blog posts", href: "/online-store/blogs" },
       { label: "Pages", href: "/online-store/pages" },
       { label: "Navigation", href: "/online-store/navigation" },
+      { label: "URL redirects", href: "/online-store/redirects" },
       { label: "Preferences", href: "/online-store/preferences" },
     ],
   },

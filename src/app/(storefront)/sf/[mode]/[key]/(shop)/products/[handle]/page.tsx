@@ -1,5 +1,5 @@
 import type { Metadata } from "next";
-import { notFound } from "next/navigation";
+import { redirectOrNotFound } from "@/server/storefront/redirects";
 import { resolveStorefront } from "@/server/storefront/context";
 import { getProductByHandle } from "@/server/storefront/queries";
 import { stripHtml } from "@/server/sanitize";
@@ -24,7 +24,7 @@ export default suspended(async function ProductPage({ params }: PageProps<"/sf/[
   const { handle } = await params;
   const sf = await resolveStorefront(params);
   const product = await getProductByHandle(sf.store.id, handle);
-  if (!product) notFound();
+  if (!product) return redirectOrNotFound(sf.store.id, sf.base, `/products/${handle}`);
   const cheapest = [...product.variants].sort((a, b) => a.price - b.price)[0];
   const jsonLd = {
     "@context": "https://schema.org",

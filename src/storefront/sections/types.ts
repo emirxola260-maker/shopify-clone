@@ -1,6 +1,6 @@
 import type { StorefrontContext } from "@/server/storefront/context";
 import type { PublishedTheme } from "@/server/modules/theme";
-import type { StorefrontProduct, ProductFilters, SortKey } from "@/server/storefront/queries";
+import type { StorefrontProduct, ProductFilters, SortKey, StorefrontArticleCard } from "@/server/storefront/queries";
 import type { SectionData, SectionSchema } from "@/storefront/theme/types";
 import type { CardOptions } from "@/storefront/components/product-card";
 
@@ -16,6 +16,29 @@ export type RenderContext = {
     listing?: { sort: SortKey; page: number; filters: ProductFilters };
     search?: { q: string; page: number };
     html?: { title: string; body: string };
+    blog?: {
+      blog: { id: string; title: string; handle: string };
+      articles: StorefrontArticleCard[];
+      total: number;
+      page: number;
+      pageSize: number;
+      tag: string | null;
+    };
+    article?: {
+      article: {
+        title: string;
+        handle: string;
+        body: string;
+        summary: string | null;
+        authorName: string;
+        publishedAt: Date | null;
+        tags: string[];
+        imageUrl: string | null;
+        imageAlt: string | null;
+        blog: { id: string; title: string; handle: string };
+      };
+      more: StorefrontArticleCard[];
+    };
   };
 };
 

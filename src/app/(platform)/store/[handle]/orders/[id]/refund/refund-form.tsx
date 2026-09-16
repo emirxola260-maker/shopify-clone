@@ -242,6 +242,7 @@ export function RefundForm({ handle, data }: { handle: string; data: RefundPageD
                   return (
                     <li key={line.id} aria-label={line.name} className="flex gap-3 border-t border-[var(--p-border)] py-3 first:border-t-0 first:pt-1 last:pb-0">
                       <span className="grid size-10 shrink-0 place-items-center overflow-hidden rounded-lg border border-[var(--p-border)] bg-[var(--p-surface-secondary)]">
+                        {/* eslint-disable-next-line @next/next/no-img-element */}
                         {line.imageUrl ? <img src={line.imageUrl} alt="" className="h-full w-full object-cover" /> : <ImageIcon className="size-4 text-[var(--p-text-subdued)]" aria-hidden />}
                       </span>
                       <div className="min-w-0 flex-1 space-y-2">

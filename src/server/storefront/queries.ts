@@ -360,13 +360,115 @@ export async function listPolicies(storeId: string) {
   return db.shopPolicy.findMany({ where: { storeId, body: { not: "" } }, select: { title: true, type: true }, orderBy: { type: "asc" } });
 }
 
+// ───────────────────────── pages, blogs and blog posts ─────────────────────────
+
+/** A published page of this store, or null. Drafts are only visible in the admin. */
+export async function getStorefrontPage(storeId: string, handle: string) {
+  "use cache";
+  cacheLife("hours");
+  cacheTag(tags.pages(storeId));
+  return db.page.findFirst({ where: { storeId, handle, isPublished: true }, select: { id: true, title: true, body: true, handle: true, seoTitle: true, seoDescription: true, templateSuffix: true, updatedAt: true } });
+}
+
+export type StorefrontArticleCard = {
+  title: string;
+  handle: string;
+  summary: string | null;
+  imageUrl: string | null;
+  imageAlt: string | null;
+  authorName: string;
+  publishedAt: Date | null;
+  tags: string[];
+};
+
+/** A blog with a page of its published posts, newest first. */
+export async function getStorefrontBlog(storeId: string, handle: string, opts: { page?: number; tag?: string | null; pageSize?: number } = {}) {
+  "use cache";
+  cacheLife("hours");
+  cacheTag(tags.blogs(storeId));
+  const blog = await db.blog.findFirst({ where: { storeId, handle }, select: { id: true, title: true, handle: true, seoTitle: true, seoDescription: true, templateSuffix: true } });
+  if (!blog) return null;
+  const pageSize = Math.min(Math.max(opts.pageSize ?? 12, 1), 50);
+  const page = Math.max(opts.page ?? 1, 1);
+  const where = { blogId: blog.id, isPublished: true, ...(opts.tag ? { tags: { has: opts.tag } } : {}) };
+  const [total, rows] = await Promise.all([
+    db.article.count({ where }),
+    db.article.findMany({
+      where,
+      orderBy: [{ publishedAt: "desc" }, { createdAt: "desc" }],
+      skip: (page - 1) * pageSize,
+      take: pageSize,
+      select: { title: true, handle: true, summary: true, authorName: true, publishedAt: true, tags: true, image: { select: { url: true, alt: true } } },
+    }),
+  ]);
+  const articles: StorefrontArticleCard[] = rows.map((a) => ({
+    title: a.title,
+    handle: a.handle,
+    summary: a.summary,
+    imageUrl: a.image?.url ?? null,
+    imageAlt: a.image?.alt ?? null,
+    authorName: a.authorName,
+    publishedAt: a.publishedAt,
+    tags: a.tags,
+  }));
+  return { blog, articles, total, page, pageSize };
+}
+
+/** One published post of a blog, with the posts around it for "read next". */
+export async function getStorefrontArticle(storeId: string, blogHandle: string, articleHandle: string) {
+  "use cache";
+  cacheLife("hours");
+  cacheTag(tags.blogs(storeId));
+  const article = await db.article.findFirst({
+    where: { storeId, handle: articleHandle, isPublished: true, blog: { handle: blogHandle } },
+    select: {
+      id: true,
+      title: true,
+      handle: true,
+      body: true,
+      summary: true,
+      authorName: true,
+      publishedAt: true,
+      tags: true,
+      seoTitle: true,
+      seoDescription: true,
+      templateSuffix: true,
+      image: { select: { url: true, alt: true } },
+      blog: { select: { id: true, title: true, handle: true } },
+    },
+  });
+  if (!article) return null;
+  const more = await db.article.findMany({
+    where: { blogId: article.blog.id, isPublished: true, id: { not: article.id } },
+    orderBy: [{ publishedAt: "desc" }, { createdAt: "desc" }],
+    take: 3,
+    select: { title: true, handle: true, summary: true, authorName: true, publishedAt: true, tags: true, image: { select: { url: true, alt: true } } },
+  });
+  return {
+    article,
+    more: more.map((a) => ({ title: a.title, handle: a.handle, summary: a.summary, imageUrl: a.image?.url ?? null, imageAlt: a.image?.alt ?? null, authorName: a.authorName, publishedAt: a.publishedAt, tags: a.tags })),
+  };
+}
+
+/** Where a path should redirect to, or null. Paths are stored lower case without a query. */
+export async function getRedirect(storeId: string, path: string) {
+  "use cache";
+  cacheLife("hours");
+  cacheTag(tags.redirects(storeId));
+  const row = await db.urlRedirect.findFirst({ where: { storeId, path: path.toLowerCase() }, select: { target: true } });
+  return row?.target ?? null;
+}
+
 export async function getSitemapEntries(storeId: string) {
   "use cache";
   cacheLife("hours");
-  cacheTag(tags.products(storeId), tags.collections(storeId));
-  const [products, collections] = await Promise.all([
+  cacheTag(tags.products(storeId), tags.collections(storeId), tags.pages(storeId), tags.blogs(storeId));
+  const [products, collections, pages, blogs, articles] = await Promise.all([
     db.product.findMany({ where: { storeId, ...visible }, select: { handle: true, updatedAt: true } }),
     db.collection.findMany({ where: { storeId, publishedAt: { not: null } }, select: { handle: true, updatedAt: true } }),
+    db.page.findMany({ where: { storeId, isPublished: true }, select: { handle: true, updatedAt: true } }),
+    db.blog.findMany({ where: { storeId }, select: { handle: true, updatedAt: true } }),
+    db.article.findMany({ where: { storeId, isPublished: true }, select: { handle: true, updatedAt: true, blog: { select: { handle: true } } } }),
   ]);
-  return { products, collections };
+  return { products, collections, pages, blogs, articles: articles.map((a) => ({ handle: `${a.blog.handle}/${a.handle}`, updatedAt: a.updatedAt })) };
 }
