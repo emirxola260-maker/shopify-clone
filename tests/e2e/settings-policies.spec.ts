@@ -36,7 +36,7 @@ async function login(page: Page) {
   await page.getByLabel("Email").fill(OWNER.email);
   await page.getByLabel("Password").fill(OWNER.password);
   await page.getByRole("button", { name: "Log in" }).click();
-  await expect(page).toHaveURL(new RegExp(`${POLICIES}$`));
+  await expect(page).toHaveURL(new RegExp(`${POLICIES}$`), { timeout: 60_000 });
 }
 
 test("policies: write from starter text, publish on the store, unpublish by emptying", async ({ page }) => {

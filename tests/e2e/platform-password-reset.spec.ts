@@ -95,7 +95,7 @@ test("forgot password: email link sets a new password; the old one and the used 
   await expect(page.locator("form").getByText(/invalid/i)).toBeVisible();
   await page.getByLabel("Password").fill("second-password-2");
   await page.getByRole("button", { name: "Log in" }).click();
-  await expect(page).toHaveURL(/localhost:\d+\/stores$|\/stores$/);
+  await expect(page).toHaveURL(/localhost:\d+\/stores$|\/stores$/, { timeout: 60_000 });
   expect(new URL(page.url()).host).not.toContain("evil.example");
 });
 

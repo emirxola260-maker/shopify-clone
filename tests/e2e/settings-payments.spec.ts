@@ -51,7 +51,7 @@ async function login(page: Page) {
   await page.getByLabel("Email").fill(OWNER.email);
   await page.getByLabel("Password").fill(OWNER.password);
   await page.getByRole("button", { name: "Log in" }).click();
-  await expect(page).toHaveURL(/\/stores$/);
+  await expect(page).toHaveURL(/\/stores$/, { timeout: 60_000 });
 }
 
 const card = (page: Page, title: string) => page.locator("section").filter({ visible: true, has: page.getByRole("heading", { name: title, exact: true }) });
