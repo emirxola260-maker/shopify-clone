@@ -7,6 +7,7 @@ import { StatusBadge } from "@/components/admin/fields";
 import { Button } from "@/components/ui/button";
 import { suspended } from "@/components/suspended";
 import { storefrontUrl } from "@/lib/hosts";
+import { shortDateLabel } from "@/lib/dates";
 
 export const metadata = { title: "Themes" };
 
@@ -15,6 +16,7 @@ export default suspended(async function ThemesPage({ params }: PageProps<"/store
   const { store } = await requireStoreOrRedirect(handle, { content: ["read"] });
   const themes = await db.theme.findMany({ where: { storeId: store.id }, orderBy: [{ role: "asc" }, { updatedAt: "desc" }] });
   const live = themes.find((t) => t.role === "MAIN");
+  const draftSince = live?.draftUpdatedAt ?? null;
   return (
     <AdminPage
       title="Themes"
@@ -38,8 +40,14 @@ export default suspended(async function ThemesPage({ params }: PageProps<"/store
                   {live.name} <StatusBadge tone="success">Current theme</StatusBadge>
                 </p>
                 <p className="mt-1 text-[13px] text-[var(--p-text-subdued)]">
-                  Version {live.themeVersion} · Last saved {live.updatedAt.toLocaleString()}
+                  Version {live.themeVersion} · Last published {shortDateLabel(live.updatedAt, store.ianaTimezone)}
                 </p>
+                {draftSince && (
+                  <p className="mt-2 text-[13px]">
+                    <StatusBadge tone="warning">Unpublished changes</StatusBadge>{" "}
+                    <span className="text-[var(--p-text-subdued)]">saved {shortDateLabel(draftSince, store.ianaTimezone)}</span>
+                  </p>
+                )}
               </div>
               <div className="flex gap-2">
                 <Button asChild>
@@ -50,7 +58,6 @@ export default suspended(async function ThemesPage({ params }: PageProps<"/store
           </div>
         </Card>
       )}
-      <p className="mt-4 text-[13px] text-[var(--p-text-subdued)]">The drag-and-drop section editor with live preview arrives in Phase 4. Global theme settings are editable now.</p>
     </AdminPage>
   );
 });
