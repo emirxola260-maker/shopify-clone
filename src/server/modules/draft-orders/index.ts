@@ -627,6 +627,8 @@ function buildPlaceOrderInput(draft: DraftRow, ctx: DraftTaxContext, holdUnpaid:
         inventoryItemId: v?.inventoryItemId ?? null,
         tracked: v?.inventoryItem.tracked ?? false,
         inventoryPolicy: v?.inventoryPolicy ?? "CONTINUE",
+        // a gift card bought through a draft is issued like one bought at checkout, once paid
+        isGiftCard: v?.product.isGiftCard ?? false,
       };
     }),
     applications,

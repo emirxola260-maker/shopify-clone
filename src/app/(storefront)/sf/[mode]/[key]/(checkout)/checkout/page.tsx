@@ -1,8 +1,9 @@
 import Link from "next/link";
 import { cookies } from "next/headers";
+import { redirect } from "next/navigation";
 import { resolveStorefront } from "@/server/storefront/context";
 import { getCheckoutView, startCheckout, syncCheckoutCustomer } from "@/server/modules/checkout";
-import { getStorefrontCustomer } from "@/server/modules/customer-accounts";
+import { getCustomerAccountsSetting, getStorefrontCustomer } from "@/server/modules/customer-accounts";
 import { suspended } from "@/components/suspended";
 import { CheckoutPage } from "@/storefront/checkout/checkout-page";
 
@@ -12,9 +13,12 @@ export default suspended(async function CheckoutRoute({ params }: PageProps<"/sf
   const sf = await resolveStorefront(params);
   const cartId = (await cookies()).get(`cart_${sf.store.id}`)?.value ?? null;
   if (cartId) {
-    await startCheckout(sf.store.id, cartId);
     // the customer comes from the session on the store's own host, never from the client
-    await syncCheckoutCustomer(sf.store.id, cartId, await getStorefrontCustomer(sf.store.id));
+    const customer = await getStorefrontCustomer(sf.store.id);
+    // "Accounts are required": log in with a code first, then come back here
+    if (!customer && (await getCustomerAccountsSetting(sf.store.id)) === "REQUIRED") redirect(`${sf.base}/account/login?next=${encodeURIComponent(`${sf.base}/checkout`)}`);
+    await startCheckout(sf.store.id, cartId);
+    await syncCheckoutCustomer(sf.store.id, cartId, customer);
   }
   const view = cartId ? await getCheckoutView(sf.store.id, cartId) : null;
   if (!view || view.lines.length === 0) {

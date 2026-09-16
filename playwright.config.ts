@@ -22,10 +22,13 @@ export default defineConfig({
     trace: "retain-on-failure",
   },
   projects: [
-    { name: "chrome", use: { ...devices["Desktop Chrome"], channel: "chrome" }, testIgnore: /settings-.*\.spec\.ts/ },
+    { name: "chrome", use: { ...devices["Desktop Chrome"], channel: "chrome" }, testIgnore: /(settings|exclusive)-.*\.spec\.ts/ },
     // settings specs change store-wide settings of the shared demo store (required checkout fields,
     // marketing sign-up, tax rates…): they run after the specs that buy from it, never alongside them
     { name: "chrome-settings", use: { ...devices["Desktop Chrome"], channel: "chrome" }, testMatch: /settings-.*\.spec\.ts/, dependencies: ["chrome"] },
+    // settings that stop every other suite from working while they are on (e.g. accounts required
+    // to check out) are tested last, one file at a time
+    { name: "chrome-exclusive", use: { ...devices["Desktop Chrome"], channel: "chrome" }, testMatch: /exclusive-.*\.spec\.ts/, dependencies: ["chrome-settings"], fullyParallel: false },
   ],
   webServer: {
     command: "pnpm dev",
