@@ -16,6 +16,7 @@ const CUSTOM_DATA = "/store/demo/settings/custom-data";
 const run = Date.now().toString(36);
 const CARE_KEY = `e2e-care-${run}`;
 const WARRANTY_KEY = `e2e-warranty-${run}`;
+const META_TYPE = `e2e-size-chart-${run}`;
 
 test.describe.configure({ mode: "serial" });
 
@@ -26,6 +27,7 @@ function sql(query: string) {
 test.afterAll(() => {
   sql(`delete from "Metafield" where key in ('${CARE_KEY}', '${WARRANTY_KEY}')`);
   sql(`delete from "MetafieldDefinition" where key in ('${CARE_KEY}', '${WARRANTY_KEY}')`);
+  sql(`delete from "MetaobjectDefinition" where type = '${META_TYPE}'`);
 });
 
 async function login(page: Page) {
@@ -117,4 +119,50 @@ test("custom data: a storefront-only field can be hidden from themes", async ({ 
   await page.goto(`/store/demo/products/${productId}`);
   await expect(page.locator("section").filter({ has: page.getByRole("heading", { name: "Custom data" }) }).getByRole("textbox", { name: "Care guide" })).toHaveValue(/Rinse by hand/);
   expect(storefrontUrl("demo")).toContain("demo.");
+});
+
+test("custom data: define a metaobject and add an entry", async ({ page }) => {
+  test.setTimeout(120_000);
+  await login(page);
+  await page.getByRole("main").getByRole("link", { name: /^Metaobjects/ }).click();
+  await expect(page).toHaveURL(new RegExp(`${CUSTOM_DATA}/metaobjects$`));
+  await page.getByRole("link", { name: "Add definition" }).first().click();
+
+  await page.getByRole("textbox", { name: "Name", exact: true }).fill("E2E size chart");
+  await expect(page.getByRole("textbox", { name: "Type", exact: true })).toHaveValue("e2e-size-chart");
+  await page.getByRole("textbox", { name: "Type", exact: true }).fill(META_TYPE);
+  await page.getByRole("textbox", { name: "Field 1 name" }).fill("Label");
+  await page.getByRole("button", { name: "Add field" }).click();
+  await page.getByRole("textbox", { name: "Field 2 name" }).fill("Chest in cm");
+  await page.getByLabel("Field 2 type").selectOption("number_integer");
+  await page.getByRole("button", { name: "Save" }).last().click();
+  await expect(page.getByText("Definition created")).toBeVisible();
+
+  // an entry of that type, under Content
+  await page.goto("/store/demo/content/metaobjects");
+  await page.getByRole("link", { name: /E2E size chart/ }).click();
+  await page.getByRole("link", { name: "Add entry" }).first().click();
+  await page.getByRole("textbox", { name: "Label" }).fill("Medium");
+  await page.getByRole("textbox", { name: "Chest in cm" }).fill("not a number");
+  await page.getByRole("button", { name: "Save" }).last().click();
+  await expect(page.getByRole("main").getByText(/whole number|Enter a number/i)).toBeVisible();
+  await page.getByRole("textbox", { name: "Chest in cm" }).fill("102");
+  await page.getByRole("button", { name: "Save" }).last().click();
+  await expect(page.getByText("Entry created")).toBeVisible();
+
+  // it shows up in the list with its fields, then is deleted with its definition
+  await page.goto("/store/demo/content/metaobjects");
+  await page.getByRole("link", { name: /E2E size chart/ }).click();
+  const row = page.getByRole("table", { name: /entries/ }).getByRole("row").filter({ hasText: "Medium" });
+  await expect(row).toContainText("102");
+  expect(sql(`select "displayName" from "Metaobject" m join "MetaobjectDefinition" d on d.id = m."definitionId" where d.type = '${META_TYPE}'`)).toBe("Medium");
+
+  await page.goto(`${CUSTOM_DATA}/metaobjects`);
+  await page.getByRole("link", { name: /E2E size chart/ }).click();
+  await page.getByRole("button", { name: "Delete definition" }).click();
+  const confirm = page.getByRole("alertdialog");
+  await expect(confirm).toContainText("1 entry");
+  await confirm.getByRole("button", { name: "Delete" }).click();
+  await expect(page).toHaveURL(new RegExp(`${CUSTOM_DATA}/metaobjects$`));
+  expect(sql(`select count(*) from "MetaobjectDefinition" where type = '${META_TYPE}'`)).toBe("0");
 });

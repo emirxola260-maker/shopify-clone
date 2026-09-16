@@ -1,5 +1,5 @@
 import Link from "next/link";
-import { ChevronRight, Database } from "lucide-react";
+import { Boxes, ChevronRight, Database } from "lucide-react";
 import { requireStoreOrRedirect } from "@/server/session";
 import { definitionCounts } from "@/server/modules/metafields/definitions";
 import { OWNERS } from "@/lib/metafields/owners";
@@ -17,6 +17,7 @@ export default suspended(async function CustomDataPage({ params }: PageProps<"/s
 
   return (
     <AdminPage title="Custom data" subtitle="Add your own fields to the things your store already has, then fill them in on each product, customer or order.">
+      <div className="space-y-4">
       <Card padded={false}>
         <ul className="divide-y divide-[var(--p-border)]">
           {OWNERS.map((owner) => {
@@ -54,6 +55,24 @@ export default suspended(async function CustomDataPage({ params }: PageProps<"/s
           })}
         </ul>
       </Card>
+
+      <Card padded={false}>
+        <ul className="divide-y divide-[var(--p-border)]">
+          <li>
+            <Link href={`${base}/metaobjects`} className="flex items-center justify-between gap-3 px-4 py-3 hover:bg-[var(--p-surface-hover)]">
+              <span className="flex min-w-0 items-center gap-3">
+                <Boxes className="size-4 shrink-0 text-[var(--p-text-subdued)]" aria-hidden />
+                <span className="min-w-0">
+                  <span className="block text-[13px] font-medium">Metaobjects</span>
+                  <span className="block text-xs text-[var(--p-text-subdued)]">Your own kinds of content, with their own fields and entries</span>
+                </span>
+              </span>
+              <ChevronRight className="size-4 shrink-0 text-[var(--p-text-subdued)]" aria-hidden />
+            </Link>
+          </li>
+        </ul>
+      </Card>
+      </div>
     </AdminPage>
   );
 });
