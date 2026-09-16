@@ -34,6 +34,7 @@ export const adminNav: NavItem[] = [
     resource: "orders",
     children: [
       { label: "Drafts", href: "/orders/drafts" },
+      { label: "Returns", href: "/orders/returns" },
       { label: "Abandoned checkouts", href: "/orders/abandoned" },
     ],
   },
@@ -112,6 +113,8 @@ export const settingsSections: SettingsSection[] = [
   { label: "Markets", href: "/markets", resource: "settings" },
   { label: "Domains", href: "/domains", resource: "settings" },
   { label: "Notifications", href: "/notifications", resource: "settings" },
+  { label: "Webhooks", href: "/webhooks", resource: "settings" },
+  { label: "Apps and API", href: "/apps", resource: "settings" },
   { label: "Custom data", href: "/custom-data", resource: "settings" },
   { label: "Languages", href: "/languages", resource: "settings" },
   { label: "Policies", href: "/policies", resource: "settings" },

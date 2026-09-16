@@ -64,9 +64,25 @@ export function subjectPath(type: EventSubjectType, id: string, action: string):
     case "LOCATION":
       return `/settings/locations/${enc}`;
     case "STORE":
-      return action.startsWith("staff") || action.startsWith("role") ? "/settings/users" : "/settings";
+      return STORE_ACTION_PATHS.find(([prefix]) => action.startsWith(prefix))?.[1] ?? "/settings";
   }
 }
+
+/** Where a store-level action was taken, by the prefix its `Event.action` carries. */
+const STORE_ACTION_PATHS: readonly [prefix: string, path: string][] = [
+  ["staff", "/settings/users"],
+  ["role", "/settings/users"],
+  ["webhook", "/settings/webhooks"],
+  ["token", "/settings/apps"],
+  ["market", "/settings/markets"],
+  ["domain", "/settings/domains"],
+  ["storefront_", "/online-store/preferences"],
+  ["theme", "/online-store/themes"],
+  ["page_", "/online-store/pages"],
+  ["blog_", "/online-store/blogs"],
+  ["article_", "/online-store/blogs"],
+  ["redirect", "/online-store/redirects"],
+];
 
 const DAY_MS = 86_400_000;
 

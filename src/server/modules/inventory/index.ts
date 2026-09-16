@@ -2,6 +2,8 @@ import "server-only";
 import { randomUUID } from "node:crypto";
 import type { Prisma } from "@/generated/prisma/client";
 import { db } from "@/server/db";
+import { UserError } from "@/lib/action";
+import { invalidate, tags } from "@/server/cache";
 
 type Tx = Prisma.TransactionClient;
 
@@ -106,6 +108,22 @@ export async function setAvailable(
     reason: input.reason ?? "CORRECTION",
     userId: input.userId,
   });
+}
+
+/**
+ * The admin edit, the Admin API and the returns receipt all set "available" through this: it checks
+ * both rows belong to the store, records the difference, and expires the product caches. Callers that
+ * run inside a request kick the job queue afterwards.
+ */
+export async function setInventoryAvailable(storeId: string, input: { inventoryItemId: string; locationId: string; available: number; reason?: InventoryReason; userId?: string | null }) {
+  const [item, location] = await Promise.all([
+    db.inventoryItem.findFirst({ where: { id: input.inventoryItemId, storeId }, select: { id: true, variant: { select: { productId: true } } } }),
+    db.location.findFirst({ where: { id: input.locationId, storeId }, select: { id: true } }),
+  ]);
+  if (!item || !location) throw new UserError("Inventory item not found");
+  await db.$transaction((tx) => setAvailable(tx, { storeId, inventoryItemId: item.id, locationId: location.id, available: input.available, reason: input.reason ?? "CORRECTION", userId: input.userId }));
+  invalidate(tags.products(storeId), ...(item.variant ? [tags.product(item.variant.productId)] : []));
+  return { productId: item.variant?.productId ?? null };
 }
 
 export async function listLocations(storeId: string, opts: { activeOnly?: boolean } = {}) {

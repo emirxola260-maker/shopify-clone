@@ -1,3 +1,4 @@
+import { UserError } from "@/lib/action";
 import "server-only";
 import { randomBytes } from "node:crypto";
 import * as z from "zod";
@@ -108,6 +109,17 @@ export async function findOrCreateCustomer(
   return tx.customer.create({
     data: { storeId, email, firstName: input.firstName ?? null, lastName: input.lastName ?? null, userId: input.userId ?? null, ...marketing },
   });
+}
+
+// ───────────── locking ─────────────
+
+/** Transaction limits shared by every order mutation (payments, fulfillments, refunds, returns, edits). */
+export const TX_OPTIONS = { timeout: 60_000, maxWait: 10_000 };
+
+/** Lock the order row for the rest of the transaction, so concurrent operations on one order serialize. */
+export async function lockOrder(tx: Tx, storeId: string, orderId: string) {
+  const rows = await tx.$queryRaw<{ id: string }[]>`SELECT "id" FROM "Order" WHERE "id" = ${orderId} AND "storeId" = ${storeId} FOR UPDATE`;
+  if (!rows[0]) throw new UserError("Order not found");
 }
 
 // ───────────── timeline ─────────────

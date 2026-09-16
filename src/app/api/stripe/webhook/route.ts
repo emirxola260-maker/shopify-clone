@@ -1,6 +1,7 @@
 import { db } from "@/server/db";
 import { constructWebhookEvent, stripeConfigured } from "@/server/payments/stripe";
 import { handleStripeEvent } from "@/server/modules/checkout";
+import { kickJobs } from "@/server/jobs/kick";
 
 /**
  * Stripe webhook endpoint (docs/PLAN.md Appendix C). Verifies the signature, records every event
@@ -38,6 +39,8 @@ export async function POST(request: Request) {
       where: { id: event.id },
       data: { status: outcome.status, processedAt: new Date(), orderId: outcome.orderId ?? null, attempts: { increment: 1 }, error: outcome.note ?? null },
     });
+    // what this event queued (confirmation emails, gift cards, webhooks) goes out now, not at the next cron
+    kickJobs();
     return Response.json({ received: true });
   } catch (e) {
     const message = e instanceof Error ? e.message : String(e);

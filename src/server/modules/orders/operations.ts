@@ -10,7 +10,7 @@ import { moveInventory } from "@/server/modules/inventory";
 import { enqueue } from "@/server/jobs";
 import { kickJobs } from "@/server/jobs/kick";
 import { getStripe } from "@/server/payments/stripe";
-import { logOrderEvent } from "./core";
+import { logOrderEvent, lockOrder, TX_OPTIONS } from "./core";
 import { carrierTrackingUrl } from "@/lib/carriers";
 import { creditGiftCard } from "@/server/modules/gift-cards";
 import {
@@ -26,13 +26,6 @@ import { distributeRefundAcrossTransactions, suggestRefund, type RefundRequest }
 
 type Tx = Prisma.TransactionClient;
 
-const TX_OPTIONS = { timeout: 60_000, maxWait: 10_000 };
-
-/** Lock the order row for the rest of the transaction (serializes concurrent operations). */
-async function lockOrder(tx: Tx, storeId: string, orderId: string) {
-  const rows = await tx.$queryRaw<{ id: string }[]>`SELECT "id" FROM "Order" WHERE "id" = ${orderId} AND "storeId" = ${storeId} FOR UPDATE`;
-  if (!rows[0]) throw new UserError("Order not found");
-}
 
 /**
  * Re-derive payment/fulfillment status, money aggregates and closing from source rows, and keep

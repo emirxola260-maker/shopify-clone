@@ -89,17 +89,25 @@ model Store {
   createdAt                     DateTime                    @default(now())
   updatedAt                     DateTime                    @updatedAt
 
-  staffProfiles StaffMemberProfile[]
-  pages         Page[]
-  blogs         Blog[]
-  articles      Article[]
-  comments      Comment[]
-  urlRedirects  UrlRedirect[]
-  domains       Domain[]
-  locations     Location[]
-  mediaFiles    MediaFile[]
-  events        Event[]
-  jobs          Job[]
+  staffProfiles        StaffMemberProfile[]
+  pages                Page[]
+  blogs                Blog[]
+  articles             Article[]
+  comments             Comment[]
+  urlRedirects         UrlRedirect[]
+  domains              Domain[]
+  webhookSubscriptions WebhookSubscription[]
+  webhookDeliveries    WebhookDelivery[]
+  accessTokens         AccessToken[]
+  markets              Market[]
+  marketRegions        MarketRegion[]
+  returns              Return[]
+  returnLineItems      ReturnLineItem[]
+  orderEdits           OrderEdit[]
+  locations            Location[]
+  mediaFiles           MediaFile[]
+  events               Event[]
+  jobs                 Job[]
 
   products                   Product[]
   productOptions             ProductOption[]
@@ -858,6 +866,7 @@ model ShopPolicy {
 
   @@unique([storeId, type])
 }
+
 enum CommentPolicy {
   AUTO_PUBLISHED
   CLOSED
@@ -972,7 +981,6 @@ model UrlRedirect {
   @@unique([storeId, path])
   @@index([storeId, createdAt(sort: Desc)])
 }
-
 
 // ───────────────────────── Theme (JSON sections) ─────────────────────────
 
@@ -1095,6 +1103,8 @@ model Cart {
   customer                   Customer?              @relation(fields: [customerId], references: [id], onDelete: SetNull)
   phone                      String?
   countryCode                String?                @db.Char(2)
+  marketId                   String?
+  market                     Market?                @relation(fields: [marketId], references: [id], onDelete: SetNull)
   customerLocale             String?
   acceptsMarketing           Boolean                @default(false)
   billingAddressId           String?
@@ -1502,6 +1512,13 @@ model Order {
   shippingAddressId        String?
   shippingAddress          MailingAddress?        @relation("OrderShippingAddress", fields: [shippingAddressId], references: [id], onDelete: SetNull)
   currencyCode             String                 @db.Char(3)
+  /// Phase 5 markets: the market the buyer was priced in (null = the base market), what the storefront
+  /// printed (display only; every money column stays in currencyCode) and the adjustment baked into the lines
+  marketId                 String?
+  market                   Market?                @relation(fields: [marketId], references: [id], onDelete: SetNull)
+  presentmentCurrencyCode  String?                @db.Char(3)
+  presentmentExchangeRate  Decimal?               @db.Decimal(18, 6)
+  marketPriceAdjustmentBps Int                    @default(0)
   financialStatus          OrderFinancialStatus
   fulfillmentStatus        OrderFulfillmentStatus @default(UNFULFILLED)
   test                     Boolean                @default(false)
@@ -1557,6 +1574,8 @@ model Order {
   transactions         OrderTransaction[]
   fulfillmentOrders    FulfillmentOrder[]
   fulfillments         Fulfillment[]
+  returns              Return[]
+  orderEdits           OrderEdit[]
   refunds              Refund[]
   discountUsages       DiscountUsage[]
 
@@ -1600,6 +1619,9 @@ model LineItem {
   /// a gift card purchase: issues one GiftCard per unit once the order is paid
   isGiftCard        Boolean         @default(false)
   customAttributes  Json            @default("[]")
+  /// Phase 5: the order edit that added this line (null for lines placed with the order)
+  orderEditId       String?
+  orderEdit         OrderEdit?      @relation(fields: [orderEditId], references: [id], onDelete: SetNull)
   createdAt         DateTime        @default(now())
 
   taxLines                  TaxLine[]
@@ -1607,10 +1629,12 @@ model LineItem {
   fulfillmentLineItems      FulfillmentLineItem[]
   fulfillmentOrderLineItems FulfillmentOrderLineItem[]
   refundLineItems           RefundLineItem[]
+  returnLineItems           ReturnLineItem[]
 
   @@index([orderId])
   @@index([storeId, variantId])
   @@index([storeId, productId])
+  @@index([orderEditId])
 }
 
 model TaxLine {
@@ -1954,6 +1978,9 @@ model Refund {
   totalRefunded        Int                   @default(0)
   processedAt          DateTime?
   createdByUserId      String?
+  /// Phase 5: the return this refund settles (most refunds have none)
+  returnId             String?
+  return               Return?               @relation(fields: [returnId], references: [id], onDelete: SetNull)
   createdAt            DateTime              @default(now())
   updatedAt            DateTime              @updatedAt
 
@@ -1961,9 +1988,11 @@ model Refund {
   shippingLines RefundShippingLine[]
   adjustments   OrderAdjustment[]
   transactions  OrderTransaction[]
+  orderEdit     OrderEdit?
 
   @@index([orderId])
   @@index([storeId, createdAt(sort: Desc)])
+  @@index([returnId])
 }
 
 model RefundLineItem {
@@ -2412,18 +2441,19 @@ model TaxOverride {
 // ───────────────────────── BETTER AUTH (generated) ─────────────────────────
 
 model User {
-  id            String       @id
+  accessTokens  AccessToken[]
+  id            String        @id
   name          String
   email         String
-  emailVerified Boolean      @default(false)
+  emailVerified Boolean       @default(false)
   image         String?
-  createdAt     DateTime     @default(now())
-  updatedAt     DateTime     @updatedAt
+  createdAt     DateTime      @default(now())
+  updatedAt     DateTime      @updatedAt
   role          String?
-  banned        Boolean?     @default(false)
+  banned        Boolean?      @default(false)
   banReason     String?
   banExpires    DateTime?
-  kind          String?      @default("staff")
+  kind          String?       @default("staff")
   sessions      Session[]
   accounts      Account[]
   members       Member[]
@@ -2768,6 +2798,7 @@ enum NotificationKind {
   CUSTOMER_WELCOME
   STAFF_NEW_ORDER
   STAFF_PAYMENT_FAILED
+  ORDER_EDITED
 }
 
 enum NotificationChannel {
@@ -2908,4 +2939,319 @@ model OrganizationRole {
   @@index([organizationId])
   @@index([role])
   @@map("organizationRole")
+}
+
+// ───────────────────────── Phase 5: webhooks, API tokens, markets, returns, order edits ─────────────────────────
+
+enum WebhookTopic {
+  ORDERS_CREATE
+  ORDERS_UPDATED
+  ORDERS_PAID
+  ORDERS_CANCELLED
+  ORDERS_FULFILLED
+  ORDERS_PARTIALLY_FULFILLED
+  ORDER_TRANSACTIONS_CREATE
+  ORDER_EDITS_CREATE
+  REFUNDS_CREATE
+  RETURNS_CREATE
+  RETURNS_UPDATE
+  FULFILLMENTS_CREATE
+  FULFILLMENTS_UPDATE
+  FULFILLMENT_EVENTS_CREATE
+  PRODUCTS_CREATE
+  PRODUCTS_UPDATE
+  PRODUCTS_DELETE
+  VARIANTS_IN_STOCK
+  VARIANTS_OUT_OF_STOCK
+  COLLECTIONS_CREATE
+  COLLECTIONS_UPDATE
+  COLLECTIONS_DELETE
+  CUSTOMERS_CREATE
+  CUSTOMERS_UPDATE
+  CUSTOMERS_DELETE
+  CUSTOMERS_EMAIL_MARKETING_CONSENT_UPDATE
+  INVENTORY_ITEMS_CREATE
+  INVENTORY_ITEMS_UPDATE
+  INVENTORY_ITEMS_DELETE
+  INVENTORY_LEVELS_UPDATE
+  INVENTORY_LEVELS_CONNECT
+  INVENTORY_LEVELS_DISCONNECT
+  CHECKOUTS_CREATE
+  CHECKOUTS_UPDATE
+  CARTS_CREATE
+  CARTS_UPDATE
+  DRAFT_ORDERS_CREATE
+  DRAFT_ORDERS_UPDATE
+  DRAFT_ORDERS_DELETE
+  DISCOUNTS_CREATE
+  DISCOUNTS_UPDATE
+  DISCOUNTS_DELETE
+  THEMES_PUBLISH
+  SHOP_UPDATE
+}
+
+enum WebhookFormat {
+  JSON
+}
+
+enum WebhookDeliveryStatus {
+  PENDING
+  DELIVERING
+  SUCCEEDED
+  FAILED
+}
+
+model WebhookSubscription {
+  id                  String                 @id @default(uuid(7))
+  storeId             String
+  store               Store                  @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  topic               WebhookTopic
+  uri                 String
+  format              WebhookFormat          @default(JSON)
+  /// reserved (A.20): v1 always sends the full payload, no metafields, no filter
+  includeFields       String[]               @default([])
+  metafieldNamespaces String[]               @default([])
+  filter              String?
+  apiVersion          String                 @default("2026-09")
+  /// sealed (AES-256-GCM, key derived from WEBHOOK_SECRET || BETTER_AUTH_SECRET); we sign with it, so it must be readable
+  sharedSecret        String
+  secretLast4         String
+  secretRotatedAt     DateTime?
+  enabled             Boolean                @default(true)
+  disabledReason      String?
+  consecutiveFailures Int                    @default(0)
+  lastDeliveryAt      DateTime?
+  lastStatus          WebhookDeliveryStatus?
+  createdByUserId     String?
+  createdAt           DateTime               @default(now())
+  updatedAt           DateTime               @updatedAt
+
+  deliveries WebhookDelivery[]
+
+  @@unique([storeId, topic, uri])
+  @@index([storeId, enabled])
+}
+
+model WebhookDelivery {
+  id                 String                @id @default(uuid(7))
+  storeId            String
+  store              Store                 @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  subscriptionId     String
+  subscription       WebhookSubscription   @relation(fields: [subscriptionId], references: [id], onDelete: Cascade)
+  topic              WebhookTopic
+  /// shared by every delivery of one emission; the receiver dedupes on it
+  eventId            String
+  payload            Json
+  status             WebhookDeliveryStatus @default(PENDING)
+  attempts           Int                   @default(0)
+  lastResponseStatus Int?
+  lastResponseBody   String?
+  lastError          String?
+  durationMs         Int?
+  nextAttemptAt      DateTime?
+  attemptedAt        DateTime?
+  deliveredAt        DateTime?
+  test               Boolean               @default(false)
+  jobId              String?
+  createdAt          DateTime              @default(now())
+
+  @@unique([subscriptionId, eventId])
+  @@index([storeId, status, nextAttemptAt])
+  @@index([storeId, createdAt(sort: Desc)])
+  @@index([subscriptionId, createdAt(sort: Desc)])
+}
+
+enum AccessTokenKind {
+  ADMIN
+  STOREFRONT
+}
+
+model AccessToken {
+  id              String          @id @default(uuid(7))
+  storeId         String
+  store           Store           @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  kind            AccessTokenKind
+  name            String
+  /// "shca" (Admin API) or "shcs" (Storefront API)
+  prefix          String          @db.VarChar(8)
+  /// sha256 of the whole token, hex: the only copy the database keeps
+  tokenHash       String          @unique
+  last4           String          @db.Char(4)
+  /// "products:read", "orders:write", … from src/server/permissions.ts; always empty for STOREFRONT
+  scopes          String[]        @default([])
+  createdByUserId String?
+  createdBy       User?           @relation(fields: [createdByUserId], references: [id], onDelete: SetNull)
+  lastUsedAt      DateTime?
+  expiresAt       DateTime?
+  revokedAt       DateTime?
+  createdAt       DateTime        @default(now())
+  updatedAt       DateTime        @updatedAt
+  // -- migration SQL: one live name per store and kind; storefront tokens carry no scopes
+
+  @@index([storeId, kind, createdAt(sort: Desc)])
+}
+
+/// Fixed one-minute request windows for the APIs. Infrastructure, not store data (like Job).
+model ApiRateWindow {
+  key         String
+  windowStart DateTime
+  count       Int      @default(0)
+
+  @@id([key, windowStart])
+  @@index([windowStart])
+}
+
+enum MarketStatus {
+  ACTIVE
+  DRAFT
+}
+
+model Market {
+  id                 String       @id @default(uuid(7))
+  storeId            String
+  store              Store        @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  name               String
+  handle             String
+  status             MarketStatus @default(DRAFT)
+  /// exactly one per store (partial unique index): the catch-all for every country no other market claims
+  isPrimary          Boolean      @default(false)
+  /// display only: null = the store currency, no conversion; needs displayRate when set
+  currencyCode       String?      @db.Char(3)
+  /// merchant-entered: display-currency units per 1 store-currency unit
+  displayRate        Decimal?     @db.Decimal(18, 6)
+  /// applied to every variant price in this market, in basis points
+  priceAdjustmentBps Int          @default(0)
+  /// reserved (A.16)
+  subfolderSuffix    String?
+  defaultLocale      String       @default("en")
+  createdAt          DateTime     @default(now())
+  updatedAt          DateTime     @updatedAt
+
+  regions MarketRegion[]
+  carts   Cart[]
+  orders  Order[]
+  // -- migration SQL: one primary per store; bps range; currency and rate set together
+
+  @@unique([storeId, handle])
+  @@index([storeId])
+}
+
+model MarketRegion {
+  storeId     String
+  store       Store  @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  marketId    String
+  market      Market @relation(fields: [marketId], references: [id], onDelete: Cascade)
+  countryCode String @db.Char(2)
+
+  @@id([marketId, countryCode])
+  @@unique([storeId, countryCode])
+}
+
+enum ReturnStatus {
+  REQUESTED
+  OPEN
+  CLOSED
+  DECLINED
+}
+
+enum ReturnReason {
+  SIZE_TOO_SMALL
+  SIZE_TOO_LARGE
+  UNWANTED
+  NOT_AS_DESCRIBED
+  WRONG_ITEM
+  DEFECTIVE
+  STYLE
+  COLOR
+  OTHER
+  UNKNOWN
+}
+
+enum ReturnDeclineReason {
+  FINAL_SALE
+  RETURN_PERIOD_ENDED
+  OTHER
+}
+
+model Return {
+  id              String               @id @default(uuid(7))
+  storeId         String
+  store           Store                @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  orderId         String
+  order           Order                @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  /// 1, 2, 3 … per order, allocated under the order row lock; name is "#1001-R1"
+  number          Int
+  name            String
+  status          ReturnStatus         @default(OPEN)
+  note            String?
+  requestedAt     DateTime?
+  approvedAt      DateTime?
+  declinedAt      DateTime?
+  declineReason   ReturnDeclineReason?
+  declineNote     String?
+  closedAt        DateTime?
+  createdByUserId String?
+  createdAt       DateTime             @default(now())
+  updatedAt       DateTime             @updatedAt
+
+  lineItems ReturnLineItem[]
+  refunds   Refund[]
+
+  @@unique([orderId, number])
+  @@index([orderId])
+  @@index([storeId, status, createdAt(sort: Desc)])
+}
+
+model ReturnLineItem {
+  id                String       @id @default(uuid(7))
+  storeId           String
+  store             Store        @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  returnId          String
+  return            Return       @relation(fields: [returnId], references: [id], onDelete: Cascade)
+  lineItemId        String
+  lineItem          LineItem     @relation(fields: [lineItemId], references: [id], onDelete: Cascade)
+  /// units the customer is sending back
+  quantity          Int
+  /// units physically received so far, and where they went
+  receivedQuantity  Int          @default(0)
+  restockedQuantity Int          @default(0)
+  damagedQuantity   Int          @default(0)
+  /// units already covered by a refund linked to this return
+  refundedQuantity  Int          @default(0)
+  reason            ReturnReason @default(UNKNOWN)
+  reasonNote        String?
+  // -- migration SQL: quantity checks
+
+  @@unique([returnId, lineItemId])
+  @@index([storeId])
+  @@index([lineItemId])
+}
+
+model OrderEdit {
+  /// = the edit screen's idempotency key (the same convention as Refund.id)
+  id              String    @id
+  storeId         String
+  store           Store     @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  orderId         String
+  order           Order     @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  /// the refund that took the removed units off the order (null when the edit only added items)
+  refundId        String?   @unique
+  refund          Refund?   @relation(fields: [refundId], references: [id], onDelete: SetNull)
+  reason          String?
+  notifyCustomer  Boolean   @default(false)
+  addedSubtotal   Int       @default(0)
+  addedTax        Int       @default(0)
+  addedTotal      Int       @default(0)
+  removedSubtotal Int       @default(0)
+  removedTax      Int       @default(0)
+  removedTotal    Int       @default(0)
+  /// set once the added lines are written; a replay with the same id stops here
+  appliedAt       DateTime?
+  createdByUserId String?
+  createdAt       DateTime  @default(now())
+
+  lineItems LineItem[]
+
+  @@index([orderId])
+  @@index([storeId, createdAt(sort: Desc)])
 }
