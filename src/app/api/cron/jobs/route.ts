@@ -1,6 +1,7 @@
 import { runJobs } from "@/server/jobs";
 import { registerAllJobHandlers } from "@/server/jobs/handlers";
 import { runCheckoutMaintenance } from "@/server/modules/checkout";
+import { sweepRateWindows } from "@/server/api/rate-limit";
 import { runWebhookMaintenance } from "@/server/modules/webhooks";
 
 /**
@@ -17,5 +18,5 @@ export async function GET(request: Request) {
   const webhooks = await runWebhookMaintenance();
   registerAllJobHandlers();
   const result = await runJobs({ maxJobs: 200, budgetMs: 50_000 });
-  return Response.json({ ...result, maintenance, webhooks });
+  return Response.json({ ...result, maintenance, webhooks, rateWindowsSwept: await sweepRateWindows() });
 }
