@@ -23,15 +23,64 @@ import {
   orderShouldClose,
 } from "@/lib/commerce/order-status";
 import { distributeRefundAcrossTransactions, suggestRefund, type RefundRequest } from "@/lib/commerce/refunds";
+import { emitWebhook } from "@/server/modules/webhooks/emit";
+import { kickWebhooks } from "@/server/modules/webhooks/kick";
+import { orderPayload, refundPayload, fulfillmentPayload } from "@/server/modules/webhooks/payloads";
 
 type Tx = Prisma.TransactionClient;
 
+/** How far along an order's fulfillment is, so undoing a shipment isn't reported as progress. */
+const FULFILLMENT_PROGRESS: Record<string, number> = { UNFULFILLED: 0, ON_HOLD: 0, SCHEDULED: 0, PARTIALLY_FULFILLED: 1, FULFILLED: 2 };
+
+/** The columns a webhook receiver would notice; everything else on an order is derived from them. */
+const WATCHED = ["financialStatus", "fulfillmentStatus", "totalReceived", "totalRefunded", "totalCapturable", "netPayment", "totalOutstanding", "closedAt"] as const;
+
+type OrderStateRow = Record<string, unknown>;
+
+/**
+ * recomputeOrder is where every order path already re-derives status, so it is also where order
+ * webhooks are decided: it has the row as it was and the row as it now is. One transition per
+ * recompute, and at most one orders/updated per merchant action (the `once` key collapses a second
+ * recompute in the same transaction) — order editing relies on that.
+ */
+async function emitOrderTransition(tx: Tx, storeId: string, before: OrderStateRow, after: OrderStateRow) {
+  const orderId = after.id as string;
+  const payload = () => orderPayload(tx, storeId, orderId);
+  let queued = 0;
+  let specific = false;
+  if (before.financialStatus !== "PAID" && after.financialStatus === "PAID") {
+    queued += await emitWebhook(tx, storeId, "ORDERS_PAID", payload);
+    specific = true;
+  }
+  const beforeProgress = FULFILLMENT_PROGRESS[String(before.fulfillmentStatus)] ?? 0;
+  const afterProgress = FULFILLMENT_PROGRESS[String(after.fulfillmentStatus)] ?? 0;
+  if (afterProgress > beforeProgress && after.fulfillmentStatus === "FULFILLED") {
+    queued += await emitWebhook(tx, storeId, "ORDERS_FULFILLED", payload);
+    specific = true;
+  } else if (afterProgress > beforeProgress && after.fulfillmentStatus === "PARTIALLY_FULFILLED") {
+    queued += await emitWebhook(tx, storeId, "ORDERS_PARTIALLY_FULFILLED", payload);
+    specific = true;
+  }
+  // a shipment that was undone, money that moved, an order that closed: no topic of its own, but the
+  // receiver still has to hear about it
+  const moved = WATCHED.some((key) => String(before[key] ?? "") !== String(after[key] ?? ""));
+  if (!specific && moved) queued += await emitWebhook(tx, storeId, "ORDERS_UPDATED", payload, { once: `orders/updated:${orderId}` });
+  return queued;
+}
+
+/** Anything that changes an order without touching money or fulfillment (a note, tags, tracking). */
+export async function emitOrderUpdated(tx: Tx, storeId: string, orderId: string) {
+  return emitWebhook(tx, storeId, "ORDERS_UPDATED", () => orderPayload(tx, storeId, orderId), { once: `orders/updated:${orderId}` });
+}
 
 /**
  * Re-derive payment/fulfillment status, money aggregates and closing from source rows, and keep
  * Customer.amountSpent in step (Appendix E).
+ *
+ * `suppressWebhooks`: the caller is going to describe this write with a better topic of its own
+ * (a brand-new order is created, not updated; a cancelled one is cancelled).
  */
-export async function recomputeOrder(tx: Tx, orderId: string) {
+export async function recomputeOrder(tx: Tx, orderId: string, opts: { suppressWebhooks?: boolean } = {}) {
   const order = await tx.order.findUniqueOrThrow({
     where: { id: orderId },
     include: { transactions: true, fulfillmentOrders: { include: { lineItems: true } }, lineItems: { include: { _count: { select: { giftCards: true } } } } },
@@ -69,7 +118,7 @@ export async function recomputeOrder(tx: Tx, orderId: string) {
   if (!cancelled && fin.financialStatus === "PAID" && order.lineItems.some((l) => l.isGiftCard && l.currentQuantity > l._count.giftCards)) {
     await enqueue(tx, "GIFT_CARD_ISSUE", { orderId }, { storeId: order.storeId, uniqueKey: `gift-card-issue:${orderId}` });
   }
-  return tx.order.update({
+  const updated = await tx.order.update({
     where: { id: orderId },
     data: {
       financialStatus: fin.financialStatus,
@@ -82,6 +131,8 @@ export async function recomputeOrder(tx: Tx, orderId: string) {
       closedAt: close ? (order.closedAt ?? new Date()) : null,
     },
   });
+  if (!opts.suppressWebhooks) await emitOrderTransition(tx, order.storeId, order as unknown as OrderStateRow, updated as unknown as OrderStateRow);
+  return updated;
 }
 
 /** Σ of captures (succeeded or still pending) recorded against one authorization. */
@@ -244,6 +295,7 @@ export async function createFulfillment(storeId: string, orderId: string, raw: u
     }
     await tx.fulfillmentOrder.update({ where: { id: fo.id }, data: { status } });
     await logOrderEvent(tx, storeId, orderId, "fulfilled", `${total} item${total === 1 ? "" : "s"} ${pickup ? "marked ready for pickup" : "fulfilled"}${input.tracking?.number ? ` (tracking ${input.tracking.number})` : ""}`, { userId });
+    await emitWebhook(tx, storeId, "FULFILLMENTS_CREATE", () => fulfillmentPayload(tx, storeId, fulfillment.id));
     await recomputeOrder(tx, orderId);
     if (input.notifyCustomer) {
       await enqueue(tx, "SEND_EMAIL", { kind: pickup ? "READY_FOR_PICKUP" : "SHIPPING_CONFIRMATION", orderId, fulfillmentId: fulfillment.id }, { storeId });
@@ -305,6 +357,7 @@ export async function updateTracking(storeId: string, fulfillmentId: string, tra
       await tx.fulfillmentTrackingInfo.create({ data: { storeId, fulfillmentId, company: tracking.company || null, number: tracking.number || null, url: tracking.url || carrierTrackingUrl(tracking.company, tracking.number) } });
     }
     await logOrderEvent(tx, storeId, f.orderId, "tracking_updated", `Tracking updated${tracking.number ? ` to ${tracking.number}` : ""}`, { userId });
+    await emitOrderUpdated(tx, storeId, f.orderId);
     if (notify) await enqueue(tx, "SEND_EMAIL", { kind: "SHIPPING_CONFIRMATION", orderId: f.orderId, fulfillmentId }, { storeId });
   });
   return done(storeId, f.orderId);
@@ -318,6 +371,7 @@ export async function addFulfillmentEvent(storeId: string, fulfillmentId: string
     await tx.fulfillmentEvent.create({ data: { storeId, fulfillmentId, status } });
     await tx.fulfillment.update({ where: { id: fulfillmentId }, data: { displayStatus: status, deliveredAt: status === "DELIVERED" || status === "PICKED_UP" ? new Date() : undefined } });
     await logOrderEvent(tx, storeId, f.orderId, "fulfillment_event", `${f.name} marked as ${status.toLowerCase().replace(/_/g, " ")}`, { userId });
+    await emitOrderUpdated(tx, storeId, f.orderId);
   });
   return done(storeId, f.orderId);
 }
@@ -584,6 +638,8 @@ export async function createRefund(storeId: string, orderId: string, raw: unknow
         : `${units} item${units === 1 ? " was" : "s were"} removed from the order${restocked ? " and restocked" : ""}${input.reason ? `: ${input.reason}` : ""}`;
     await logOrderEvent(tx, storeId, orderId, "refunded", message, { userId });
     await tx.refund.update({ where: { id: refundId }, data: { totalRefunded: amount - stripeParts.reduce((s, p) => s + p.amount, 0), processedAt: new Date() } });
+    // a card refund Stripe hasn't answered for yet is reported with that state rather than withheld
+    await emitWebhook(tx, storeId, "REFUNDS_CREATE", () => refundPayload(tx, storeId, refundId));
     await recomputeOrder(tx, orderId);
     return { replay: false as const, stripeParts, currency: order.currencyCode, amount };
   }, TX_OPTIONS);
@@ -693,7 +749,8 @@ export async function cancelOrder(storeId: string, orderId: string, raw: unknown
       },
     });
     await logOrderEvent(tx, storeId, orderId, "cancelled", `Order was cancelled: ${CANCEL_REASON_TEXT[input.reason]}${input.restock ? ". Items were restocked" : ""}`, { userId });
-    await recomputeOrder(tx, orderId);
+    await recomputeOrder(tx, orderId, { suppressWebhooks: true });
+    await emitWebhook(tx, storeId, "ORDERS_CANCELLED", () => orderPayload(tx, storeId, orderId));
     if (input.notifyCustomer) await enqueue(tx, "SEND_EMAIL", { kind: "ORDER_CANCELLED", orderId }, { storeId });
   }, TX_OPTIONS);
   return done(storeId, orderId);
@@ -702,30 +759,42 @@ export async function cancelOrder(storeId: string, orderId: string, raw: unknown
 // ───────────────────────── notes, tags, archive, timeline ─────────────────────────
 
 export async function updateOrderNote(storeId: string, orderId: string, note: string, userId: string | null) {
-  const res = await db.order.updateMany({ where: { id: orderId, storeId }, data: { note: note.trim().slice(0, 5000) || null } });
-  if (!res.count) throw new UserError("Order not found");
-  await logOrderEvent(db as unknown as Tx, storeId, orderId, "note", "Order note updated", { userId });
+  const queued = await db.$transaction(async (tx) => {
+    const res = await tx.order.updateMany({ where: { id: orderId, storeId }, data: { note: note.trim().slice(0, 5000) || null } });
+    if (!res.count) throw new UserError("Order not found");
+    await logOrderEvent(tx, storeId, orderId, "note", "Order note updated", { userId });
+    return emitOrderUpdated(tx, storeId, orderId);
+  });
+  kickWebhooks(queued);
 }
 
 export async function updateOrderTags(storeId: string, orderId: string, list: string[], userId: string | null = null) {
   const seen = new Set<string>();
   const clean = list.map((t) => t.trim()).filter((t) => t && !seen.has(t.toLowerCase()) && seen.add(t.toLowerCase())).slice(0, 250);
-  await db.$transaction(async (tx) => {
+  const queued = await db.$transaction(async (tx) => {
     const res = await tx.order.updateMany({ where: { id: orderId, storeId }, data: { tags: clean } });
     if (!res.count) throw new UserError("Order not found");
     await logOrderEvent(tx, storeId, orderId, "tags", clean.length ? `Tags updated: ${clean.join(", ")}` : "Tags removed", { userId });
+    return emitOrderUpdated(tx, storeId, orderId);
   });
+  kickWebhooks(queued);
 }
 
 /** Archive or unarchive orders of this store; returns how many changed. */
 export async function setOrdersArchived(storeId: string, ids: string[], archived: boolean, userId: string | null = null) {
-  return db.$transaction(async (tx) => {
+  const result = await db.$transaction(async (tx) => {
     const targets = await tx.order.findMany({ where: { storeId, id: { in: ids }, archivedAt: archived ? null : { not: null } }, select: { id: true } });
-    if (!targets.length) return 0;
+    if (!targets.length) return { count: 0, queued: 0 };
     await tx.order.updateMany({ where: { id: { in: targets.map((o) => o.id) } }, data: { archivedAt: archived ? new Date() : null } });
-    for (const o of targets) await logOrderEvent(tx, storeId, o.id, archived ? "archived" : "unarchived", archived ? "Order was archived" : "Order was unarchived", { userId });
-    return targets.length;
+    let queued = 0;
+    for (const o of targets) {
+      await logOrderEvent(tx, storeId, o.id, archived ? "archived" : "unarchived", archived ? "Order was archived" : "Order was unarchived", { userId });
+      queued += await emitOrderUpdated(tx, storeId, o.id);
+    }
+    return { count: targets.length, queued };
   });
+  kickWebhooks(result.queued);
+  return result.count;
 }
 
 export async function addTimelineComment(storeId: string, orderId: string, message: string, userId: string) {

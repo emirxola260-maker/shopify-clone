@@ -7,6 +7,9 @@ import { toHandle } from "@/lib/handle";
 import { productMatchesRuleSet, type ProductSnapshot, type Rule } from "@/lib/catalog/collection-rules";
 import { collectionInputSchema, type CollectionInput } from "@/lib/schemas/collection";
 import { sanitizeRichText } from "@/server/sanitize";
+import { emitWebhook } from "@/server/modules/webhooks/emit";
+import { kickWebhooks } from "@/server/modules/webhooks/kick";
+import { collectionPayload, deletePayload } from "@/server/modules/webhooks/payloads";
 
 type Client = Prisma.TransactionClient | typeof db;
 
@@ -96,11 +99,16 @@ export async function recomputeSmartCollection(storeId: string, collectionId: st
   const existing = new Set((await db.collectionProduct.findMany({ where: { collectionId }, select: { productId: true } })).map((c) => c.productId));
   const toAdd = [...matching].filter((id) => !existing.has(id));
   const toRemove = [...existing].filter((id) => !matching.has(id));
-  await db.$transaction(async (tx) => {
+  const queued = await db.$transaction(async (tx) => {
     if (toRemove.length) await tx.collectionProduct.deleteMany({ where: { collectionId, productId: { in: toRemove } } });
     if (toAdd.length) await tx.collectionProduct.createMany({ data: toAdd.map((productId) => ({ storeId, collectionId, productId })), skipDuplicates: true });
     await refreshCollectionCounts(tx, [collectionId]);
+    // membership is part of what an automated collection *is*, so a rebuild that changed it is an
+    // update as much as editing the title is
+    if (!toAdd.length && !toRemove.length) return 0;
+    return emitWebhook(tx, storeId, "COLLECTIONS_UPDATE", () => collectionPayload(tx, storeId, collectionId));
   });
+  kickWebhooks(queued);
 }
 
 async function uniqueCollectionHandle(tx: Prisma.TransactionClient, storeId: string, base: string, excludeId: string | null) {
@@ -173,25 +181,32 @@ export async function saveCollection(storeId: string, collectionId: string | nul
           userId: userId ?? null,
         },
       });
-      return collection;
+      const queued = await emitWebhook(tx, storeId, collectionId ? "COLLECTIONS_UPDATE" : "COLLECTIONS_CREATE", () => collectionPayload(tx, storeId, collection.id));
+      return { collection, queued };
     },
     { timeout: 60_000 },
   );
 
-  if (input.type === "SMART") await recomputeSmartCollection(storeId, saved.id);
-  invalidate(tags.collections(storeId), tags.collection(saved.id), tags.products(storeId));
-  return { id: saved.id, handle: saved.handle };
+  if (input.type === "SMART") await recomputeSmartCollection(storeId, saved.collection.id);
+  invalidate(tags.collections(storeId), tags.collection(saved.collection.id), tags.products(storeId));
+  kickWebhooks(saved.queued);
+  return { id: saved.collection.id, handle: saved.collection.handle };
 }
 
 export async function deleteCollections(storeId: string, ids: string[], userId?: string | null) {
-  const rows = await db.collection.findMany({ where: { storeId, id: { in: ids } }, select: { id: true, title: true } });
-  await db.$transaction([
-    db.collection.deleteMany({ where: { storeId, id: { in: rows.map((r) => r.id) } } }),
-    db.event.createMany({
+  const rows = await db.collection.findMany({ where: { storeId, id: { in: ids } }, select: { id: true, title: true, handle: true } });
+  const queued = await db.$transaction(async (tx) => {
+    let n = 0;
+    // before the delete: afterwards there is nothing left to describe the collection with
+    for (const r of rows) n += await emitWebhook(tx, storeId, "COLLECTIONS_DELETE", () => deletePayload({ id: r.id, title: r.title, handle: r.handle }));
+    await tx.collection.deleteMany({ where: { storeId, id: { in: rows.map((r) => r.id) } } });
+    await tx.event.createMany({
       data: rows.map((r) => ({ storeId, subjectType: "COLLECTION" as const, subjectId: r.id, action: "destroy", message: `Collection "${r.title}" was deleted`, userId: userId ?? null })),
-    }),
-  ]);
+    });
+    return n;
+  });
   invalidate(tags.collections(storeId), ...ids.map(tags.collection));
+  kickWebhooks(queued);
   return rows.length;
 }
 

@@ -1,6 +1,7 @@
 import { runJobs } from "@/server/jobs";
 import { registerAllJobHandlers } from "@/server/jobs/handlers";
 import { runCheckoutMaintenance } from "@/server/modules/checkout";
+import { runWebhookMaintenance } from "@/server/modules/webhooks";
 
 /**
  * Drains the job queue (emails, webhook retries, scans) after checkout housekeeping (expired stock
@@ -13,7 +14,8 @@ export async function GET(request: Request) {
     return new Response("Unauthorized", { status: 401 });
   }
   const maintenance = await runCheckoutMaintenance();
+  const webhooks = await runWebhookMaintenance();
   registerAllJobHandlers();
   const result = await runJobs({ maxJobs: 200, budgetMs: 50_000 });
-  return Response.json({ ...result, maintenance });
+  return Response.json({ ...result, maintenance, webhooks });
 }

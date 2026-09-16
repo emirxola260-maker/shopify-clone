@@ -13,6 +13,8 @@ import { consumeCartReservations } from "@/server/modules/inventory/reservations
 import { giftCardRejectionMessage, spendGiftCard } from "@/server/modules/gift-cards";
 import { allocateOrderNumber, confirmationNumber, findOrCreateCustomer, logOrderEvent, snapshotAddress, type AddressInput } from "./core";
 import { recomputeOrder } from "./operations";
+import { emitWebhook } from "@/server/modules/webhooks/emit";
+import { orderPayload } from "@/server/modules/webhooks/payloads";
 
 type Tx = Prisma.TransactionClient;
 
@@ -593,7 +595,14 @@ export async function placeOrder(tx: Tx, input: PlaceOrderInput): Promise<Placed
   if (p.kind === "stripe") await logOrderEvent(tx, storeId, orderId, p.transactionKind === "AUTHORIZATION" ? "authorization" : "paid", `${p.transactionKind === "AUTHORIZATION" ? "Authorized" : "Received"} ${formatMoney(p.amount, input.currencyCode)} by card`);
   for (const message of critical) await logOrderEvent(tx, storeId, orderId, "attention", message, { critical: true });
 
-  await recomputeOrder(tx, orderId);
+  // a brand-new order is created, not updated, so the recompute stays quiet and the two topics that
+  // describe it are emitted here
+  const recomputed = await recomputeOrder(tx, orderId, { suppressWebhooks: true });
+
+  // webhooks (afterOrderPlaced() already kicks the queue once the transaction commits)
+  const payload = () => orderPayload(tx, storeId, orderId);
+  await emitWebhook(tx, storeId, "ORDERS_CREATE", payload);
+  if (recomputed.financialStatus === "PAID") await emitWebhook(tx, storeId, "ORDERS_PAID", payload);
 
   // notifications
   if (order.email && input.notifyCustomer !== false) await enqueue(tx, "SEND_EMAIL", { kind: "ORDER_CONFIRMATION", orderId }, { storeId, uniqueKey: `order-confirmation:${orderId}` });

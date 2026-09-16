@@ -8,6 +8,9 @@ import { addressInputSchema, type AddressInput } from "@/server/modules/orders/c
 import { customerDisplayName, joinWords, locationLabel, MARKETING_STATE_LABELS, OPT_IN_LEVEL_LABELS } from "@/lib/customers/format";
 import { COMMENT_MAX, dedupeTags, TAGS_MAX, type CustomerCreateInput, type CustomerUpdateInput, type MarketingConsentInput } from "@/lib/customers/schemas";
 import { CustomerFieldError, logCustomerEvent, uniqueViolationField } from "./events";
+import { emitWebhook } from "@/server/modules/webhooks/emit";
+import { kickWebhooks } from "@/server/modules/webhooks/kick";
+import { customerPayload, deletePayload } from "@/server/modules/webhooks/payloads";
 
 /*
  * Customer writes. Every function takes the store id (the caller checked membership and the
@@ -99,7 +102,9 @@ export async function createCustomer(storeId: string, input: CustomerCreateInput
   const address = input.address ? parseCustomerAddress(input.address, "address.") : null;
   if (!hasIdentity(input)) throw new CustomerFieldError("firstName", NEEDS_IDENTITY);
   if (input.acceptsMarketing && !input.email) throw new CustomerFieldError("email", "Add an email address to subscribe this customer to email marketing");
-  return withUniqueErrors(() =>
+  // read only after the transaction commits, so a rolled-back write never kicks the queue
+  let queued = 0;
+  const created = await withUniqueErrors(() =>
     db.$transaction(async (tx) => {
       await assertUniqueContact(tx, storeId, input, null);
       const now = new Date();
@@ -127,16 +132,20 @@ export async function createCustomer(storeId: string, input: CustomerCreateInput
           arguments: { from: null, to: { state: "SUBSCRIBED", optInLevel: "SINGLE_OPT_IN" } },
         });
       }
+      queued = await emitWebhook(tx, storeId, "CUSTOMERS_CREATE", () => customerPayload(tx, storeId, customer.id));
       return { id: customer.id };
     }, TX),
   );
+  kickWebhooks(queued);
+  return created;
 }
 
 const CONTACT_LABELS = { firstName: "first name", lastName: "last name", email: "email", phone: "phone number" } as const;
 
 /** Change any of the editable fields; keys that aren't in `patch` stay as they are. Returns whether anything changed. */
 export async function updateCustomer(storeId: string, customerId: string, patch: CustomerUpdateInput, userId: string | null): Promise<{ changed: boolean }> {
-  return withUniqueErrors(() =>
+  let queued = 0;
+  const result = await withUniqueErrors(() =>
     db.$transaction(async (tx) => {
       await lockCustomer(tx, storeId, customerId);
       const cur = await tx.customer.findUniqueOrThrow({ where: { id: customerId } });
@@ -199,14 +208,18 @@ export async function updateCustomer(storeId: string, customerId: string, patch:
       if (added.length) await log("tags_added", `Added tag${added.length === 1 ? "" : "s"} ${quoteList(added)}`, added);
       if (removed.length) await log("tags_removed", `Removed tag${removed.length === 1 ? "" : "s"} ${quoteList(removed)}`, removed);
       if (taxChanged) await log("tax_exempt", patch.taxExempt ? "Marked as tax exempt: taxes won't be collected on this customer's orders" : "Removed the tax exemption: taxes will be collected");
+      queued = await emitWebhook(tx, storeId, "CUSTOMERS_UPDATE", () => customerPayload(tx, storeId, customerId));
       return { changed: true };
     }, TX),
   );
+  kickWebhooks(queued);
+  return result;
 }
 
 /** Set the email marketing consent (state + opt-in level); the consent date moves to now on every change. */
 export async function updateMarketingConsent(storeId: string, customerId: string, input: MarketingConsentInput, userId: string | null): Promise<{ changed: boolean }> {
-  return db.$transaction(async (tx) => {
+  let queued = 0;
+  const result = await db.$transaction(async (tx) => {
     await lockCustomer(tx, storeId, customerId);
     const cur = await tx.customer.findUniqueOrThrow({ where: { id: customerId }, select: { email: true, emailMarketingState: true, emailMarketingOptInLevel: true } });
     if ((input.state === "SUBSCRIBED" || input.state === "PENDING") && !cur.email) {
@@ -222,8 +235,11 @@ export async function updateMarketingConsent(storeId: string, customerId: string
       userId,
       arguments: { from: { state: cur.emailMarketingState, optInLevel: cur.emailMarketingOptInLevel }, to: input },
     });
+    queued = await emitWebhook(tx, storeId, "CUSTOMERS_UPDATE", () => customerPayload(tx, storeId, customerId));
     return { changed: true };
   }, TX);
+  kickWebhooks(queued);
+  return result;
 }
 
 // ───────────── bulk tags ─────────────
@@ -232,7 +248,8 @@ async function changeTags(storeId: string, ids: string[], tags: string[], mode: 
   const wanted = dedupeTags(tags);
   if (!wanted.length) throw new UserError("Enter at least one tag");
   const unique = [...new Set(ids)];
-  return db.$transaction(async (tx) => {
+  let queued = 0;
+  const found = await db.$transaction(async (tx) => {
     // lock in a stable order so two bulk edits over the same customers can't deadlock
     const locked = await tx.$queryRaw<{ id: string }[]>`SELECT "id" FROM "Customer" WHERE "storeId" = ${storeId} AND "id" = ANY(${unique}::text[]) ORDER BY "id" FOR UPDATE`;
     if (!locked.length) throw new UserError(unique.length === 1 ? "Customer not found" : "The selected customers no longer exist");
@@ -248,9 +265,12 @@ async function changeTags(storeId: string, ids: string[], tags: string[], mode: 
         userId,
         arguments: changed,
       });
+      queued += await emitWebhook(tx, storeId, "CUSTOMERS_UPDATE", () => customerPayload(tx, storeId, c.id));
     }
     return rows.length;
   }, TX);
+  kickWebhooks(queued);
+  return found;
 }
 
 /** Add tags to many customers (case-insensitive: an existing spelling is kept). Returns how many customers were found. */
@@ -268,7 +288,8 @@ export function removeTagsFromCustomers(storeId: string, ids: string[], tags: st
 /** Add an address; the first address (or `setDefault`) becomes the default. */
 export async function addCustomerAddress(storeId: string, customerId: string, raw: unknown, setDefault: boolean, userId: string | null): Promise<{ id: string }> {
   const address = parseCustomerAddress(raw);
-  return db.$transaction(async (tx) => {
+  let queued = 0;
+  const added = await db.$transaction(async (tx) => {
     await lockCustomer(tx, storeId, customerId);
     const customer = await tx.customer.findUniqueOrThrow({ where: { id: customerId }, select: { defaultAddressId: true, _count: { select: { addresses: true } } } });
     if (customer._count.addresses >= MAX_ADDRESSES) throw new UserError(`A customer can have at most ${MAX_ADDRESSES} addresses`);
@@ -276,12 +297,16 @@ export async function addCustomerAddress(storeId: string, customerId: string, ra
     const makeDefault = setDefault || !customer.defaultAddressId;
     if (makeDefault) await tx.customer.update({ where: { id: customerId }, data: { defaultAddressId: row.id } });
     await logCustomerEvent(tx, storeId, customerId, "address_added", `Added an address in ${locationLabel(address) || "an unknown location"}${makeDefault ? " as the default address" : ""}`, { userId });
+    queued = await emitWebhook(tx, storeId, "CUSTOMERS_UPDATE", () => customerPayload(tx, storeId, customerId));
     return { id: row.id };
   }, TX);
+  kickWebhooks(queued);
+  return added;
 }
 
 export async function updateCustomerAddress(storeId: string, customerId: string, addressId: string, raw: unknown, setDefault: boolean, userId: string | null): Promise<void> {
   const address = parseCustomerAddress(raw);
+  let queued = 0;
   await db.$transaction(async (tx) => {
     await lockCustomer(tx, storeId, customerId);
     const existing = await tx.customerAddress.findFirst({ where: { id: addressId, customerId, storeId }, select: { id: true } });
@@ -291,11 +316,14 @@ export async function updateCustomerAddress(storeId: string, customerId: string,
     const becameDefault = setDefault && customer.defaultAddressId !== addressId;
     if (becameDefault) await tx.customer.update({ where: { id: customerId }, data: { defaultAddressId: addressId } });
     await logCustomerEvent(tx, storeId, customerId, "address_updated", `Edited an address in ${locationLabel(address) || "an unknown location"}${becameDefault ? " and made it the default address" : ""}`, { userId });
+    queued = await emitWebhook(tx, storeId, "CUSTOMERS_UPDATE", () => customerPayload(tx, storeId, customerId));
   }, TX);
+  kickWebhooks(queued);
 }
 
 /** Delete an address; when it was the default, the newest remaining address takes its place. */
 export async function deleteCustomerAddress(storeId: string, customerId: string, addressId: string, userId: string | null): Promise<void> {
+  let queued = 0;
   await db.$transaction(async (tx) => {
     await lockCustomer(tx, storeId, customerId);
     const existing = await tx.customerAddress.findFirst({ where: { id: addressId, customerId, storeId } });
@@ -308,10 +336,13 @@ export async function deleteCustomerAddress(storeId: string, customerId: string,
     }
     await tx.customerAddress.delete({ where: { id: addressId } });
     await logCustomerEvent(tx, storeId, customerId, "address_deleted", `Deleted an address in ${locationLabel(existing) || "an unknown location"}`, { userId });
+    queued = await emitWebhook(tx, storeId, "CUSTOMERS_UPDATE", () => customerPayload(tx, storeId, customerId));
   }, TX);
+  kickWebhooks(queued);
 }
 
 export async function setDefaultCustomerAddress(storeId: string, customerId: string, addressId: string, userId: string | null): Promise<void> {
+  let queued = 0;
   await db.$transaction(async (tx) => {
     await lockCustomer(tx, storeId, customerId);
     const address = await tx.customerAddress.findFirst({ where: { id: addressId, customerId, storeId } });
@@ -320,7 +351,9 @@ export async function setDefaultCustomerAddress(storeId: string, customerId: str
     if (customer.defaultAddressId === addressId) return;
     await tx.customer.update({ where: { id: customerId }, data: { defaultAddressId: addressId } });
     await logCustomerEvent(tx, storeId, customerId, "default_address", `Changed the default address to ${locationLabel(address) || "another address"}`, { userId });
+    queued = await emitWebhook(tx, storeId, "CUSTOMERS_UPDATE", () => customerPayload(tx, storeId, customerId));
   }, TX);
+  kickWebhooks(queued);
 }
 
 // ───────────── delete, comments ─────────────
@@ -331,17 +364,23 @@ export async function setDefaultCustomerAddress(storeId: string, customerId: str
  * are unlinked by their foreign keys; metafields and timeline events are removed here.
  */
 export async function deleteCustomer(storeId: string, customerId: string): Promise<{ name: string }> {
-  return db.$transaction(async (tx) => {
+  let queued = 0;
+  const deleted = await db.$transaction(async (tx) => {
     await lockCustomer(tx, storeId, customerId);
     const customer = await tx.customer.findUniqueOrThrow({ where: { id: customerId }, select: { firstName: true, lastName: true, email: true, phone: true, _count: { select: { orders: true } } } });
     const orders = customer._count.orders;
     if (orders > 0) throw new UserError(`${customerDisplayName(customer)} has ${orders} order${orders === 1 ? "" : "s"} and can't be deleted. Customers with orders are kept for your records.`);
+    queued = await emitWebhook(tx, storeId, "CUSTOMERS_DELETE", () =>
+      deletePayload({ id: customerId, firstName: customer.firstName, lastName: customer.lastName, email: customer.email, phone: customer.phone }),
+    );
     await tx.metafield.deleteMany({ where: { storeId, ownerType: "CUSTOMER", ownerId: customerId } });
     await tx.event.deleteMany({ where: { storeId, subjectType: "CUSTOMER", subjectId: customerId } });
     await tx.customer.update({ where: { id: customerId }, data: { defaultAddressId: null } });
     await tx.customer.delete({ where: { id: customerId } });
     return { name: customerDisplayName(customer) };
   }, TX);
+  kickWebhooks(queued);
+  return deleted;
 }
 
 export async function addCustomerComment(storeId: string, customerId: string, message: string, userId: string): Promise<void> {

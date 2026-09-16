@@ -4,6 +4,8 @@ import type { Prisma } from "@/generated/prisma/client";
 import { db } from "@/server/db";
 import { UserError } from "@/lib/action";
 import { invalidate, tags } from "@/server/cache";
+import { emitWebhook } from "@/server/modules/webhooks/emit";
+import { inventoryLevelPayload } from "@/server/modules/webhooks/payloads";
 
 type Tx = Prisma.TransactionClient;
 
@@ -82,6 +84,14 @@ export async function moveInventory(tx: Tx, input: MoveInventoryInput) {
       userId: input.userId ?? null,
     })),
   });
+  // The one place stock changes, so the one place inventory_levels/update is emitted — orders,
+  // fulfillments, refunds, reservations and the admin editor all arrive here. This runs inside the
+  // busiest transaction in the app, which is why emitWebhook short-circuits on a process-local cache:
+  // a store with no inventory endpoint pays nothing at all here. Whoever commits the transaction
+  // kicks the queue (done(), afterOrderPlaced(), the Stripe route, setAvailableAction).
+  await emitWebhook(tx, input.storeId, "INVENTORY_LEVELS_UPDATE", () =>
+    inventoryLevelPayload(tx, input.storeId, { level, reason: input.reason, referenceDocumentUri: input.referenceDocumentUri ?? null, changes: Object.fromEntries(entries) }),
+  );
   return level;
 }
 

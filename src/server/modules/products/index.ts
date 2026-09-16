@@ -9,6 +9,9 @@ import { productInputSchema, type OptionInputWithIds, type ProductInput } from "
 import { sanitizeRichText } from "@/server/sanitize";
 import { setAvailable, listLocations } from "@/server/modules/inventory";
 import { refreshCollectionCounts, syncSmartCollectionsForProduct } from "@/server/modules/collections";
+import { emitWebhook } from "@/server/modules/webhooks/emit";
+import { kickWebhooks } from "@/server/modules/webhooks/kick";
+import { deletePayload, productPayload } from "@/server/modules/webhooks/payloads";
 
 type Tx = Prisma.TransactionClient;
 
@@ -262,7 +265,9 @@ export async function saveProduct(storeId: string, productId: string | null, raw
         },
       });
 
-      return { id: pid, handle, touchedCollections };
+      const queued = await emitWebhook(tx, storeId, productId ? "PRODUCTS_UPDATE" : "PRODUCTS_CREATE", () => productPayload(tx, storeId, pid));
+
+      return { id: pid, handle, touchedCollections, queued };
     },
     { timeout: 60_000, maxWait: 10_000 },
   );
@@ -274,6 +279,7 @@ export async function saveProduct(storeId: string, productId: string | null, raw
     tags.collections(storeId),
     ...[...result.touchedCollections, ...smartTouched].map(tags.collection),
   );
+  kickWebhooks(result.queued);
   return { id: result.id, handle: result.handle };
 }
 
@@ -436,46 +442,69 @@ export async function setProductsStatus(storeId: string, ids: string[], status: 
     await tx.event.createMany({
       data: ids.map((id) => ({ storeId, subjectType: "PRODUCT" as const, subjectId: id, action: "update", message: `Status set to ${status.toLowerCase()}`, userId: userId ?? null })),
     });
-    return r.count;
+    let queued = 0;
+    for (const id of ids) queued += await emitWebhook(tx, storeId, "PRODUCTS_UPDATE", () => productPayload(tx, storeId, id));
+    return { count: r.count, queued };
   });
   invalidate(tags.products(storeId), tags.collections(storeId), ...ids.map(tags.product));
-  return res;
+  kickWebhooks(res.queued);
+  return res.count;
 }
 
 export async function deleteProducts(storeId: string, ids: string[], userId?: string | null) {
   if (ids.length === 0) return 0;
-  const count = await db.$transaction(async (tx) => {
+  const result = await db.$transaction(async (tx) => {
     const products = await tx.product.findMany({
       where: { storeId, id: { in: ids } },
-      select: { id: true, title: true, variants: { select: { inventoryItemId: true } }, collections: { select: { collectionId: true } } },
+      // handle as well as title: after the delete there is nothing left to describe the product with
+      select: { id: true, title: true, handle: true, variants: { select: { inventoryItemId: true } }, collections: { select: { collectionId: true } } },
     });
     const itemIds = products.flatMap((p) => p.variants.map((v) => v.inventoryItemId));
     const collectionIds = [...new Set(products.flatMap((p) => p.collections.map((c) => c.collectionId)))];
+    let queued = 0;
+    for (const p of products) queued += await emitWebhook(tx, storeId, "PRODUCTS_DELETE", () => deletePayload({ id: p.id, title: p.title, handle: p.handle }));
     await tx.product.deleteMany({ where: { storeId, id: { in: products.map((p) => p.id) } } });
     if (itemIds.length) await tx.inventoryItem.deleteMany({ where: { id: { in: itemIds } } });
     await refreshCollectionCounts(tx, collectionIds);
     await tx.event.createMany({
       data: products.map((p) => ({ storeId, subjectType: "PRODUCT" as const, subjectId: p.id, action: "destroy", message: `Product "${p.title}" was deleted`, userId: userId ?? null })),
     });
-    return products.length;
+    return { count: products.length, queued };
   });
   invalidate(tags.products(storeId), tags.collections(storeId), ...ids.map(tags.product));
-  return count;
+  kickWebhooks(result.queued);
+  return result.count;
 }
 
 export async function addProductTags(storeId: string, ids: string[], newTags: string[]) {
   const products = await db.product.findMany({ where: { storeId, id: { in: ids } }, select: { id: true, tags: true } });
-  await db.$transaction(products.map((p) => db.product.update({ where: { id: p.id }, data: { tags: dedupeTags([...p.tags, ...newTags]) } })));
+  const queued = await db.$transaction(async (tx) => {
+    let n = 0;
+    for (const p of products) {
+      await tx.product.update({ where: { id: p.id }, data: { tags: dedupeTags([...p.tags, ...newTags]) } });
+      n += await emitWebhook(tx, storeId, "PRODUCTS_UPDATE", () => productPayload(tx, storeId, p.id));
+    }
+    return n;
+  });
   for (const p of products) await syncSmartCollectionsForProduct(storeId, p.id);
   invalidate(tags.products(storeId), tags.collections(storeId), ...ids.map(tags.product));
+  kickWebhooks(queued);
 }
 
 export async function removeProductTags(storeId: string, ids: string[], removeTags: string[]) {
   const lower = new Set(removeTags.map((t) => t.toLowerCase()));
   const products = await db.product.findMany({ where: { storeId, id: { in: ids } }, select: { id: true, tags: true } });
-  await db.$transaction(products.map((p) => db.product.update({ where: { id: p.id }, data: { tags: p.tags.filter((t) => !lower.has(t.toLowerCase())) } })));
+  const queued = await db.$transaction(async (tx) => {
+    let n = 0;
+    for (const p of products) {
+      await tx.product.update({ where: { id: p.id }, data: { tags: p.tags.filter((t) => !lower.has(t.toLowerCase())) } });
+      n += await emitWebhook(tx, storeId, "PRODUCTS_UPDATE", () => productPayload(tx, storeId, p.id));
+    }
+    return n;
+  });
   for (const p of products) await syncSmartCollectionsForProduct(storeId, p.id);
   invalidate(tags.products(storeId), tags.collections(storeId), ...ids.map(tags.product));
+  kickWebhooks(queued);
 }
 
 /** Distinct values for the editor's vendor / type / tag autocompletes. */
