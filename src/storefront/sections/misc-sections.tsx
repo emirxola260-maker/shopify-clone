@@ -4,6 +4,7 @@ import { searchProducts } from "@/server/storefront/queries";
 import { getCart } from "@/server/modules/cart";
 import { ProductCard, ProductGrid } from "@/storefront/components/product-card";
 import { CartPage } from "@/storefront/components/cart-page";
+import { PasswordForm } from "@/storefront/components/password-form";
 import { settingValue, type SectionSchema } from "@/storefront/theme/types";
 import type { SectionDefinition, SectionProps } from "./types";
 
@@ -103,7 +104,33 @@ function Main404({ ctx }: SectionProps) {
   );
 }
 
+const passwordSchema: SectionSchema = {
+  type: "main-password",
+  name: "Password page",
+  enabledOn: ["PASSWORD"],
+  settings: [
+    { id: "heading", type: "text", label: "Heading", default: "Opening soon" },
+    { id: "text", type: "textarea", label: "Text", default: "Enter the password to have a look around." },
+  ],
+};
+
+/** What visitors see while the store is closed: the merchant's own message, and the way in. */
+function MainPassword({ section, ctx }: SectionProps) {
+  const heading = String(settingValue(passwordSchema.settings, section.settings, "heading") ?? "");
+  const text = String(settingValue(passwordSchema.settings, section.settings, "text") ?? "");
+  const message = ctx.page.password?.message ?? null;
+  return (
+    <div className="mx-auto flex min-h-[70vh] max-w-xl flex-col items-center justify-center px-5 py-16 text-center">
+      <p className="text-sm uppercase tracking-[0.3em] opacity-60">{ctx.sf.store.name}</p>
+      <h1 className="sf-heading mt-4 text-[calc(2.5rem*var(--sf-heading-scale))]">{heading}</h1>
+      {message ? <p className="mt-4 whitespace-pre-line opacity-75">{message}</p> : text ? <p className="mt-4 opacity-75">{text}</p> : null}
+      <PasswordForm storeId={ctx.sf.store.id} base={ctx.sf.base} />
+    </div>
+  );
+}
+
 export const miscSections: Record<string, SectionDefinition> = {
+  "main-password": { schema: passwordSchema, Component: MainPassword },
   "main-search": { schema: searchSchema, Component: MainSearch },
   "main-cart": { schema: cartSchema, Component: MainCart },
   "main-page": { schema: pageSchema, Component: MainPage },

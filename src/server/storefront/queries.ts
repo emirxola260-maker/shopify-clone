@@ -450,6 +450,17 @@ export async function getStorefrontArticle(storeId: string, blogHandle: string, 
   };
 }
 
+/** The store's social sharing image (Online Store › Preferences). */
+export async function socialImageUrl(fileId: string | null) {
+  "use cache";
+  cacheLife("hours");
+  if (!fileId) return null;
+  const file = await db.mediaFile.findUnique({ where: { id: fileId }, select: { url: true, storeId: true } });
+  if (!file) return null;
+  cacheTag(tags.store(file.storeId));
+  return file.url;
+}
+
 /** Where a path should redirect to, or null. Paths are stored lower case without a query. */
 export async function getRedirect(storeId: string, path: string) {
   "use cache";

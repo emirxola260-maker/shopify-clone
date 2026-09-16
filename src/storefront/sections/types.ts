@@ -16,6 +16,7 @@ export type RenderContext = {
     listing?: { sort: SortKey; page: number; filters: ProductFilters };
     search?: { q: string; page: number };
     html?: { title: string; body: string };
+    password?: { message: string | null };
     blog?: {
       blog: { id: string; title: string; handle: string };
       articles: StorefrontArticleCard[];

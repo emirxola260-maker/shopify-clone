@@ -84,6 +84,12 @@ test("analytics: browsing and buying show up, and the dashboard agrees with the 
   expect(Number(sql(`select count(*) from "StorefrontEvent" where "storeId" = '${store}' and type = 'CHECKOUT_COMPLETED' and "orderId" = '${orderId}'`))).toBeGreaterThan(0);
 
   // ── the dashboard ──
+  const zoneOf = `(select "ianaTimezone" from "Store" where id = '${store}')`;
+  const from = `date_trunc('day', now() at time zone ${zoneOf}) at time zone ${zoneOf}`;
+  const ordersQuery = `select count(*) from "Order" o where o."storeId" = '${store}' and o.test = false and o."processedAt" >= ${from}`;
+  const sessionsQuery = `select count(distinct "sessionId") from "StorefrontEvent" where "storeId" = '${store}' and "sessionId" is not null and "occurredAt" >= ${from}`;
+  const ordersBefore = Number(sql(ordersQuery));
+  const sessionsBefore = Number(sql(sessionsQuery));
   await login(page);
   await expect(page.getByRole("heading", { name: "Analytics", level: 1 })).toBeVisible();
   await page.getByLabel("Date range").selectOption("today");
@@ -114,13 +120,18 @@ test("analytics: browsing and buying show up, and the dashboard agrees with the 
                   where r."storeId" = '${store}' and o.test = false and coalesce(r."processedAt", r."createdAt") >= ${dayStart}), 0)`);
   expect(Math.round(Number(shown.replace(/[^0-9.]/g, "")) * 100)).toBe(Number(expected));
 
-  const orders = await metricCard("Orders").locator("p.text-2xl").innerText();
-  expect(Number(orders.replace(/[^0-9]/g, ""))).toBe(Number(sql(`select count(*) from "Order" o where o."storeId" = '${store}' and o.test = false and o."processedAt" >= ${dayStart}`)));
-
-  const sessions = await metricCard("Sessions").locator("p.text-2xl").innerText();
-  expect(Number(sessions.replace(/[^0-9]/g, ""))).toBe(
-    Number(sql(`select count(distinct "sessionId") from "StorefrontEvent" where "storeId" = '${store}' and "sessionId" is not null and "occurredAt" >= ${dayStart}`)),
-  );
+  // Orders and Sessions count rows other suites keep adding to the same demo store, so each card is
+  // checked against the counts taken before the page was drawn and after the card was read.
+  const between = async (label: string, before: number, query: string) => {
+    const shownValue = Number((await metricCard(label).locator("p.text-2xl").innerText()).replace(/[^0-9]/g, ""));
+    const after = Number(sql(query));
+    expect(shownValue).toBeGreaterThanOrEqual(Math.min(before, after));
+    expect(shownValue).toBeLessThanOrEqual(Math.max(before, after));
+    return shownValue;
+  };
+  await between("Orders", ordersBefore, ordersQuery);
+  const sessions = await between("Sessions", sessionsBefore, sessionsQuery);
+  expect(sessions).toBeGreaterThan(0);
 
   // ── a report and its CSV ──
   await page.getByRole("link", { name: "View reports" }).click();

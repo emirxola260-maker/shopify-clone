@@ -89,6 +89,7 @@ export const DEFAULT_TEMPLATES: Partial<Record<TemplateKind, TemplateData>> = {
   PAGE: { sections: { main: { type: "main-page", settings: {} } }, order: ["main"] },
   BLOG: { sections: { main: { type: "main-blog", settings: { show_heading: true, columns: 3, show_images: true } } }, order: ["main"] },
   ARTICLE: { sections: { main: { type: "main-article", settings: { show_image: true, show_author: true, show_more: true } } }, order: ["main"] },
+  PASSWORD: { sections: { main: { type: "main-password", settings: {} } }, order: ["main"] },
   NOT_FOUND: { sections: { main: { type: "main-404", settings: {} } }, order: ["main"] },
 };
 
