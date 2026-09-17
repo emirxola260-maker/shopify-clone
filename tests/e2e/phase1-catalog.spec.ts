@@ -153,6 +153,15 @@ test("catalog: create product in admin, sell it on the storefront, automated col
 
   await page.goto(`${STOREFRONT}/products/${handle}`);
   await expect(page.getByRole("heading", { level: 1, name: `${title} Renamed` })).toBeVisible();
-  await page.goto(`${STOREFRONT}/collections/e2e-tagged-${run}`);
-  await expect(page.getByText("No products found")).toBeVisible();
+  // the automated collection is rebuilt by a queued job kicked after the save; under a loaded dev
+  // server that can take longer than one page load, so reload until it has caught up
+  await expect
+    .poll(
+      async () => {
+        await page.goto(`${STOREFRONT}/collections/e2e-tagged-${run}`);
+        return page.getByText("No products found").isVisible();
+      },
+      { message: "the renamed product leaves the tag collection", timeout: 60_000, intervals: [1000, 2000, 3000] },
+    )
+    .toBe(true);
 });
