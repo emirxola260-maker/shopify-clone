@@ -65,6 +65,10 @@ export function InventoryTable({ handle, locations, locationId, rows, total, pag
               <th className="px-3 py-2 font-medium">Product</th>
               <th className="px-2 py-2 font-medium">SKU</th>
               <th className="px-2 py-2 text-right font-medium">Committed</th>
+              {/* stock on its way here from another location. Deliberately not part of On hand:
+                  units on a truck are a promise, never sellable (Appendix D, and the comment on
+                  model InventoryLevel). Transfers are what write it. */}
+              <th className="px-2 py-2 text-right font-medium">Incoming</th>
               <th className="px-2 py-2 text-right font-medium">Available</th>
               <th className="px-3 py-2 text-right font-medium">On hand</th>
             </tr>
@@ -86,6 +90,7 @@ export function InventoryTable({ handle, locations, locationId, rows, total, pag
                 </td>
                 <td className="px-2 py-2 text-[var(--p-text-subdued)]">{r.sku ?? "No SKU"}</td>
                 <td className="px-2 py-2 text-right text-[var(--p-text-subdued)]">{r.committed}</td>
+                <td className="px-2 py-2 text-right text-[var(--p-text-subdued)]">{r.incoming}</td>
                 <td className="px-2 py-2 text-right">
                   <Input
                     aria-label={`Available for ${r.productTitle} ${r.variantTitle}`}
@@ -102,7 +107,7 @@ export function InventoryTable({ handle, locations, locationId, rows, total, pag
             ))}
             {rows.length === 0 && (
               <tr>
-                <td colSpan={5} className="px-4 py-12 text-center text-[var(--p-text-subdued)]">
+                <td colSpan={6} className="px-4 py-12 text-center text-[var(--p-text-subdued)]">
                   {q ? `No inventory matches “${q}”.` : "No tracked products at this location."}
                 </td>
               </tr>
