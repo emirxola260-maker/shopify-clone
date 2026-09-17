@@ -25,6 +25,22 @@ type PlacedOrder = { orderId: string; name: string; statusPageToken: string; tot
 let run = "";
 const emailFor = (suffix: string) => `customers-e2e-${run}${suffix}@example.com`;
 
+function sql(query: string): string {
+  return execFileSync("psql", [process.env.DATABASE_URL ?? "", "-At", "-c", query], { encoding: "utf8" }).trim();
+}
+
+// The test deletes what it creates on its way out, but a run whose process was killed mid-way (a
+// closed session, not a failed assertion) never gets there — and the phone number every run gives its
+// customer is unique per store, so one leftover blocks every run after it. Sweep earlier runs first.
+test.beforeAll(() => {
+  sql(`with gone as (
+         delete from "Customer" c using organization o
+         where o.id = c."storeId" and o.slug = '${HANDLE}'
+           and (c.email like 'customers-e2e-%@example.com' or c.phone in ('+15550102030', '+15550109999'))
+         returning c.id)
+       delete from "Event" where "subjectType" = 'CUSTOMER' and "subjectId" in (select id from gone)`);
+});
+
 /** Run a TypeScript snippet with the app's modules (react-server condition), passing JSON args in the environment. */
 function runTs(code: string, args: object): string {
   return execFileSync("pnpm", ["exec", "tsx", "--conditions=react-server", "-e", code], {
