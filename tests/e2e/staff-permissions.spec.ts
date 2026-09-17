@@ -192,6 +192,15 @@ test("staff: a limited member can't open settings; a custom role changes what th
     await member.goto("/store/demo/orders");
     await expect(member.getByRole("heading", { level: 1, name: "Orders" })).toBeVisible();
 
+    // …but only readable. Every action behind the two return screens needs orders "write", so a
+    // read-only member must not get as far as filling one in — or as far as the location list the
+    // receive form loads, which nothing else they can open shows them.
+    const someOrder = sql(`select id from "Order" where "storeId" = '${demoOrg()}' order by "createdAt" desc limit 1`);
+    expect(someOrder).not.toBe("");
+    await expectForbidden(member, `/store/demo/orders/${someOrder}/returns/new`);
+    await expectForbidden(member, `/store/demo/orders/${someOrder}/returns/receive`);
+    await expectForbidden(member, `/store/demo/orders/${someOrder}/edit`);
+
     // the owner sees the new member with the limited role
     await owner.goto("/store/demo/settings/users");
     const staffList = owner.getByRole("list", { name: "Staff", exact: true });

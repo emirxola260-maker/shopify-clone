@@ -18,7 +18,6 @@ const line = (over: Partial<OrderEditLineState> = {}): OrderEditLineState => ({
   id: "line-1",
   name: "Tee",
   currentQuantity: 4,
-  fulfilledQuantity: 0,
   openRemaining: 4,
   heldByReturns: 0,
   ...over,
@@ -91,11 +90,23 @@ const remove = (quantity = 1, lineItemId = "line-1") => ({ additions: [], remova
 describe("removableUnits", () => {
   it("is what is neither shipped, already off the order, nor promised to a return", () => {
     expect(removableUnits(line())).toBe(4);
-    expect(removableUnits(line({ fulfilledQuantity: 3, openRemaining: 1 }))).toBe(1);
+    expect(removableUnits(line({ openRemaining: 1 }))).toBe(1);
     // a refund took two units off: the fulfillment order is what still knows the truth
     expect(removableUnits(line({ currentQuantity: 2, openRemaining: 2 }))).toBe(2);
     expect(removableUnits(line({ heldByReturns: 3 }))).toBe(1);
-    expect(removableUnits(line({ fulfilledQuantity: 4, openRemaining: 0 }))).toBe(0);
+    expect(removableUnits(line({ openRemaining: 0 }))).toBe(0);
+  });
+
+  it("still counts the unshipped units of a line whose shipped ones were refunded", () => {
+    // 3 ordered, 2 shipped, those 2 refunded: `currentQuantity - fulfilledQuantity` is −1 here, and
+    // measuring the window with it refused a unit that never shipped and is still waiting to
+    // (the state every settled return leaves behind)
+    expect(removableUnits(line({ currentQuantity: 1, openRemaining: 1 }))).toBe(1);
+    // a return that has been refunded holds nothing more: those units left currentQuantity with it
+    expect(removableUnits(line({ currentQuantity: 1, openRemaining: 1, heldByReturns: 0 }))).toBe(1);
+    // …while one that has not is still spoken for
+    expect(removableUnits(line({ currentQuantity: 3, openRemaining: 1, heldByReturns: 2 }))).toBe(1);
+    expect(removableUnits(line({ currentQuantity: 2, openRemaining: 2, heldByReturns: 2 }))).toBe(0);
   });
 });
 
@@ -190,10 +201,10 @@ describe("removed units", () => {
   });
 
   it("refuses more than the units that are neither shipped nor spoken for", () => {
-    const shipped = planOrderEdit(state({ lines: [line({ fulfilledQuantity: 3, openRemaining: 1 })] }), remove(2));
+    const shipped = planOrderEdit(state({ lines: [line({ openRemaining: 1 })] }), remove(2));
     expect(shipped.errors.map((e) => e.code)).toEqual(["QUANTITY_EXCEEDS_REMOVABLE"]);
     expect(shipped.errors[0].message).toBe("Only 1 of Tee can be removed");
-    const allShipped = planOrderEdit(state({ lines: [line({ fulfilledQuantity: 4, openRemaining: 0 })] }), remove(1));
+    const allShipped = planOrderEdit(state({ lines: [line({ openRemaining: 0 })] }), remove(1));
     expect(allShipped.errors[0].message).toBe("Tee can't be removed: it has shipped or is on a return");
   });
 

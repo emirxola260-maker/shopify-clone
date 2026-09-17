@@ -3,6 +3,7 @@ import path from "node:path";
 import { config as loadEnv } from "dotenv";
 import { expect, test, type Locator, type Page } from "@playwright/test";
 import { formatMoney } from "../../src/lib/money";
+import { createOrder } from "../support/order-spec";
 
 /**
  * Orders › order page: real orders placed through the order writer (scripts/create-test-order.ts).
@@ -16,17 +17,6 @@ loadEnv({ path: [".env.local", ".env"], quiet: true });
 const ROOT = process.cwd();
 const OWNER = { email: "owner@example.com", password: "password123" };
 const CURRENCY = "USD";
-
-type PlacedOrder = { orderId: string; name: string; statusPageToken: string; totalPrice: number };
-
-function createOrder(opts: { payment: "manual" | "paid"; lines: number; quantity: number }): PlacedOrder {
-  const out = execFileSync("pnpm", ["exec", "tsx", "--conditions=react-server", "scripts/create-test-order.ts", JSON.stringify({ handle: "demo", ...opts })], {
-    cwd: ROOT,
-    encoding: "utf8",
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  return JSON.parse(out.trim().split("\n").filter(Boolean).at(-1)!) as PlacedOrder;
-}
 
 /** Test setup only: fulfill every remaining unit of the order through the orders service (no email). */
 function fulfillEverything(orderId: string) {

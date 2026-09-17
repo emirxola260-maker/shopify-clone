@@ -127,12 +127,6 @@ export function topicInfo(topic: WebhookTopic): TopicInfo {
 /** "orders/paid" — what travels on the wire and in the envelope. */
 export const topicWire = (topic: WebhookTopic) => topicInfo(topic).wire;
 
-export const topicLabel = (topic: WebhookTopic) => topicInfo(topic).label;
-
-export function isEmittedTopic(value: string): value is WebhookTopic {
-  return EMITTED_TOPICS.includes(value as WebhookTopic);
-}
-
 /** The store stub every envelope carries. */
 export type WebhookShop = { id: string; handle: string; name: string; domain: string | null };
 

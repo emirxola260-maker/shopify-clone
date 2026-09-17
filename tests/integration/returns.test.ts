@@ -11,6 +11,7 @@ import { topicWire } from "@/server/modules/webhooks/topics";
 import { loadRefundPageData } from "@/app/(platform)/store/[handle]/orders/[id]/refund/data";
 import type { ProductInput, VariantInput } from "@/lib/schemas/product";
 import { createTestStore } from "../support/fixtures";
+import { NEVER_SENT } from "../support/webhook-secrets";
 
 /**
  * Returns against the real database (docs/PLAN.md Appendix P): what a return holds, what a receipt
@@ -444,9 +445,6 @@ describe("the status machine", () => {
 });
 
 describe("what a receiver is told", () => {
-  /** Fields no payload may carry, the same deny-list the webhooks suite holds over the others. */
-  const NEVER_SENT = ["statusPageToken", "clientIp", "codeHash", "encryptedCode", "sharedSecret", "passwordHash", "sessionToken"];
-
   it("queues returns/create and returns/update, with the return's own state in them", async () => {
     // an endpoint that is never called: the delivery row is what this test is about
     const subs = [

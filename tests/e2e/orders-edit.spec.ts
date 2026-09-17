@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import { expect, test, type Page } from "@playwright/test";
 import { formatMoney } from "../../src/lib/money";
 import { APP_URL } from "./urls";
+import { createOrder, id, sql } from "../support/order-spec";
 
 /**
  * Orders › Edit items: one save on a paid, unfulfilled order (placed through the order writer by
@@ -22,47 +23,13 @@ import { APP_URL } from "./urls";
 const ROOT = process.cwd();
 const OWNER = { email: "owner@example.com", password: "password123" };
 const BUYER = "order-edit@example.com";
-const DATABASE_URL = process.env.DATABASE_URL ?? "";
 
-type PlacedOrder = { orderId: string; name: string; statusPageToken: string; totalPrice: number };
 type OrderLine = { id: string; name: string; quantity: number; fulfilledQuantity: number; discountedTotal: number; inventoryItemId: string; locationId: string };
 type OrderFacts = { currency: string; shipping: number; lines: OrderLine[] };
 type Addable = { variantId: string; inventoryItemId: string; title: string; price: number };
 type StockSnapshot = { available: number; ledger: { id: string; delta: number; reason: string; mine: boolean }[] };
 type OrderMoney = { totalPrice: number; currentTotalPrice: number; totalReceived: number; totalRefunded: number; totalOutstanding: number; financialStatus: string };
 type EditRow = { id: string; refundId: string | null; addedTotal: number; removedTotal: number; applied: boolean; addedLines: number; refundTotal: number | null; editEvents: number };
-
-/** Place an order in the demo store through the real order writer. */
-function createOrder(opts: { payment: "manual" | "paid"; lines: number; quantity: number; email: string }): PlacedOrder {
-  for (let attempt = 1; ; attempt++) {
-    try {
-      const out = execFileSync("pnpm", ["exec", "tsx", "--conditions=react-server", "scripts/create-test-order.ts", JSON.stringify({ handle: "demo", ...opts })], {
-        cwd: ROOT,
-        encoding: "utf8",
-        stdio: ["ignore", "pipe", "pipe"],
-      });
-      return JSON.parse(out.trim().split("\n").filter(Boolean).at(-1)!) as PlacedOrder;
-    } catch (e) {
-      // other runs order from the same demo catalog: the variant the fixture picked can sell out
-      const stderr = String((e as { stderr?: unknown }).stderr ?? "");
-      if (attempt >= 5 || !stderr.includes("no longer available")) throw e;
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 400 * attempt);
-    }
-  }
-}
-
-/** An id safe to inline in SQL (the app's ids are UUIDs). */
-function id(value: string) {
-  if (!/^[0-9a-f-]{36}$/i.test(value)) throw new Error(`Not a UUID: ${value}`);
-  return `'${value}'`;
-}
-
-/** Test-only read: run one SELECT returning a single JSON value through psql (DATABASE_URL in .env.local). */
-function sql<T>(query: string): T {
-  expect(DATABASE_URL, "DATABASE_URL in .env.local").toBeTruthy();
-  const out = execFileSync("psql", [DATABASE_URL, "-X", "-q", "-A", "-t", "-v", "ON_ERROR_STOP=1", "-c", query], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
-  return JSON.parse(out.trim()) as T;
-}
 
 /** Line items (in page order), shipping and currency of an order, with each line's stock location. */
 function orderFacts(orderId: string): OrderFacts {

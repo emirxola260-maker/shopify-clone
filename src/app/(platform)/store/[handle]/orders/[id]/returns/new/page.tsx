@@ -13,7 +13,7 @@ export const metadata = { title: "Return items" };
 
 export default suspended(async function ReturnItemsPage({ params }: PageProps<"/store/[handle]/orders/[id]/returns/new">) {
   const { handle, id } = await params;
-  const { store } = await requireStoreOrRedirect(handle, { orders: ["read"] });
+  const { store } = await requireStoreOrRedirect(handle, { orders: ["write"] });
   const detail = await getOrderDetail(store.id, id);
   if (!detail) notFound();
   const { order } = detail;

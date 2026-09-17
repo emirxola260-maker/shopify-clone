@@ -2,6 +2,7 @@ import "server-only";
 import type { Prisma, WebhookTopic } from "@/generated/prisma/client";
 import type { db } from "@/server/db";
 import { platformUrl } from "@/lib/hosts";
+import { orderMarketInfo } from "@/lib/commerce/markets";
 
 /**
  * The `data` half of every envelope, version 2026-09.
@@ -97,6 +98,10 @@ export async function orderPayload(client: Client, storeId: string, orderId: str
     totalDiscounts: order.totalDiscounts,
     currentTotalDiscounts: order.currentTotalDiscounts,
     taxesIncluded: order.taxesIncluded,
+    // the market this order was priced in. Every amount here is `currencyCode`, which is what was
+    // charged; the presentment pair is only what the storefront printed, and `priceAdjustmentBps` is
+    // the adjustment already baked into every `originalUnitPrice` below.
+    market: orderMarketInfo(order),
     totalReceived: order.totalReceived,
     totalRefunded: order.totalRefunded,
     totalCapturable: order.totalCapturable,

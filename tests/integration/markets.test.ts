@@ -55,8 +55,10 @@ import {
   updateMarket,
 } from "@/server/modules/markets";
 import { placeOrder, type PlaceOrderInput } from "@/server/modules/orders/place";
-import { storefrontMarketInfo, storefrontProductCard } from "@/server/api/serialize";
-import type { RoutableMarket } from "@/lib/commerce/markets";
+import { adminOrder, storefrontMarketInfo, storefrontProductCard } from "@/server/api/serialize";
+import { getOrderDetail } from "@/server/modules/orders/queries";
+import { orderPayload } from "@/server/modules/webhooks/payloads";
+import { orderMarketInfo, type RoutableMarket } from "@/lib/commerce/markets";
 import type { ProductCard } from "@/server/storefront/queries";
 import type { AddressInput } from "@/server/modules/orders/core";
 import type { ProductInput, VariantInput } from "@/lib/schemas/product";
@@ -303,6 +305,18 @@ describe("a cart in a market", () => {
       expect(order.totalLineItemsPrice).toBe(12_000);
       // what was charged is exactly what the order says it is
       expect(order.transactions.map((t) => t.amount)).toEqual([order.totalPrice]);
+
+      // …and an integrator can tell. Without this an Admin API or webhook client reconciling a
+      // $60.00 line against a $50.00 catalogue price has nothing at all to go on.
+      const expected = { id: market.id, priceAdjustmentBps: 2000, presentmentCurrencyCode: "EUR", presentmentExchangeRate: "1.085" };
+      expect(orderMarketInfo(order)).toEqual(expected);
+      const payload = await orderPayload(db, storeId(), order.id);
+      expect(payload.market).toEqual(expected);
+      expect(payload.currencyCode).toBe("USD");
+      const detail = await getOrderDetail(storeId(), order.id);
+      expect(adminOrder(detail!).market).toEqual(expected);
+      // the rate is a Decimal on the row: it travels as a string, never a float
+      expect(typeof payload.market.presentmentExchangeRate).toBe("string");
     } finally {
       await deleteMarket(storeId(), market.id);
     }

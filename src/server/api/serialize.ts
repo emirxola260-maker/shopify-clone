@@ -1,6 +1,6 @@
 import type { ProductCard, StorefrontProduct } from "@/server/storefront/queries";
 import type { CartView } from "@/server/modules/cart";
-import { applyMarketToCard, applyMarketToProduct, type MarketPricing } from "@/lib/commerce/markets";
+import { applyMarketToCard, applyMarketToProduct, orderMarketInfo, type MarketPricing } from "@/lib/commerce/markets";
 import type { ProductInput } from "@/lib/schemas/product";
 import type { CollectionInput } from "@/lib/schemas/collection";
 
@@ -235,6 +235,10 @@ export function adminOrderListItem(row: OrderListRow) {
 type OrderDetailShape = {
   order: OrderCommon & {
     note: string | null;
+    marketId: string | null;
+    marketPriceAdjustmentBps: number;
+    presentmentCurrencyCode: string | null;
+    presentmentExchangeRate: { toString(): string } | null;
     subtotalPrice: number;
     totalShippingPrice: number;
     totalTax: number;
@@ -271,6 +275,7 @@ export function adminOrder(detail: OrderDetailShape) {
       o.lineItems.reduce((sum, l) => sum + l.quantity, 0),
     ),
     note: o.note,
+    market: orderMarketInfo(o),
     processedAt: iso(o.processedAt),
     updatedAt: iso(o.updatedAt),
     subtotalPrice: o.subtotalPrice,

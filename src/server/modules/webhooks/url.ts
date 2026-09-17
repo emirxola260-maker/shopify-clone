@@ -17,7 +17,14 @@ import { UserError } from "@/lib/action";
 
 const MAX_LENGTH = 2048;
 
-const flag = (name: string) => process.env[name] === "1" || process.env[name] === "true";
+/**
+ * The two bypasses are unreachable in production rather than merely documented against: together
+ * they disable this whole guard, and what a delivery reads back is shown in Settings › Webhooks,
+ * so an operator who set them on a deployed instance would have a non-blind read-SSRF. The repo's
+ * convention for a development-only affordance is this same NODE_ENV hard stop (see
+ * src/app/(platform)/dev/mail/page.tsx).
+ */
+const flag = (name: string) => process.env.NODE_ENV !== "production" && (process.env[name] === "1" || process.env[name] === "true");
 
 /** Development only: lets the local receiver in the e2e spec answer on http://127.0.0.1. */
 export const allowsHttp = () => flag("WEBHOOK_ALLOW_HTTP");

@@ -7,6 +7,7 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { formatMoney } from "@/lib/money";
+import { marketPrice } from "@/lib/commerce/markets";
 import { cn } from "@/lib/utils";
 import type { DraftPickerProduct } from "@/server/modules/draft-orders/types";
 import { searchDraftProductsAction } from "./actions";
@@ -26,11 +27,17 @@ function stockText(v: DraftPickerProduct["variants"][number]) {
  *
  * `search` lets another screen reuse the picker with its own server action (the order editor asks
  * for orders:write, not draft_orders:write); it defaults to the draft editor's own.
+ *
+ * `priceAdjustmentBps` is the market adjustment the caller will charge these variants at. The order
+ * editor prices an added line with `marketPrice(variant.price, order.marketPriceAdjustmentBps)`, so
+ * without it a +20% order would show $25.00 here and $30.00 the moment the item lands in the list.
+ * Draft orders apply no adjustment and pass nothing.
  */
 export function ProductPicker({
   handle,
   currency,
   initialQuery,
+  priceAdjustmentBps = 0,
   search,
   onClose,
   onAdd,
@@ -38,10 +45,12 @@ export function ProductPicker({
   handle: string;
   currency: string;
   initialQuery: string;
+  priceAdjustmentBps?: number;
   search?: (handle: string, q: string) => Promise<DraftPickerProduct[]>;
   onClose: () => void;
   onAdd: (picked: PickedVariant[]) => void;
 }) {
+  const price = (amount: number) => formatMoney(marketPrice(amount, priceAdjustmentBps), currency);
   const [q, setQ] = useState(initialQuery);
   const [results, setResults] = useState<DraftPickerProduct[] | null>(null);
   const [picked, setPicked] = useState<Map<string, PickedVariant>>(new Map());
@@ -138,7 +147,7 @@ export function ProductPicker({
                         </div>
                       </td>
                       <td className={cn("px-2 py-2 text-right text-[var(--p-text-subdued)]", v.available !== null && v.available <= 0 && "text-[var(--p-critical)]")}>{stockText(v)}</td>
-                      <td className="px-3 py-2 text-right tabular-nums">{formatMoney(v.price, currency)}</td>
+                      <td className="px-3 py-2 text-right tabular-nums">{price(v.price)}</td>
                     </tr>
                   );
                 }
@@ -168,7 +177,7 @@ export function ProductPicker({
                         </div>
                       </td>
                       <td className={cn("px-2 py-1.5 text-right text-[var(--p-text-subdued)]", v.available !== null && v.available <= 0 && "text-[var(--p-critical)]")}>{stockText(v)}</td>
-                      <td className="px-3 py-1.5 text-right tabular-nums">{formatMoney(v.price, currency)}</td>
+                      <td className="px-3 py-1.5 text-right tabular-nums">{price(v.price)}</td>
                     </tr>
                   )),
                 ];

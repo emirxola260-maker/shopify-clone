@@ -144,6 +144,19 @@ export function unitsHeldByReturn(r: ReturnState, lineItemId: string): number {
 }
 
 /**
+ * Units of a line this return holds that are *still on the order*.
+ *
+ * A refund settled through the return has already decremented `LineItem.currentQuantity`, so
+ * subtracting those units from it a second time counts them twice — which is how a settled return
+ * made a line that still had unshipped units look untouchable. Only units the return holds and the
+ * order still carries are spoken for.
+ */
+export function unitsHeldOnOrder(r: ReturnState, lineItemId: string): number {
+  const refunded = r.lines.filter((l) => l.lineItemId === lineItemId).reduce((s, l) => s + l.refundedQuantity, 0);
+  return Math.max(0, unitsHeldByReturn(r, lineItemId) - refunded);
+}
+
+/**
  * Units of a refund that came off shipped stock rather than off an open fulfillment order.
  * `refundedQuantity` alone cannot tell the two apart, so the line's open remaining quantity
  * says how many of the ordered units are still waiting to ship; whatever is neither shipped nor

@@ -27,10 +27,13 @@ export interface OrderEditLineState {
   id: string;
   name: string;
   currentQuantity: number;
-  fulfilledQuantity: number;
   /** units still on an open fulfillment order — the pool `createRefund` takes unshipped units from */
   openRemaining: number;
-  /** units a live return is holding: they are on their way back and cannot also be removed */
+  /**
+   * units a live return is holding that are *still on the order*: they are on their way back and
+   * cannot also be removed. A return the customer's refund already settled holds nothing here —
+   * those units left `currentQuantity` when the refund committed.
+   */
   heldByReturns: number;
 }
 
@@ -92,7 +95,9 @@ export type OrderEditErrorCode =
   | "INVALID_QUANTITY"
   | "QUANTITY_EXCEEDS_REMOVABLE"
   | "INSUFFICIENT_STOCK"
-  | "REFUND_ENGINE";
+  | "REFUND_ENGINE"
+  /** an item was added to an edit whose first half is already saved; that half can't take more */
+  | "RESUME_ADDITIONS_LOCKED";
 
 export interface OrderEditError {
   code: OrderEditErrorCode;
@@ -128,6 +133,21 @@ export interface PlannedRemoval {
   total: number;
 }
 
+/**
+ * What an edit whose first transaction already committed has *already* written.
+ *
+ * Its items are on the order and inside every total the state carries, so a plan for such an edit
+ * prices only the half a save would still write — and says so here, rather than pricing the whole
+ * draft again against an order that already contains half of it.
+ */
+export interface OrderEditResume {
+  /** the items the first attempt put on the order */
+  additions: readonly PlannedAddition[];
+  added: { subtotal: number; tax: number; total: number };
+  /** the removal half went through too, so a save now only finishes the bookkeeping */
+  refunded: boolean;
+}
+
 export interface OrderEditPlan {
   additions: PlannedAddition[];
   removals: PlannedRemoval[];
@@ -152,18 +172,29 @@ export interface OrderEditPlan {
   errors: OrderEditError[];
   /** nothing was asked for */
   empty: boolean;
+  /** set only when this plan resumes a half-saved edit; `added`/`amountDue` then cover the rest */
+  resuming?: OrderEditResume;
 }
 
 const sum = (xs: number[]) => xs.reduce((a, b) => a + b, 0);
 
-/** The largest number of units of a line an edit may take off. */
+/**
+ * The largest number of units of a line an edit may take off.
+ *
+ * The unshipped count is `min(currentQuantity, openRemaining)` — the same two numbers `createRefund`
+ * uses to decide how many units come off a fulfillment order — and deliberately *not*
+ * `currentQuantity − fulfilledQuantity`, which stops being the unshipped count the moment a refund
+ * takes shipped units off the line: `currentQuantity` drops while `fulfilledQuantity` stays, the
+ * difference goes negative, and the screen refuses a unit that is unshipped and still sitting on an
+ * open fulfillment order — with a reason ("it has shipped") that isn't true. Every settled return
+ * leaves exactly that state behind, which is why the refund screen's loader already avoids it.
+ */
 export function removableUnits(line: OrderEditLineState): number {
   return Math.max(
     0,
     Math.min(
-      // fulfilled units are gone: undoing a shipment is the Fulfillments card's job
-      line.currentQuantity - line.fulfilledQuantity,
-      // and only units a fulfillment order still holds can leave one
+      // only units a fulfillment order still holds can leave one, and never more than the line has
+      line.currentQuantity,
       line.openRemaining,
       // a unit the customer is posting back is already spoken for
       line.currentQuantity - line.heldByReturns,

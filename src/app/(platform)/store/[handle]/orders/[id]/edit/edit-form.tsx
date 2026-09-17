@@ -81,14 +81,16 @@ export function OrderEditForm({ handle, data }: { handle: string; data: OrderEdi
   const pending = preview.key !== requestKey;
 
   // Debounced recompute through the same engine the save uses; an answer for an older input is
-  // dropped (also when the input changes back to what is shown while a request is in flight).
+  // dropped (also when the input changes back to what is shown while a request is in flight). The
+  // submission id goes with it, so once half of this edit is saved the plan describes the rest of
+  // it rather than the whole draft.
   useEffect(() => {
     const seq = ++requestSeq.current;
     if (preview.key === requestKey) return;
     const timer = setTimeout(async () => {
       let next: { plan: OrderEditPlan | null; error: string | null };
       try {
-        const res = await previewOrderEditAction(handle, data.orderId, request);
+        const res = await previewOrderEditAction(handle, data.orderId, request, submitKey.current);
         next = res.ok ? { plan: res.data, error: null } : { plan: null, error: res.error };
       } catch {
         next = { plan: null, error: "The edit couldn't be calculated. Try again." };
@@ -106,6 +108,12 @@ export function OrderEditForm({ handle, data }: { handle: string; data: OrderEdi
   const otherErrors = engineErrors.filter((e) => !e.lineItemId && !e.variantId);
   const banners = [preview.error, submitError, ...otherErrors.map((e) => e.message)].filter((m): m is string => Boolean(m));
 
+  // Half of this edit is already on the order (its first transaction committed, the refund was
+  // refused). The plan then prices only what a save would still write, and the screen has to say so
+  // — otherwise every figure here would double-count the items that are already there.
+  const resuming = pending ? null : (plan.resuming ?? null);
+  /** Where the added half's figures come from: the anchor on a resume, this plan otherwise. */
+  const added: { additions: readonly { variantId: string; name: string; quantity: number; subtotal: number }[]; added: { subtotal: number; tax: number; total: number } } = resuming ?? plan;
   const changed = request.additions.length > 0 || request.removals.length > 0;
   const canSubmit = !pending && !submitting && !preview.error && engineErrors.length === 0 && changed;
   const editable = data.lines.filter((l) => l.quantity > 0);
@@ -154,6 +162,9 @@ export function OrderEditForm({ handle, data }: { handle: string; data: OrderEdi
         // Save resumes this edit rather than adding the same items a second time. (Nothing is lost
         // when the refusal did come before any write: the id then finds no edit to resume.)
         setSubmitError(res.error);
+        // and the numbers on screen may no longer describe what a save would do: the additions may
+        // have committed. Dropping the preview key re-runs it with this submission id.
+        setPreview((p) => ({ ...p, key: "" }));
         return void toast.error(res.error);
       }
       submitKey.current = null;
@@ -187,6 +198,20 @@ export function OrderEditForm({ handle, data }: { handle: string; data: OrderEdi
                   <li key={`${i}:${m}`}>{m}</li>
                 ))}
               </ul>
+            </div>
+          )}
+
+          {resuming && (
+            <div role="status" className="flex gap-2 rounded-xl border border-[var(--p-border)] bg-[var(--p-surface-subdued)] px-4 py-3 text-[13px]">
+              <AlertCircle className="mt-0.5 size-4 shrink-0 text-[var(--p-text-subdued)]" aria-hidden />
+              <p>
+                {resuming.additions.length > 0
+                  ? `${resuming.additions.map((a) => `${a.quantity} × ${a.name}`).join(", ")} ${resuming.additions.length === 1 ? "is" : "are"} already on this order: the first half of this edit saved. `
+                  : "The first half of this edit is already saved. "}
+                {resuming.refunded
+                  ? "So is the refund — saving again only finishes recording the edit."
+                  : "Saving again finishes it by taking off what you've chosen; nothing more can be added to it."}
+              </p>
             </div>
           )}
 
@@ -225,7 +250,8 @@ export function OrderEditForm({ handle, data }: { handle: string; data: OrderEdi
             ) : (
               <ul className="space-y-2">
                 {draft.added.map((a) => {
-                  const planned = plan.additions.find((p) => p.variantId === a.variantId);
+                  // on a resume the plan adds nothing more, so the price shown is the one that was written
+                  const planned = added.additions.find((p) => p.variantId === a.variantId);
                   const error = variantError(a.variantId);
                   return (
                     <li key={a.variantId} aria-label={a.name} className="flex items-center gap-3 border-t border-[var(--p-border)] py-2 text-[13px] first:border-t-0 first:pt-0">
@@ -281,8 +307,12 @@ export function OrderEditForm({ handle, data }: { handle: string; data: OrderEdi
             }
           >
             <dl className={cn("space-y-2 text-[13px] transition-opacity", pending && "opacity-60")}>
-              <Row label="Added" hint={plan.additions.length ? `${plan.additions.reduce((s, a) => s + a.quantity, 0)} items` : undefined} value={money(plan.added.subtotal)} />
-              <Row label={data.taxesIncluded ? "Tax on added items (included)" : "Tax on added items"} value={money(plan.added.tax)} />
+              <Row
+                label={resuming ? "Added (already saved)" : "Added"}
+                hint={added.additions.length ? `${added.additions.reduce((total: number, a) => total + a.quantity, 0)} items` : undefined}
+                value={money(added.added.subtotal)}
+              />
+              <Row label={data.taxesIncluded ? "Tax on added items (included)" : "Tax on added items"} value={money(added.added.tax)} />
               <Row label="Removed" hint={plan.removals.length ? `${plan.removals.reduce((s, r) => s + r.quantity, 0)} items` : undefined} value={`−${money(plan.removed.subtotal)}`} />
               <div className="border-t border-[var(--p-border)] pt-2">
                 <Row label="New order total" value={money(plan.newOrderTotal)} strong />
@@ -291,7 +321,11 @@ export function OrderEditForm({ handle, data }: { handle: string; data: OrderEdi
                 {/* two figures, never one: a paid order refunds the removed units and still owes for the added ones */}
                 <Row label="Customer owes" value={money(plan.newTotalOutstanding)} strong />
                 <p className="text-xs text-[var(--p-text-subdued)]">
-                  {plan.amountDue > 0 ? `${money(plan.amountDue)} of that is new. Collect it with Mark as paid on the order.` : "Nothing new to collect."}
+                  {plan.amountDue > 0
+                    ? `${money(plan.amountDue)} of that is new. Collect it with Mark as paid on the order.`
+                    : resuming && resuming.added.total > 0
+                      ? `${money(resuming.added.total)} of that was added by the saved half of this edit. Collect it with Mark as paid on the order.`
+                      : "Nothing new to collect."}
                 </p>
                 <Row label="Refunded to the customer" value={money(plan.amountToRefund)} strong />
                 <p className="text-xs text-[var(--p-text-subdued)]">
@@ -319,7 +353,17 @@ export function OrderEditForm({ handle, data }: { handle: string; data: OrderEdi
         </div>
       </div>
 
-      {picking && <ProductPicker handle={handle} currency={data.currency} initialQuery="" search={searchOrderEditProductsAction} onClose={() => setPicking(false)} onAdd={addPicked} />}
+      {picking && (
+        <ProductPicker
+          handle={handle}
+          currency={data.currency}
+          initialQuery=""
+          priceAdjustmentBps={data.marketPriceAdjustmentBps}
+          search={searchOrderEditProductsAction}
+          onClose={() => setPicking(false)}
+          onAdd={addPicked}
+        />
+      )}
 
       <AlertDialog open={confirming} onOpenChange={(o) => !o && !submitting && setConfirming(false)}>
         <AlertDialogContent>
@@ -327,10 +371,17 @@ export function OrderEditForm({ handle, data }: { handle: string; data: OrderEdi
             <AlertDialogTitle>Save these changes?</AlertDialogTitle>
             <AlertDialogDescription>
               {[
-                plan.additions.length ? `${plan.additions.map((a) => `${a.quantity} × ${a.name}`).join(", ")} will be added, and the customer will owe ${money(plan.amountDue)} more.` : null,
+                resuming
+                  ? resuming.additions.length
+                    ? `${resuming.additions.map((a) => `${a.quantity} × ${a.name}`).join(", ")} ${resuming.additions.length === 1 ? "is" : "are"} already on this order and nothing more will be added.`
+                    : "Nothing more will be added to this edit."
+                  : plan.additions.length
+                    ? `${plan.additions.map((a) => `${a.quantity} × ${a.name}`).join(", ")} will be added, and the customer will owe ${money(plan.amountDue)} more.`
+                    : null,
                 plan.removals.length
                   ? `${plan.removals.map((r) => `${r.quantity} × ${r.name}`).join(", ")} will come off the order${plan.amountToRefund > 0 ? ` and ${money(plan.amountToRefund)} will go back to ${data.gatewayName ?? "the original payment"}` : ""}. Tracked items go back into stock.`
                   : null,
+                resuming?.refunded ? "The refund is already recorded; saving finishes the edit." : null,
               ]
                 .filter(Boolean)
                 .join(" ")}

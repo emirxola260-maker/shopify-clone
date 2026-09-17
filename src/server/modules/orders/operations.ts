@@ -36,6 +36,9 @@ const FULFILLMENT_PROGRESS: Record<string, number> = { UNFULFILLED: 0, ON_HOLD: 
 /** The columns a webhook receiver would notice; everything else on an order is derived from them. */
 const WATCHED = ["financialStatus", "fulfillmentStatus", "totalReceived", "totalRefunded", "totalCapturable", "netPayment", "totalOutstanding", "closedAt"] as const;
 
+/** The subset of WATCHED that is money. A shipment moves none of it, which is what makes it a tell. */
+const MONEY_WATCHED = ["financialStatus", "totalReceived", "totalRefunded", "totalCapturable", "netPayment", "totalOutstanding"] as const;
+
 type OrderStateRow = Record<string, unknown>;
 
 /**
@@ -44,7 +47,7 @@ type OrderStateRow = Record<string, unknown>;
  * recompute, and at most one orders/updated per merchant action (the `once` key collapses a second
  * recompute in the same transaction) — order editing relies on that.
  */
-async function emitOrderTransition(tx: Tx, storeId: string, before: OrderStateRow, after: OrderStateRow, suppressUpdated = false) {
+async function emitOrderTransition(tx: Tx, storeId: string, before: OrderStateRow, after: OrderStateRow, opts: { suppressUpdated?: boolean; unitsFulfilled?: number } = {}) {
   const orderId = after.id as string;
   const payload = () => orderPayload(tx, storeId, orderId);
   let queued = 0;
@@ -55,17 +58,27 @@ async function emitOrderTransition(tx: Tx, storeId: string, before: OrderStateRo
   }
   const beforeProgress = FULFILLMENT_PROGRESS[String(before.fulfillmentStatus)] ?? 0;
   const afterProgress = FULFILLMENT_PROGRESS[String(after.fulfillmentStatus)] ?? 0;
-  if (afterProgress > beforeProgress && after.fulfillmentStatus === "FULFILLED") {
+  /*
+   * The derived status is not on its own a measure of progress. `fulfillmentStatus()` reads
+   * FULFILLED from "nothing remains and something shipped", so a refund or an order edit that takes
+   * the last *unshipped* units off the order closes its fulfillment order and raises the status
+   * without anything having been sent. Only units this write actually shipped count, which is why
+   * the number comes from the caller: `createFulfillment` is the one path that ships any.
+   */
+  const movedForward = (opts.unitsFulfilled ?? 0) > 0 && afterProgress > beforeProgress;
+  // a shipment moves no money, so if money moved too this write is more than the shipment topic says
+  const moneyMoved = MONEY_WATCHED.some((key) => String(before[key] ?? "") !== String(after[key] ?? ""));
+  if (movedForward && after.fulfillmentStatus === "FULFILLED") {
     queued += await emitWebhook(tx, storeId, "ORDERS_FULFILLED", payload);
-    specific = true;
-  } else if (afterProgress > beforeProgress && after.fulfillmentStatus === "PARTIALLY_FULFILLED") {
+    specific ||= !moneyMoved;
+  } else if (movedForward && after.fulfillmentStatus === "PARTIALLY_FULFILLED") {
     queued += await emitWebhook(tx, storeId, "ORDERS_PARTIALLY_FULFILLED", payload);
-    specific = true;
+    specific ||= !moneyMoved;
   }
-  // a shipment that was undone, money that moved, an order that closed: no topic of its own, but the
-  // receiver still has to hear about it
+  // a shipment that was undone, items taken off, money that moved, an order that closed: no topic of
+  // its own, but the receiver still has to hear about it
   const moved = WATCHED.some((key) => String(before[key] ?? "") !== String(after[key] ?? ""));
-  if (!specific && moved && !suppressUpdated) queued += await emitWebhook(tx, storeId, "ORDERS_UPDATED", payload, { once: `orders/updated:${orderId}` });
+  if (!specific && moved && !opts.suppressUpdated) queued += await emitWebhook(tx, storeId, "ORDERS_UPDATED", payload, { once: `orders/updated:${orderId}` });
   return queued;
 }
 
@@ -84,8 +97,13 @@ export async function emitOrderUpdated(tx: Tx, storeId: string, orderId: string)
  * `suppressOrderUpdated`: this is one step of a larger merchant action whose *last* transaction
  * emits the single orders/updated (order editing writes in three transactions, so the `once` key,
  * which only lives as long as one transaction, cannot collapse them).
+ *
+ * `unitsFulfilled`: how many units this write actually shipped. Without it the derived status alone
+ * would report a removal as progress, so it defaults to "none" and only `createFulfillment` passes
+ * a number; a path that ships units and forgets it loses the specific topic but still emits
+ * orders/updated, which is the safe way round.
  */
-export async function recomputeOrder(tx: Tx, orderId: string, opts: { suppressWebhooks?: boolean; suppressOrderUpdated?: boolean } = {}) {
+export async function recomputeOrder(tx: Tx, orderId: string, opts: { suppressWebhooks?: boolean; suppressOrderUpdated?: boolean; unitsFulfilled?: number } = {}) {
   const order = await tx.order.findUniqueOrThrow({
     where: { id: orderId },
     include: { transactions: true, fulfillmentOrders: { include: { lineItems: true } }, lineItems: { include: { _count: { select: { giftCards: true } } } } },
@@ -136,7 +154,9 @@ export async function recomputeOrder(tx: Tx, orderId: string, opts: { suppressWe
       closedAt: close ? (order.closedAt ?? new Date()) : null,
     },
   });
-  if (!opts.suppressWebhooks) await emitOrderTransition(tx, order.storeId, order as unknown as OrderStateRow, updated as unknown as OrderStateRow, opts.suppressOrderUpdated);
+  if (!opts.suppressWebhooks) {
+    await emitOrderTransition(tx, order.storeId, order as unknown as OrderStateRow, updated as unknown as OrderStateRow, { suppressUpdated: opts.suppressOrderUpdated, unitsFulfilled: opts.unitsFulfilled });
+  }
   return updated;
 }
 
@@ -306,7 +326,7 @@ export async function createFulfillment(storeId: string, orderId: string, raw: u
     await tx.fulfillmentOrder.update({ where: { id: fo.id }, data: { status } });
     await logOrderEvent(tx, storeId, orderId, "fulfilled", `${total} item${total === 1 ? "" : "s"} ${pickup ? "marked ready for pickup" : "fulfilled"}${input.tracking?.number ? ` (tracking ${input.tracking.number})` : ""}`, { userId });
     await emitWebhook(tx, storeId, "FULFILLMENTS_CREATE", () => fulfillmentPayload(tx, storeId, fulfillment.id));
-    await recomputeOrder(tx, orderId);
+    await recomputeOrder(tx, orderId, { unitsFulfilled: total });
     if (input.notifyCustomer) {
       await enqueue(tx, "SEND_EMAIL", { kind: pickup ? "READY_FOR_PICKUP" : "SHIPPING_CONFIRMATION", orderId, fulfillmentId: fulfillment.id }, { storeId });
     }

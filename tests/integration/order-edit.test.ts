@@ -10,9 +10,10 @@ import { createSubscription, deleteSubscription } from "@/server/modules/webhook
 import { renderNotificationPreview } from "@/server/modules/notifications";
 import { NOTIFICATIONS, SENDABLE_KINDS, kindFromSlug, notificationSlug } from "@/server/modules/notifications/catalog";
 import { saveNotificationSchema } from "@/server/modules/notifications/validation";
-import { topicWire } from "@/server/modules/webhooks/topics";
+import { EMITTED_TOPICS, topicWire } from "@/server/modules/webhooks/topics";
 import type { ProductInput, VariantInput } from "@/lib/schemas/product";
 import { createTestStore } from "../support/fixtures";
+import { NEVER_SENT } from "../support/webhook-secrets";
 
 /**
  * Order editing against the real database (docs/PLAN.md Appendix Q). Orders are paid manually, so
@@ -528,6 +529,50 @@ describe("an edit that is interrupted between its transactions", () => {
     expect((await db.event.findFirstOrThrow({ where: { subjectId: orderId, action: "edited" } })).message).toBe("Order edited: added 1 × Window Mug ($11.00 owed)");
   });
 
+  it("prices only the half a save would still write, and refuses an item picked after the refusal", async () => {
+    const { orderId, lineId } = await sold("Drift Tee", 2);
+    const mug = await makeVariant("Drift Mug", { price: 1500 });
+    const cap = await makeVariant("Drift Cap", { price: 800, available: 5 });
+    const capBefore = await level(cap);
+    const id = crypto.randomUUID();
+    const draft = { additions: [{ variantId: mug.id, quantity: 1 }], removals: [{ lineItemId: lineId, quantity: 1 }] };
+
+    const first = await previewOrderEdit(ctx.store.id, orderId, draft);
+    expect([first.added.total, first.amountToRefund, first.newOrderTotal]).toEqual([1500, 2500, 6500]);
+
+    // the additions commit, the refund is refused, and the screen keeps this submission's id
+    refundHook.before = async () => {
+      throw new UserError("The refund was declined.");
+    };
+    expect(await userError(editOrder(ctx.store.id, orderId, { id, ...draft }, null))).toContain("already on this order");
+    expect((await lineRows(orderId)).filter((l) => l.orderEditId === id)).toHaveLength(1);
+
+    // The same draft, previewed with that id. The mug is on the order now and inside its totals, so
+    // pricing the draft in full would promise $15.00 more than a save can write.
+    const resumed = await previewOrderEdit(ctx.store.id, orderId, draft, id);
+    expect(resumed.resuming).toMatchObject({ added: { subtotal: 1500, total: 1500 }, refunded: false });
+    expect(resumed.resuming!.additions.map((a) => [a.name, a.quantity, a.total])).toEqual([["Drift Mug", 1, 1500]]);
+    expect([resumed.added.total, resumed.amountDue]).toEqual([0, 0]);
+    expect([resumed.newOrderTotal, resumed.amountToRefund]).toEqual([6500, 2500]);
+    expect(resumed.errors).toEqual([]);
+
+    // an item picked after the refusal belongs to no half of this edit, and is named rather than dropped
+    const withCap = { additions: [...draft.additions, { variantId: cap.id, quantity: 1 }], removals: draft.removals };
+    const locked = await previewOrderEdit(ctx.store.id, orderId, withCap, id);
+    expect(locked.errors.map((e) => e.code)).toEqual(["RESUME_ADDITIONS_LOCKED"]);
+    expect(locked.errors[0].message).toContain("Drift Cap");
+    expect(await userError(editOrder(ctx.store.id, orderId, { id, ...withCap }, null))).toContain("Drift Cap");
+    expect((await level(cap)).available).toBe(capBefore.available);
+
+    // and what the save writes is what the resumed preview said
+    const saved = await editOrder(ctx.store.id, orderId, { id, ...draft }, null);
+    expect([saved.added.total, saved.removed.total, saved.amountRefunded]).toEqual([1500, 2500, 2500]);
+    const order = await orderRow(orderId);
+    expect([order.totalPrice, order.currentTotalPrice]).toEqual([resumed.newOrderTotal, resumed.newCurrentTotal]);
+    expect(order.totalOutstanding).toBe(resumed.newTotalOutstanding);
+    expect((await lineRows(orderId)).filter((l) => l.variantId === cap.id)).toHaveLength(0);
+  });
+
   it("finishes an edit whose refund committed before the last transaction ran", async () => {
     const { orderId, lineId } = await sold("Resume Tee", 2);
     const extra = await makeVariant("Resume Mug", { price: 900 });
@@ -677,6 +722,29 @@ describe("what an edit refuses", () => {
     expect(await db.lineItem.findUniqueOrThrow({ where: { id: lineId } })).toMatchObject({ currentQuantity: 2, fulfilledQuantity: 2, refundedQuantity: 1 });
     expect(await db.return.count({ where: { orderId, status: "OPEN" } })).toBe(1);
   });
+
+  it("still offers the unshipped unit once a return's refund has settled the shipped ones", async () => {
+    const { orderId, lineId } = await sold("Settled Tee", 3);
+    await fulfil(orderId, [{ lineItemId: lineId, quantity: 2 }]);
+    const created = await createReturn(ctx.store.id, orderId, { lines: [{ lineItemId: lineId, quantity: 2, reason: "UNWANTED" }], note: null, requested: false }, null);
+    await createRefund(
+      ctx.store.id,
+      orderId,
+      { returnId: created.id, lines: [{ lineItemId: lineId, quantity: 2, restockType: "NO_RESTOCK" }], amount: 5000, notifyCustomer: false, idempotencyKey: crypto.randomUUID() },
+      null,
+    );
+
+    // the state a settled return leaves: currentQuantity is now *below* fulfilledQuantity, and the
+    // return holds units the refund has already taken off the line. Neither makes the third unit —
+    // never shipped, still on the open fulfillment order — any less removable.
+    expect(await db.lineItem.findUniqueOrThrow({ where: { id: lineId } })).toMatchObject({ quantity: 3, currentQuantity: 1, fulfilledQuantity: 2, refundedQuantity: 2 });
+    const state = await getOrderEditState(ctx.store.id, orderId);
+    expect(state.lines[0]).toMatchObject({ quantity: 1, fulfilledQuantity: 2, removable: 1 });
+    expect((await previewOrderEdit(ctx.store.id, orderId, { additions: [], removals: [{ lineItemId: lineId, quantity: 1 }] })).errors).toEqual([]);
+
+    await edit(orderId, { removals: [{ lineItemId: lineId, quantity: 1 }] });
+    expect(await db.lineItem.findUniqueOrThrow({ where: { id: lineId } })).toMatchObject({ currentQuantity: 0, refundedQuantity: 3 });
+  });
 });
 
 // ───────────── webhooks ─────────────
@@ -721,8 +789,59 @@ describe("webhooks", () => {
       });
       expect((envelope.data.addedLineItems as Record<string, unknown>[])[0]).toMatchObject({ quantity: 1, originalUnitPrice: 1300, title: "Hook Mug" });
       expect((envelope.data.removedLineItems as Record<string, unknown>[])[0]).toMatchObject({ lineItemId: lineId, quantity: 1, restockType: "CANCEL" });
-      // nothing secret travels
-      expect(JSON.stringify(envelope)).not.toContain("statusPageToken");
+      // nothing secret travels — the whole deny-list, the way the webhooks and returns suites hold it
+      const json = JSON.stringify(envelope);
+      for (const secret of NEVER_SENT) expect(json, `the order_edits/create payload mentions ${secret}`).not.toContain(secret);
+    } finally {
+      for (const s of subs) await deleteSubscription(ctx.store.id, s.subscription.id, null);
+    }
+  });
+
+  it("never calls a removal a shipment, and still says the money moved", async () => {
+    // every topic the platform emits, so a topic that should not have gone out is visible here
+    const subs = [];
+    for (const topic of EMITTED_TOPICS) subs.push(await createSubscription(ctx.store.id, { topic, uri: `http://127.0.0.1:9/${topic.toLowerCase()}`, enabled: true }));
+    const sent = async () => {
+      const rows = await db.webhookDelivery.findMany({ where: { storeId: ctx.store.id }, orderBy: { createdAt: "asc" } });
+      return rows.map((r) => topicWire(r.topic));
+    };
+    try {
+      const { orderId, lineId } = await sold("Ladder Tee", 2);
+      await db.webhookDelivery.deleteMany({ where: { storeId: ctx.store.id } });
+
+      // one unit really ships: that is progress, and it gets the specific topic instead of an update
+      await fulfil(orderId, [{ lineItemId: lineId, quantity: 1 }]);
+      const shipping = await sent();
+      expect(shipping).toContain("orders/partially_fulfilled");
+      expect(shipping).not.toContain("orders/updated");
+      await db.webhookDelivery.deleteMany({ where: { storeId: ctx.store.id } });
+
+      // now the last *unshipped* unit is refunded off. Nothing ships, so nothing is fulfilled —
+      // although the derived status rises to FULFILLED, because nothing remains to ship.
+      await createRefund(
+        ctx.store.id,
+        orderId,
+        { lines: [{ lineItemId: lineId, quantity: 1, restockType: "CANCEL" }], amount: null, notifyCustomer: false, idempotencyKey: crypto.randomUUID() },
+        null,
+      );
+      expect((await orderRow(orderId)).fulfillmentStatus).toBe("FULFILLED");
+      const removing = await sent();
+      expect(removing).not.toContain("orders/fulfilled");
+      expect(removing).not.toContain("orders/partially_fulfilled");
+      // and the update the false shipment topic used to swallow: financialStatus, totalRefunded and
+      // currentTotalPrice all moved, and orders/updated is the only topic that carries them
+      expect(removing.filter((t) => t === "orders/updated")).toHaveLength(1);
+      expect(removing.filter((t) => t === "refunds/create")).toHaveLength(1);
+
+      // the same through an edit's removal half
+      const { orderId: editedId, lineId: editedLine } = await sold("Ladder Mug", 2, { price: 1200 });
+      await fulfil(editedId, [{ lineItemId: editedLine, quantity: 1 }]);
+      await db.webhookDelivery.deleteMany({ where: { storeId: ctx.store.id } });
+      await edit(editedId, { removals: [{ lineItemId: editedLine, quantity: 1 }] });
+      const edited = await sent();
+      expect(edited).not.toContain("orders/fulfilled");
+      expect(edited.filter((t) => t === "orders/updated")).toHaveLength(1);
+      expect(edited.filter((t) => t === "order_edits/create")).toHaveLength(1);
     } finally {
       for (const s of subs) await deleteSubscription(ctx.store.id, s.subscription.id, null);
     }

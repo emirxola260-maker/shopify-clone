@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import * as z from "zod";
 
 /**
@@ -295,7 +295,8 @@ describe("rate-limit arithmetic", () => {
     });
   });
 
-  it("keys an anonymous caller by a hash that holds no address", () => {
+  it("keys an anonymous caller by a hash that holds no address, behind a proxy that sets one", () => {
+    // TRUSTED_PROXY_HEADERS is set for the whole suite (vitest.config.ts): this is the deployed shape
     const from = (ip: string) => anonKey(new Request(url(), { headers: { "x-forwarded-for": ip } }));
     const key = from("203.0.113.9");
     expect(key.startsWith("anon:")).toBe(true);
@@ -310,5 +311,25 @@ describe("rate-limit arithmetic", () => {
     // and the platform's own header beats anything the caller sent
     expect(anonKey(new Request(url(), { headers: { "x-forwarded-for": "198.51.100.5", "x-real-ip": "203.0.113.9" } }))).toBe(key);
     expect(anonKey(new Request(url()))).toMatch(/^anon:[0-9a-f]{32}$/);
+  });
+
+  it("believes neither header when no proxy is declared, so a token hunt can't rotate its way out", () => {
+    // With nothing in front of us both headers are client text — the *last* forwarded entry as
+    // forgeable as the first — so a rotating caller would get a fresh 60-failures window per
+    // request, which is the one thing this counter exists to stop. Everyone shares "unknown".
+    vi.stubEnv("TRUSTED_PROXY_HEADERS", "");
+    vi.stubEnv("VERCEL", "");
+    try {
+      const shared = anonKey(new Request(url()));
+      const spoofed: Record<string, string>[] = [{ "x-real-ip": "198.51.100.1" }, { "x-real-ip": "198.51.100.2" }, { "x-forwarded-for": "198.51.100.3" }, { "x-forwarded-for": "10.0.0.1, 198.51.100.4" }];
+      for (const headers of spoofed) {
+        expect(anonKey(new Request(url(), { headers }))).toBe(shared);
+      }
+      // and the trusted deployment still separates them
+      vi.stubEnv("TRUSTED_PROXY_HEADERS", "1");
+      expect(anonKey(new Request(url(), { headers: { "x-real-ip": "198.51.100.1" } }))).not.toBe(shared);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 });

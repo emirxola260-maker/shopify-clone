@@ -19,17 +19,26 @@ import { orderAction } from "../../_lib/order-action";
  */
 
 const orderIdSchema = z.string().trim().min(1).max(100);
+const editIdSchema = z.uuid();
 const querySchema = z.string().trim().max(100).catch("");
 
-/** Recompute what the edit would add, remove, owe and refund, for the summary card. */
-export async function previewOrderEditAction(handle: string, orderId: string, raw: unknown): Promise<ActionResult<OrderEditPlan>> {
+/**
+ * Recompute what the edit would add, remove, owe and refund, for the summary card.
+ *
+ * `editId` is the submission id the screen is holding after a refusal, when it has one. The service
+ * needs it to recognise a half-saved edit: without it the preview would price the whole draft again
+ * against an order that already carries the items the first attempt committed.
+ */
+export async function previewOrderEditAction(handle: string, orderId: string, raw: unknown, editId?: string | null): Promise<ActionResult<OrderEditPlan>> {
   const id = orderIdSchema.safeParse(orderId);
   if (!id.success) return fail("Order not found");
   const parsed = parseInput(orderEditRequestSchema, raw);
   if (!parsed.ok) return fail(parsed.error, parsed.fieldErrors);
+  const edit = editId ? editIdSchema.safeParse(editId) : null;
+  if (edit && !edit.success) return fail("Refresh the page and try again");
   return orderAction(async () => {
     const { store } = await requireStore(handle, { orders: ["write"] });
-    return previewOrderEdit(store.id, id.data, parsed.data);
+    return previewOrderEdit(store.id, id.data, parsed.data, edit?.data ?? null);
   });
 }
 

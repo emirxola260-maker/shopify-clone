@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 /**
  * The SSRF guard. Every merchant-supplied URL goes through it twice — once when the endpoint is
@@ -133,6 +133,22 @@ describe("what is refused", () => {
     process.env.WEBHOOK_ALLOW_HTTP = "1";
     process.env.WEBHOOK_ALLOW_PRIVATE_HOSTS = "1";
     expect(await assertDeliverableUrl("http://127.0.0.1:4599/hook", fails)).toBe("http://127.0.0.1:4599/hook");
+  });
+
+  it("ignores both flags in production, whatever the environment says", async () => {
+    // Together they switch the whole guard off, and a delivery's answer is shown in Settings ›
+    // Webhooks — so in a deployed environment they would be a non-blind read-SSRF. The docs said
+    // "development only"; this is what makes it true.
+    vi.stubEnv("NODE_ENV", "production");
+    process.env.WEBHOOK_ALLOW_HTTP = "1";
+    process.env.WEBHOOK_ALLOW_PRIVATE_HOSTS = "1";
+    try {
+      expect(await reason("http://127.0.0.1:4599/hook", fails)).toMatch(/https/);
+      expect(await reason("http://169.254.169.254/latest/meta-data/", fails)).toMatch(/https/);
+      expect(await reason("https://169.254.169.254/latest/meta-data/", resolves("169.254.169.254"))).toMatch(/private address/);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 });
 

@@ -9,8 +9,8 @@ import { moveInventory } from "@/server/modules/inventory";
 import { indexStock, routeLines, type DeliveryMethodType } from "@/lib/commerce/routing";
 import { initialFulfillmentOrderStatus } from "@/lib/commerce/order-status";
 import { pickTaxAddress, type TaxAddress } from "@/lib/commerce/tax";
-import { unitsHeldByReturn } from "@/lib/commerce/returns";
-import { planOrderEdit, removableUnits, type OrderEditPlan, type OrderEditState, type OrderEditVariantState } from "@/lib/commerce/order-edit";
+import { unitsHeldOnOrder } from "@/lib/commerce/returns";
+import { planOrderEdit, removableUnits, type OrderEditPlan, type OrderEditResume, type OrderEditState, type OrderEditVariantState } from "@/lib/commerce/order-edit";
 import { orderEditInputSchema, orderEditRequestSchema, type OrderEditRequestInput } from "@/lib/schemas/order-edit";
 import { loadDraftTaxContext } from "@/server/modules/draft-orders";
 import { emitWebhook } from "@/server/modules/webhooks/emit";
@@ -199,9 +199,8 @@ async function editState(client: Client, storeId: string, order: EditOrder, vari
         id: li.id,
         name: li.name,
         currentQuantity: li.currentQuantity,
-        fulfilledQuantity: li.fulfilledQuantity,
         openRemaining: openRemainingOf(li),
-        heldByReturns: returns.reduce((s, r) => s + unitsHeldByReturn(r, li.id), 0),
+        heldByReturns: returns.reduce((s, r) => s + unitsHeldOnOrder(r, li.id), 0),
       })),
       variants: variantStates,
       refundState: toRefundState(order),
@@ -213,14 +212,110 @@ async function editState(client: Client, storeId: string, order: EditOrder, vari
   };
 }
 
+// ───────────────────────── resuming a half-saved edit ─────────────────────────
+
+/**
+ * An edit is three transactions and one id. When the refund half is refused the added items are
+ * already on the order, and the screen deliberately keeps the submission id and the whole draft so
+ * that saving again finishes *this* edit instead of adding the items twice.
+ *
+ * Everything below is what the preview and the service have to agree about for that to be honest:
+ * which half is already written, and that the draft cannot grow a new item in the meantime.
+ */
+
+/** Units already on the order under this edit, by variant. */
+const addedByVariant = (rows: readonly { variantId: string | null; quantity: number }[]) => {
+  const byVariant = new Map<string, number>();
+  for (const r of rows) if (r.variantId) byVariant.set(r.variantId, (byVariant.get(r.variantId) ?? 0) + r.quantity);
+  return byVariant;
+};
+
+/**
+ * Additions the request asks for that this edit has not already written. On a resume they can never
+ * be saved — the added half is closed — so they are named rather than silently dropped.
+ */
+function unwrittenAdditions(additions: readonly { variantId: string; quantity: number }[], written: Map<string, number>) {
+  const wanted = new Map<string, number>();
+  for (const a of additions) wanted.set(a.variantId, (wanted.get(a.variantId) ?? 0) + a.quantity);
+  return [...wanted].filter(([variantId, quantity]) => quantity > (written.get(variantId) ?? 0)).map(([variantId]) => variantId);
+}
+
+async function variantNames(client: Client, storeId: string, ids: readonly string[]): Promise<string[]> {
+  if (!ids.length) return [];
+  const rows = await client.productVariant.findMany({ where: { storeId, id: { in: [...ids] } }, select: { id: true, title: true, product: { select: { title: true } } } });
+  const byId = new Map(rows.map((v) => [v.id, v.title && v.title !== "Default Title" ? `${v.product.title} - ${v.title}` : v.product.title]));
+  return ids.map((id) => byId.get(id) ?? "That item");
+}
+
+const lockedAdditionsMessage = (names: readonly string[]) =>
+  `Part of this edit is already saved, so ${names.join(", ")} can't be added to it. Take ${names.length === 1 ? "it" : "them"} out of this edit and save to finish it, then add ${names.length === 1 ? "it" : "them"} in a new edit.`;
+
+type ResumeAnchor = OrderEditResume & { byVariant: Map<string, number> };
+
+/**
+ * What an unapplied `OrderEdit` with this id has already written, or null when the id is free (a
+ * first submission, or a refusal that came before anything was written). An *applied* edit is not a
+ * resume: `editOrder` replays it, and the screen has already navigated away.
+ */
+async function resumeAnchor(client: Client, storeId: string, orderId: string, editId: string): Promise<ResumeAnchor | null> {
+  const existing = await client.orderEdit.findUnique({ where: { id: editId } });
+  if (!existing || existing.orderId !== orderId || existing.storeId !== storeId || existing.appliedAt) return null;
+  const [rows, refund] = await Promise.all([
+    client.lineItem.findMany({
+      where: { orderId, orderEditId: editId },
+      select: { name: true, variantId: true, quantity: true, originalUnitPrice: true, discountedTotal: true, taxLines: { select: { price: true } } },
+      orderBy: { createdAt: "asc" },
+    }),
+    client.refund.findFirst({ where: { id: editId, orderId, storeId }, select: { id: true } }),
+  ]);
+  const additions = rows.map((r) => {
+    const tax = r.taxLines.reduce((total, t) => total + t.price, 0);
+    return {
+      variantId: r.variantId ?? "",
+      name: r.name,
+      quantity: r.quantity,
+      unitPrice: r.originalUnitPrice,
+      subtotal: r.discountedTotal,
+      taxLines: [],
+      tax,
+      total: r.discountedTotal + tax,
+      requiresShipping: false,
+      weightGrams: 0,
+      taxable: tax > 0,
+      isGiftCard: false,
+      tracked: false,
+    };
+  });
+  return {
+    additions,
+    added: { subtotal: existing.addedSubtotal, tax: existing.addedTax, total: existing.addedTotal },
+    refunded: Boolean(refund),
+    byVariant: addedByVariant(rows),
+  };
+}
+
 // ───────────────────────── reading ─────────────────────────
 
-/** The plan for a request, for the edit screen's summary. Nothing is written. */
-export async function previewOrderEdit(storeId: string, orderId: string, raw: unknown): Promise<OrderEditPlan> {
+/**
+ * The plan for a request, for the edit screen's summary. Nothing is written.
+ *
+ * `editId` is the submission id the screen is holding, if any. Without it a resumed edit would be
+ * re-planned in full against an order that already carries its added items, and the card and the
+ * confirmation dialog would name a total higher than the one a save writes — the opposite of this
+ * area's contract, that the number on screen is the number that is written.
+ */
+export async function previewOrderEdit(storeId: string, orderId: string, raw: unknown, editId?: string | null): Promise<OrderEditPlan> {
   const request = orderEditRequestSchema.parse(raw);
   const order = await loadOrder(db, storeId, orderId);
-  const { state } = await editState(db, storeId, order, request.additions.map((a) => a.variantId));
-  return planOrderEdit(state, request);
+  const resume = editId ? await resumeAnchor(db, storeId, orderId, editId) : null;
+  // the same narrowing `editOrder` does: a resumed edit owes only the half its first attempt missed
+  const planned: OrderEditRequestInput = resume ? { additions: [], removals: resume.refunded ? [] : request.removals } : request;
+  const { state } = await editState(db, storeId, order, planned.additions.map((a) => a.variantId));
+  const plan = planOrderEdit(state, planned);
+  if (!resume) return plan;
+  const locked = await variantNames(db, storeId, unwrittenAdditions(request.additions, resume.byVariant));
+  const errors = locked.length ? [...plan.errors, { code: "RESUME_ADDITIONS_LOCKED" as const, message: lockedAdditionsMessage(locked) }] : plan.errors;
+  return { ...plan, errors, resuming: { additions: resume.additions, added: resume.added, refunded: resume.refunded } };
 }
 
 /** One order line as the edit screen sees it: how many units may come off, and where they go back. */
@@ -564,7 +659,14 @@ export async function editOrder(storeId: string, orderId: string, raw: unknown, 
     // a resumed edit (its first attempt committed the additions but not the refund) only owes the
     // removal half; planning the additions again would gate them against stock they already took
     const resuming = Boolean(existing);
-    const alreadyAdded = resuming ? await tx.lineItem.count({ where: { orderId, orderEditId: editId } }) : 0;
+    const alreadyAdded = resuming ? await tx.lineItem.findMany({ where: { orderId, orderEditId: editId }, select: { variantId: true, quantity: true } }) : [];
+    // An item the merchant picked *after* the refusal belongs to no half of this edit: the added
+    // half is written and closed. Dropping it silently would report a save that did less than the
+    // screen asked for, so it is named and refused instead.
+    if (resuming) {
+      const locked = unwrittenAdditions(input.additions, addedByVariant(alreadyAdded));
+      if (locked.length) throw new UserError(lockedAdditionsMessage(await variantNames(tx, storeId, locked)));
+    }
     // …and an attempt that got as far as the refund owes nothing more at all. Re-planning those
     // removals would measure them against rows the refund has already decremented, and refuse an
     // edit that is one transaction from done — with a message ("it has shipped") that isn't true.
@@ -575,7 +677,7 @@ export async function editOrder(storeId: string, orderId: string, raw: unknown, 
       return {
         replayed: false,
         refunded: true,
-        hasAdditions: alreadyAdded > 0,
+        hasAdditions: alreadyAdded.length > 0,
         removed: { subtotal, tax, total: subtotal + (order.taxesIncluded ? 0 : tax) },
         expectFulfilled: {},
         removalLines: [],
@@ -617,7 +719,7 @@ export async function editOrder(storeId: string, orderId: string, raw: unknown, 
     return {
       replayed: false,
       refunded: false,
-      hasAdditions: resuming ? alreadyAdded > 0 : plan.additions.length > 0,
+      hasAdditions: resuming ? alreadyAdded.length > 0 : plan.additions.length > 0,
       removed: { subtotal: plan.removed.subtotal, tax: plan.removed.tax, total: plan.removed.total },
       expectFulfilled,
       removalLines,

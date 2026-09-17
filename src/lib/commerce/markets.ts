@@ -47,6 +47,33 @@ export type MarketPricing = {
   displayRate: string | null;
 };
 
+/** The columns an `Order` keeps about the market it was placed in. */
+export type OrderMarketColumns = {
+  marketId: string | null;
+  marketPriceAdjustmentBps: number;
+  presentmentCurrencyCode: string | null;
+  /** a Prisma Decimal on the row; serialised as a string, never a float */
+  presentmentExchangeRate: { toString(): string } | null;
+};
+
+/**
+ * What an order remembers about its market, in the vocabulary `storefrontMarketInfo` already uses,
+ * so one shape covers the Storefront API, the Admin API and a webhook payload.
+ *
+ * Read-only and display-only: every amount on the order is in its `currencyCode`, which is what was
+ * charged, and the presentment pair is only what the storefront printed for the buyer. An
+ * integrator reconciling a line against the catalogue price needs `priceAdjustmentBps` — it is
+ * baked into every unit price on the order, and nothing else on the wire names it.
+ */
+export function orderMarketInfo(row: OrderMarketColumns) {
+  return {
+    id: row.marketId,
+    priceAdjustmentBps: row.marketPriceAdjustmentBps,
+    presentmentCurrencyCode: row.presentmentCurrencyCode,
+    presentmentExchangeRate: row.presentmentExchangeRate?.toString() ?? null,
+  };
+}
+
 /** The market a store with no rows is in: the store's own prices, in its own currency. */
 export function baseMarket(shopCurrency: string): MarketPricing {
   return { id: null, name: "Primary market", priceAdjustmentBps: 0, shopCurrency, displayCurrency: null, displayRate: null };

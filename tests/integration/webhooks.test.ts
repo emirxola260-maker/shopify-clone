@@ -45,6 +45,7 @@ import { placeOrder, type PlaceOrderInput, type PlaceOrderLine } from "@/server/
 import { cancelFulfillment, cancelOrder, createFulfillment, createRefund, markAsPaid, updateOrderNote } from "@/server/modules/orders/operations";
 import type { ProductInput, VariantInput } from "@/lib/schemas/product";
 import { createTestStore } from "../support/fixtures";
+import { NEVER_SENT } from "../support/webhook-secrets";
 
 // ───────────── the receiver ─────────────
 
@@ -709,9 +710,6 @@ describe("catalogue, customers and stock", () => {
 // ───────────── what a payload may contain ─────────────
 
 describe("the payload", () => {
-  /** Fields no receiver may ever see. A field added to any payload later fails here, not in the wild. */
-  const NEVER_SENT = ["statusPageToken", "clientIp", "codeHash", "encryptedCode", "sharedSecret", "passwordHash", "sessionToken"];
-
   it("carries money as integer minor units with a currency, and nothing secret", async () => {
     await subscribe("ORDERS_CREATE");
     const v = await makeVariant("Payload", 20);

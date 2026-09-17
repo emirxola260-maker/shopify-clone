@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import { expect, test, type Page } from "@playwright/test";
 import { formatMoney } from "../../src/lib/money";
 import { APP_URL, storefrontUrl } from "./urls";
+import { createOrder, id, sql } from "../support/order-spec";
 
 /**
  * Orders › Returns: a real paid order (placed through the order writer by
@@ -12,52 +13,28 @@ import { APP_URL, storefrontUrl } from "./urls";
  * RESTOCK ledger row, `return:<id>`), the refund that settles the return moves the money and no
  * stock at all, and the rest of the line can still be restocked afterwards — the cap is per unit,
  * not per line. The buyer's own order status page is checked too. The spec ends by refunding and
- * restocking the second unit, which leaves the demo store's stock where it found it.
+ * restocking the second unit, which leaves the demo store's stock where it found it — and by
+ * deleting the order it placed, so the Returns list and the order list don't grow a fulfilled,
+ * part-refunded order with a closed return on it every time this runs.
  */
 
 const ROOT = process.cwd();
 const OWNER = { email: "owner@example.com", password: "password123" };
-const DATABASE_URL = process.env.DATABASE_URL ?? "";
+const BUYER = "order-returns@example.com";
 const STOREFRONT = storefrontUrl("demo");
 
-type PlacedOrder = { orderId: string; name: string; statusPageToken: string; totalPrice: number };
+test.afterAll(() => {
+  // cancel (restocking) and delete what this spec placed, so the demo store is as it was found.
+  // A closed return on a fully refunded line passes straight through: cancelOrder only refuses a
+  // return that is still REQUESTED or OPEN, and only refunds lines that still have units.
+  execFileSync("pnpm", ["exec", "tsx", "--conditions=react-server", "tests/support/cancel-orders.ts", JSON.stringify({ email: BUYER })], { cwd: ROOT, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+});
+
 type OrderLine = { id: string; name: string; title: string; quantity: number; discountedTotal: number; inventoryItemId: string; locationId: string };
 type OrderFacts = { currency: string; shipping: number; lines: OrderLine[] };
 type LedgerRow = { id: string; delta: number; reason: string; uri: string | null; mine: boolean };
 type StockSnapshot = { available: number; ledger: LedgerRow[] };
 type ReturnRow = { id: string; name: string; status: string };
-
-/** Place an order in the demo store through the real order writer. */
-function createOrder(opts: { payment: "manual" | "paid"; lines: number; quantity: number }): PlacedOrder {
-  for (let attempt = 1; ; attempt++) {
-    try {
-      const out = execFileSync("pnpm", ["exec", "tsx", "--conditions=react-server", "scripts/create-test-order.ts", JSON.stringify({ handle: "demo", ...opts })], {
-        cwd: ROOT,
-        encoding: "utf8",
-        stdio: ["ignore", "pipe", "pipe"],
-      });
-      return JSON.parse(out.trim().split("\n").filter(Boolean).at(-1)!) as PlacedOrder;
-    } catch (e) {
-      // other runs order from the same demo catalog: the variant the fixture picked can sell out
-      const stderr = String((e as { stderr?: unknown }).stderr ?? "");
-      if (attempt >= 5 || !stderr.includes("no longer available")) throw e;
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 400 * attempt);
-    }
-  }
-}
-
-/** An id safe to inline in SQL (the app's ids are UUIDs). */
-function id(value: string) {
-  if (!/^[0-9a-f-]{36}$/i.test(value)) throw new Error(`Not a UUID: ${value}`);
-  return `'${value}'`;
-}
-
-/** Test-only read: run one SELECT returning a single JSON value through psql (DATABASE_URL in .env.local). */
-function sql<T>(query: string): T {
-  expect(DATABASE_URL, "DATABASE_URL in .env.local").toBeTruthy();
-  const out = execFileSync("psql", [DATABASE_URL, "-X", "-q", "-A", "-t", "-v", "ON_ERROR_STOP=1", "-c", query], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
-  return JSON.parse(out.trim()) as T;
-}
 
 function orderFacts(orderId: string): OrderFacts {
   return sql<OrderFacts>(`
@@ -125,7 +102,7 @@ const visibleText = (page: Page, text: string | RegExp, exact = false) => page.g
 
 test("returns: record, receive with restock, refund from the return; stock moves exactly once", async ({ page }) => {
   test.setTimeout(240_000);
-  const order = createOrder({ payment: "paid", lines: 1, quantity: 2 });
+  const order = createOrder({ payment: "paid", lines: 1, quantity: 2, email: BUYER });
   const facts = orderFacts(order.orderId);
   expect(facts.lines).toHaveLength(1);
   const [line] = facts.lines;

@@ -83,15 +83,32 @@ export async function sweepRateWindows(olderThanMs = SWEEP_AFTER_MS): Promise<nu
 }
 
 /**
+ * Is something in front of us known to rewrite the forwarding headers? On Vercel yes, and a
+ * self-hosted deployment says so with TRUSTED_PROXY_HEADERS=1. It is read per call rather than
+ * once, so a test can stub it.
+ */
+function trustsForwardingHeaders(): boolean {
+  if (process.env.VERCEL) return true;
+  const flag = process.env.TRUSTED_PROXY_HEADERS;
+  return flag === "1" || flag === "true";
+}
+
+/**
  * The counter key for an unauthenticated caller. The address itself is never stored: it is hashed
  * with the app secret and truncated, the same rule the analytics module follows for visitors.
  *
  * Which address to believe matters here, because this window is what a stolen-token hunt runs into.
- * A proxy that *appends* to X-Forwarded-For leaves the caller in control of every entry but the
- * last, so the first one is worthless: rotating it would hand an attacker a fresh window per
- * request. So the platform's own header wins (Vercel sets x-real-ip to the connecting address),
- * and the fallback is the *last* forwarded entry — the hop closest to us, the one a client cannot
- * write. Behind no proxy at all there is nothing to read and every caller shares "unknown".
+ * Both headers are written by the caller unless a proxy overwrites them, and `/api` is outside
+ * src/proxy.ts's matcher so nothing in the app normalises them: with no trusted proxy declared,
+ * X-Forwarded-For is client text end to end — its *last* entry as forgeable as its first — and
+ * x-real-ip is a header anyone can send. Believing either would hand a token hunter a fresh window
+ * per request, which is the one thing this counter exists to prevent. So the headers are read only
+ * where something is known to rewrite them; otherwise every anonymous caller shares "unknown", the
+ * conservative end of the trade (one noisy address can spend the window for the rest).
+ *
+ * Where they are trusted, the platform's own header wins (Vercel sets x-real-ip to the connecting
+ * address) and the fallback is the *last* forwarded entry — the hop closest to us, the one a client
+ * behind that proxy cannot write.
  */
 export function anonKey(request: Request): string {
   const nearest = request.headers
@@ -100,7 +117,7 @@ export function anonKey(request: Request): string {
     .map((entry) => entry.trim())
     .filter(Boolean)
     .at(-1);
-  const ip = request.headers.get("x-real-ip")?.trim() || nearest || "unknown";
+  const ip = (trustsForwardingHeaders() && (request.headers.get("x-real-ip")?.trim() || nearest)) || "unknown";
   const hash = createHash("sha256")
     .update(`${ip}:${process.env.BETTER_AUTH_SECRET ?? ""}`)
     .digest("hex")

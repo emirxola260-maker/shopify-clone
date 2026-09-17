@@ -17,7 +17,7 @@ export const metadata = { title: "Receive items" };
 export default suspended(async function ReceiveReturnPage({ params, searchParams }: PageProps<"/store/[handle]/orders/[id]/returns/receive">) {
   const { handle, id } = await params;
   const sp = await searchParams;
-  const { store } = await requireStoreOrRedirect(handle, { orders: ["read"] });
+  const { store } = await requireStoreOrRedirect(handle, { orders: ["write"] });
   const requested = typeof sp.r === "string" && sp.r ? sp.r : null;
   // without ?r= fall back to the order's only open return, the way "Fulfill items" falls back to
   // its only pending fulfillment order
