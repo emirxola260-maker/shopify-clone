@@ -47,4 +47,4 @@ prisma/                       schema + migrations + seed
 supabase/config.toml          local stack (auth disabled; media bucket declared)
 ```
 
-Design reference (data model, state machines, phases): see the plan in `docs/PLAN.md`.
+Design reference (data model, state machines, phases): see the plan in `docs/PLAN.md`. Going live on Vercel + Supabase: `docs/DEPLOY.md`.
