@@ -287,6 +287,65 @@ export async function returnPayload(client: Client, storeId: string, returnId: s
   };
 }
 
+/**
+ * One order edit: what it added, what it removed and the two figures the merchant saw — what the
+ * customer now owes and what went back. Never netted: on a paid order both are non-zero at once.
+ * The refund's own money arrives as its own refunds/create, tied here by `refundId`.
+ */
+export async function orderEditPayload(client: Client, storeId: string, orderEditId: string) {
+  const edit = await client.orderEdit.findFirstOrThrow({
+    where: { id: orderEditId, storeId },
+    include: {
+      order: { select: { id: true, name: true, currencyCode: true, financialStatus: true, totalPrice: true, currentTotalPrice: true, totalOutstanding: true } },
+      lineItems: { orderBy: { createdAt: "asc" }, select: { id: true, title: true, variantTitle: true, sku: true, productId: true, variantId: true, quantity: true, originalUnitPrice: true, discountedTotal: true } },
+      refund: { select: { id: true, totalRefunded: true, lineItems: { select: { lineItemId: true, quantity: true, restockType: true, subtotal: true, totalTax: true } } } },
+    },
+  });
+  const currencyCode = edit.order.currencyCode;
+  return {
+    id: edit.id,
+    orderId: edit.order.id,
+    orderName: edit.order.name,
+    orderFinancialStatus: edit.order.financialStatus,
+    currencyCode,
+    reason: edit.reason,
+    notifyCustomer: edit.notifyCustomer,
+    addedSubtotal: edit.addedSubtotal,
+    addedTax: edit.addedTax,
+    addedTotal: edit.addedTotal,
+    removedSubtotal: edit.removedSubtotal,
+    removedTax: edit.removedTax,
+    removedTotal: edit.removedTotal,
+    orderTotalPrice: edit.order.totalPrice,
+    orderCurrentTotalPrice: edit.order.currentTotalPrice,
+    orderTotalOutstanding: edit.order.totalOutstanding,
+    appliedAt: iso(edit.appliedAt),
+    createdAt: iso(edit.createdAt),
+    addedLineItems: edit.lineItems.map((l) => ({
+      lineItemId: l.id,
+      title: l.title,
+      variantTitle: l.variantTitle,
+      sku: l.sku,
+      productId: l.productId,
+      variantId: l.variantId,
+      quantity: l.quantity,
+      originalUnitPrice: l.originalUnitPrice,
+      discountedTotal: l.discountedTotal,
+      currencyCode,
+    })),
+    removedLineItems: (edit.refund?.lineItems ?? []).map((l) => ({
+      lineItemId: l.lineItemId,
+      quantity: l.quantity,
+      restockType: l.restockType,
+      subtotal: l.subtotal,
+      totalTax: l.totalTax,
+      currencyCode,
+    })),
+    refundId: edit.refund?.id ?? null,
+    refundedAmount: edit.refund?.totalRefunded ?? 0,
+  };
+}
+
 // ───────────────────────── catalogue ─────────────────────────
 
 export async function productPayload(client: Client, storeId: string, productId: string) {
@@ -455,6 +514,7 @@ export const TOPIC_PAYLOAD_BUILDERS = {
   FULFILLMENTS_CREATE: fulfillmentPayload,
   RETURNS_CREATE: returnPayload,
   RETURNS_UPDATE: returnPayload,
+  ORDER_EDITS_CREATE: orderEditPayload,
   PRODUCTS_CREATE: productPayload,
   PRODUCTS_UPDATE: productPayload,
   PRODUCTS_DELETE: deletePayload,

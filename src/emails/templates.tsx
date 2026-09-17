@@ -79,6 +79,44 @@ export function RefundEmail({ order, amount, items, intro }: { order: EmailOrder
   );
 }
 
+/**
+ * What an edit changed, and the two figures that follow from it. They are never netted: on a paid
+ * order the customer both gets money back for what was removed and owes money for what was added.
+ */
+export function OrderEditedEmail({
+  order,
+  added,
+  removed,
+  amountDue,
+  amountRefunded,
+  intro,
+}: { order: EmailOrder; added: EmailOrder["lines"]; removed: EmailOrder["lines"]; amountDue: number; amountRefunded: number } & WithIntro) {
+  return (
+    <EmailLayout preview={`Order ${order.orderName} was updated`} storeName={order.storeName} storeUrl={order.storeUrl}>
+      <Intro text={intro} />
+      <Title>Your order has changed</Title>
+      <Paragraph>
+        We&apos;ve updated order {order.orderName}. Here&apos;s what changed, and what it means for the total of {money(order.total, order.currency)}.
+      </Paragraph>
+      {added.length > 0 && (
+        <>
+          <Paragraph>Added to your order</Paragraph>
+          <LineItems lines={added} currency={order.currency} />
+        </>
+      )}
+      {removed.length > 0 && (
+        <>
+          <Paragraph>Removed from your order</Paragraph>
+          <LineItems lines={removed} currency={order.currency} />
+        </>
+      )}
+      {amountRefunded > 0 && <Paragraph>{money(amountRefunded, order.currency)} has been refunded to your original payment method. Depending on your bank, it can take up to 10 business days to appear.</Paragraph>}
+      {amountDue > 0 && <Paragraph>{money(amountDue, order.currency)} is still to pay for the items that were added. We&apos;ll be in touch about settling it.</Paragraph>}
+      <Cta href={order.statusUrl}>View your order</Cta>
+    </EmailLayout>
+  );
+}
+
 export function OrderCancelledEmail({ order, reason, refunded, intro }: { order: EmailOrder; reason: string | null; refunded: number } & WithIntro) {
   return (
     <EmailLayout preview={`Order ${order.orderName} has been cancelled`} storeName={order.storeName} storeUrl={order.storeUrl}>

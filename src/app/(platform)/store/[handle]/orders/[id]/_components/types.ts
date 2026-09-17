@@ -30,6 +30,8 @@ export type LineView = {
   struckQuantity: number | null;
   /** line total for the quantity shown (the struck quantity on removed lines), from the stored discounted total */
   total: number;
+  /** an order edit added this line after the order was placed */
+  added: boolean;
 };
 
 export type FulfillmentOrderView = {
@@ -171,6 +173,8 @@ export type OrderHeaderView = {
   hasFulfilledItems: boolean;
   /** some shipped units are still returnable, so "Return items" is worth offering */
   canReturn: boolean;
+  /** items can still be added or taken off (a cancelled or archived order can't be edited) */
+  canEdit: boolean;
   /** a live return blocks cancelling, and the dialog says which one */
   openReturnName: string | null;
   /** money that a cancel-with-refund would return */

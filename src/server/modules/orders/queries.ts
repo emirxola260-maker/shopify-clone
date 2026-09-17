@@ -98,7 +98,21 @@ export async function getOrderDetail(storeId: string, orderId: string) {
       shippingAddress: true,
       lineItems: {
         orderBy: { createdAt: "asc" },
-        include: { variant: { select: { id: true, inventoryItemId: true, product: { select: { id: true, title: true } } } }, discountAllocations: true, taxLines: true, refundLineItems: true },
+        include: {
+          // whether a removed unit can go back into stock at all (the refund screen's restock
+          // choice). Where it goes back is the fulfillment order's business, so no levels are read.
+          variant: {
+            select: {
+              id: true,
+              inventoryItemId: true,
+              product: { select: { id: true, title: true } },
+              inventoryItem: { select: { tracked: true } },
+            },
+          },
+          discountAllocations: true,
+          taxLines: true,
+          refundLineItems: true,
+        },
       },
       shippingLines: { include: { taxLines: true, discountAllocations: true } },
       taxLines: true,
@@ -113,6 +127,8 @@ export async function getOrderDetail(storeId: string, orderId: string) {
         include: { trackingInfo: true, lineItems: { include: { lineItem: true } }, location: { select: { name: true } }, events: { orderBy: { happenedAt: "desc" } } },
       },
       refunds: { orderBy: { createdAt: "asc" }, include: { lineItems: { include: { lineItem: true } }, shippingLines: true, transactions: true } },
+      // what each edit changed, so the order page can mark the lines an edit added
+      orderEdits: { orderBy: { createdAt: "asc" }, select: { id: true, createdAt: true, createdByUserId: true, addedSubtotal: true, addedTax: true, addedTotal: true, removedSubtotal: true, removedTax: true, removedTotal: true, refundId: true } },
       // the order page is the detail view of a return: its cards, the "Return items" button and the
       // returnable quantities all come from here, so no screen needs a second query
       returns: {

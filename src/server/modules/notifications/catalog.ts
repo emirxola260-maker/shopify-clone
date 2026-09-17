@@ -122,6 +122,18 @@ export const NOTIFICATIONS: readonly NotificationInfo[] = [
     placeholders: ["shop_name", "order_name", "customer_first_name", "customer_email", "refund_amount"],
     timelineLabel: "Refund email",
   },
+  {
+    kind: "ORDER_EDITED",
+    group: "orders",
+    title: "Order edited",
+    description: "Sent when you change what's on an order and choose to notify the customer: what was added, what was removed, and what they owe or get back.",
+    sent: true,
+    audience: "customer",
+    control: "toggle",
+    defaultSubject: "Order {{order_name}} was updated",
+    placeholders: ORDER_PLACEHOLDERS,
+    timelineLabel: "Order edited email",
+  },
   // ── Local pickup ──
   {
     kind: "READY_FOR_PICKUP",
@@ -222,6 +234,7 @@ export const SENDABLE_KINDS = [
   "DRAFT_ORDER_INVOICE",
   "ORDER_CANCELLED",
   "ORDER_REFUND",
+  "ORDER_EDITED",
   "READY_FOR_PICKUP",
   "SHIPPING_CONFIRMATION",
   "CUSTOMER_LOGIN_CODE",

@@ -44,7 +44,7 @@ type OrderStateRow = Record<string, unknown>;
  * recompute, and at most one orders/updated per merchant action (the `once` key collapses a second
  * recompute in the same transaction) — order editing relies on that.
  */
-async function emitOrderTransition(tx: Tx, storeId: string, before: OrderStateRow, after: OrderStateRow) {
+async function emitOrderTransition(tx: Tx, storeId: string, before: OrderStateRow, after: OrderStateRow, suppressUpdated = false) {
   const orderId = after.id as string;
   const payload = () => orderPayload(tx, storeId, orderId);
   let queued = 0;
@@ -65,7 +65,7 @@ async function emitOrderTransition(tx: Tx, storeId: string, before: OrderStateRo
   // a shipment that was undone, money that moved, an order that closed: no topic of its own, but the
   // receiver still has to hear about it
   const moved = WATCHED.some((key) => String(before[key] ?? "") !== String(after[key] ?? ""));
-  if (!specific && moved) queued += await emitWebhook(tx, storeId, "ORDERS_UPDATED", payload, { once: `orders/updated:${orderId}` });
+  if (!specific && moved && !suppressUpdated) queued += await emitWebhook(tx, storeId, "ORDERS_UPDATED", payload, { once: `orders/updated:${orderId}` });
   return queued;
 }
 
@@ -80,8 +80,12 @@ export async function emitOrderUpdated(tx: Tx, storeId: string, orderId: string)
  *
  * `suppressWebhooks`: the caller is going to describe this write with a better topic of its own
  * (a brand-new order is created, not updated; a cancelled one is cancelled).
+ *
+ * `suppressOrderUpdated`: this is one step of a larger merchant action whose *last* transaction
+ * emits the single orders/updated (order editing writes in three transactions, so the `once` key,
+ * which only lives as long as one transaction, cannot collapse them).
  */
-export async function recomputeOrder(tx: Tx, orderId: string, opts: { suppressWebhooks?: boolean } = {}) {
+export async function recomputeOrder(tx: Tx, orderId: string, opts: { suppressWebhooks?: boolean; suppressOrderUpdated?: boolean } = {}) {
   const order = await tx.order.findUniqueOrThrow({
     where: { id: orderId },
     include: { transactions: true, fulfillmentOrders: { include: { lineItems: true } }, lineItems: { include: { _count: { select: { giftCards: true } } } } },
@@ -132,7 +136,7 @@ export async function recomputeOrder(tx: Tx, orderId: string, opts: { suppressWe
       closedAt: close ? (order.closedAt ?? new Date()) : null,
     },
   });
-  if (!opts.suppressWebhooks) await emitOrderTransition(tx, order.storeId, order as unknown as OrderStateRow, updated as unknown as OrderStateRow);
+  if (!opts.suppressWebhooks) await emitOrderTransition(tx, order.storeId, order as unknown as OrderStateRow, updated as unknown as OrderStateRow, opts.suppressOrderUpdated);
   return updated;
 }
 
@@ -424,7 +428,8 @@ async function loadRefundState(tx: Tx | typeof db, orderId: string) {
   });
 }
 
-function toRefundState(order: Awaited<ReturnType<typeof loadRefundState>>) {
+/** The refund engine's view of an order. Exported so order editing prices removals identically. */
+export function toRefundState(order: Awaited<ReturnType<typeof loadRefundState>>) {
   return {
     lineItems: order.lineItems.map((l) => ({
       id: l.id,
@@ -520,7 +525,22 @@ export async function previewRefund(storeId: string, orderId: string, raw: unkno
  * gateways (Stripe refund with an idempotency key, manual refunds recorded), stock is restocked
  * per line, order "current" totals and statuses are recomputed.
  */
-export async function createRefund(storeId: string, orderId: string, raw: unknown, userId: string | null) {
+export type CreateRefundOptions = {
+  /**
+   * Part of a larger merchant action (an order edit) whose last transaction emits the single
+   * orders/updated. refunds/create is still emitted: a refund is its own event.
+   */
+  suppressOrderUpdated?: boolean;
+  /**
+   * `fulfilledQuantity` per line as the caller's plan saw it. An order edit validates its removals
+   * under the order lock in an earlier transaction; if a fulfillment has shipped any of those units
+   * since, they are no longer unshipped and this refund would take the money back without moving
+   * any stock or touching the fulfillment order. The plan the merchant saw is the contract.
+   */
+  expectFulfilled?: Record<string, number>;
+};
+
+export async function createRefund(storeId: string, orderId: string, raw: unknown, userId: string | null, opts: CreateRefundOptions = {}) {
   const input = refundInputSchema.parse(raw);
   const refundId = input.idempotencyKey ?? randomUUID();
 
@@ -533,6 +553,13 @@ export async function createRefund(storeId: string, orderId: string, raw: unknow
       return { replay: true as const };
     }
     const order = await loadRefundState(tx, orderId);
+    for (const [lineItemId, expected] of Object.entries(opts.expectFulfilled ?? {})) {
+      const li = order.lineItems.find((l) => l.id === lineItemId);
+      if (!li) throw new UserError("That item isn't on this order any more");
+      // no "start again": the caller (an order edit) may have written part of itself already, and
+      // it is the one that knows what saying so would cost
+      if (li.fulfilledQuantity !== expected) throw new UserError(`${li.name} has been fulfilled since this was prepared.`);
+    }
     const suggested = suggestRefund(toRefundState(order), toRefundRequest(input));
     if (suggested.errors.length) throw new UserError(suggested.errors[0].message);
     const restockAt = [...new Set(input.lines.filter((l) => l.quantity > 0 && l.locationId).map((l) => l.locationId!))];
@@ -740,7 +767,7 @@ export async function createRefund(storeId: string, orderId: string, raw: unknow
     // a card refund Stripe hasn't answered for yet is reported with that state rather than withheld
     await emitWebhook(tx, storeId, "REFUNDS_CREATE", () => refundPayload(tx, storeId, refundId));
     if (settling) await emitWebhook(tx, storeId, "RETURNS_UPDATE", () => returnPayload(tx, storeId, settling.id));
-    await recomputeOrder(tx, orderId);
+    await recomputeOrder(tx, orderId, { suppressOrderUpdated: opts.suppressOrderUpdated });
     return { replay: false as const, stripeParts, currency: order.currencyCode, amount };
   }, TX_OPTIONS);
   if (plan.replay) {

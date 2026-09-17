@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useLayoutEffect, useState } from "react";
-import { Archive, ArchiveRestore, ArrowLeft, ChevronDown, Printer, XCircle } from "lucide-react";
+import { Archive, ArchiveRestore, ArrowLeft, ChevronDown, Pencil, Printer, XCircle } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Badge, FinancialStatusBadge, FulfillmentStatusBadge } from "../../_lib/status-badges";
@@ -63,6 +63,13 @@ export function OrderHeader({ handle, header, canWrite, canRefund }: { handle: s
                 <Printer aria-hidden /> Print packing slip
               </Link>
             </DropdownMenuItem>
+            {canWrite && header.canEdit && (
+              <DropdownMenuItem asChild>
+                <Link href={`${base}/edit`}>
+                  <Pencil aria-hidden /> Edit items
+                </Link>
+              </DropdownMenuItem>
+            )}
             {canWrite && (
               <DropdownMenuItem
                 onClick={() => run(() => setOrdersArchivedAction(handle, [header.id], !header.archived), { success: header.archived ? "Order unarchived" : "Order archived" })}

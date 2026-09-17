@@ -58,11 +58,7 @@ function refundGateways(order: Order): RefundGatewayView[] {
 
 /** Everything the refund screen needs, as plain serializable data (storeId-scoped). */
 export async function loadRefundPageData(storeId: string, order: Order, initialSuggestion: SuggestedRefund, returnId: string | null = null): Promise<RefundPageData> {
-  const variantIds = order.lineItems.map((l) => l.variant?.id).filter((x): x is string => Boolean(x));
-  const [variants, locations, images] = await Promise.all([
-    variantIds.length
-      ? db.productVariant.findMany({ where: { storeId, id: { in: variantIds } }, select: { id: true, inventoryItem: { select: { tracked: true } } } })
-      : Promise.resolve([]),
+  const [locations, images] = await Promise.all([
     db.location.findMany({
       where: { storeId, isActive: true },
       select: { id: true, name: true },
@@ -70,7 +66,6 @@ export async function loadRefundPageData(storeId: string, order: Order, initialS
     }),
     lineItemImages(storeId, order.lineItems),
   ]);
-  const tracked = new Map(variants.map((v) => [v.id, v.inventoryItem.tracked]));
   const returnStates = returnStatesOf(order.returns);
   const settling = returnId ? (order.returns.find((r) => r.id === returnId) ?? null) : null;
 
@@ -100,7 +95,7 @@ export async function loadRefundPageData(storeId: string, order: Order, initialS
       unfulfilled: onSettlingReturn ? 0 : Math.min(refundable, open),
       unitPrice: li.quantity > 0 ? Math.round(li.discountedTotal / li.quantity) : 0,
       originalUnitPrice: li.originalUnitPrice,
-      canRestock: Boolean(li.variant && tracked.get(li.variant.id)) && !onSettlingReturn,
+      canRestock: Boolean(li.variant?.inventoryItem.tracked) && !onSettlingReturn,
       restockableUnits: onSettlingReturn ? 0 : restockableFulfilledUnits(engineLine, returnStates),
       restockBlockedReason: onSettlingReturn
         ? `Stock was dealt with when ${settling!.name} was received`

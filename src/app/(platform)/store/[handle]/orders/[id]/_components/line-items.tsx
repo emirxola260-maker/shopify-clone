@@ -42,6 +42,11 @@ function LineItemRow({ line, currency, removed }: { line: LineView; currency: st
           </div>
         )}
         {line.sku && <div className="mt-0.5 text-xs text-[var(--p-text-subdued)]">SKU: {line.sku}</div>}
+        {line.added && (
+          <div className="mt-0.5">
+            <span className="inline-flex rounded-md bg-[var(--p-surface-secondary)] px-1.5 py-px text-xs text-[var(--p-text-subdued)]">Added by an edit</span>
+          </div>
+        )}
       </div>
       <div className="shrink-0 text-right whitespace-nowrap text-[var(--p-text-subdued)] sm:w-40">
         {discounted && <s className="mr-1 text-xs">{formatMoney(line.originalUnitPrice, currency)}</s>}

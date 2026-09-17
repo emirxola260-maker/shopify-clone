@@ -21,16 +21,36 @@ function stockText(v: DraftPickerProduct["variants"][number]) {
   return `${v.available} available`;
 }
 
-/** Search the catalog by title or SKU and choose variants (with quantities) to add to the draft. */
-export function ProductPicker({ handle, currency, initialQuery, onClose, onAdd }: { handle: string; currency: string; initialQuery: string; onClose: () => void; onAdd: (picked: PickedVariant[]) => void }) {
+/**
+ * Search the catalog by title or SKU and choose variants (with quantities) to add.
+ *
+ * `search` lets another screen reuse the picker with its own server action (the order editor asks
+ * for orders:write, not draft_orders:write); it defaults to the draft editor's own.
+ */
+export function ProductPicker({
+  handle,
+  currency,
+  initialQuery,
+  search,
+  onClose,
+  onAdd,
+}: {
+  handle: string;
+  currency: string;
+  initialQuery: string;
+  search?: (handle: string, q: string) => Promise<DraftPickerProduct[]>;
+  onClose: () => void;
+  onAdd: (picked: PickedVariant[]) => void;
+}) {
   const [q, setQ] = useState(initialQuery);
   const [results, setResults] = useState<DraftPickerProduct[] | null>(null);
   const [picked, setPicked] = useState<Map<string, PickedVariant>>(new Map());
 
   useEffect(() => {
     let cancelled = false;
+    const run = search ?? searchDraftProductsAction;
     const t = setTimeout(() => {
-      searchDraftProductsAction(handle, q)
+      run(handle, q)
         .then((rows) => !cancelled && setResults(rows))
         .catch(() => !cancelled && setResults([]));
     }, 150);
@@ -38,7 +58,7 @@ export function ProductPicker({ handle, currency, initialQuery, onClose, onAdd }
       cancelled = true;
       clearTimeout(t);
     };
-  }, [handle, q]);
+  }, [handle, q, search]);
 
   const toggle = (product: DraftPickerProduct, variant: DraftPickerProduct["variants"][number], on: boolean) =>
     setPicked((m) => {

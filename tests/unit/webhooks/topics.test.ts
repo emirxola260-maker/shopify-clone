@@ -40,10 +40,10 @@ describe("the catalogue", () => {
   });
 
   it("offers only the topics something actually emits", () => {
-    expect(EMITTED_TOPICS.length).toBe(20);
+    expect(EMITTED_TOPICS.length).toBe(21);
     for (const topic of EMITTED_TOPICS) expect(topicInfo(topic).emitted).toBe(true);
     // the rest of Appendix A.20 stays in the enum so a later area never needs an ALTER TYPE
-    for (const later of ["ORDER_EDITS_CREATE", "FULFILLMENTS_UPDATE", "ORDER_TRANSACTIONS_CREATE"] as const) {
+    for (const later of ["FULFILLMENTS_UPDATE", "ORDER_TRANSACTIONS_CREATE", "DRAFT_ORDERS_CREATE"] as const) {
       expect(topicInfo(later).emitted).toBe(false);
       expect(EMITTED_TOPICS).not.toContain(later);
     }

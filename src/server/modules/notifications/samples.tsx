@@ -11,6 +11,7 @@ import {
   GiftCardCreatedEmail,
   OrderCancelledEmail,
   OrderConfirmationEmail,
+  OrderEditedEmail,
   ReadyForPickupEmail,
   RefundEmail,
   ShippingConfirmationEmail,
@@ -78,6 +79,8 @@ export async function sampleNotification(storeId: string, kind: SendableKind): P
     paymentInstructions: null,
   };
   const refund = lines[1];
+  // an edit shows both halves at once: something added, something taken off
+  const added: EmailOrder["lines"][number] = { title: "Linen tea towel", variantTitle: "Rust", quantity: 1, total: 1600, imageUrl: null };
   const giftCardValue = 5000;
 
   const all: Record<PlaceholderName, string> = {
@@ -112,6 +115,8 @@ export async function sampleNotification(storeId: string, kind: SendableKind): P
       return sample((intro) => <OrderCancelledEmail order={order} reason="CUSTOMER" refunded={order.total} intro={intro} />);
     case "ORDER_REFUND":
       return sample((intro) => <RefundEmail order={order} amount={refund.total} items={[refund]} intro={intro} />);
+    case "ORDER_EDITED":
+      return sample((intro) => <OrderEditedEmail order={order} added={[added]} removed={[refund]} amountDue={added.total} amountRefunded={refund.total} intro={intro} />);
     case "READY_FOR_PICKUP":
       return sample((intro) => <ReadyForPickupEmail order={order} location={SAMPLE.location} intro={intro} />);
     case "SHIPPING_CONFIRMATION":

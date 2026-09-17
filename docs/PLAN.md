@@ -1918,7 +1918,7 @@ Per line: exclusive `tax = round(P × r)`, `charged = P + tax`; inclusive `tax =
 
 ## Appendix I — Left out on purpose, risks, unverified points
 
-Left out (each is additive later): multi-currency presentment / price lists (the hardest retrofit: it doubles every money column; `presentmentCurrencyCode` + `presentmentExchangeRateMicros` on Order keep display conversion possible), order editing (the original/current column pairs already follow Shopify's shape), ~~returns objects (refund `RETURN` restock covers stock and money)~~ — built in Phase 5, see Appendix P, fulfillment services and carrier-calculated rates, publications/sales channels, translations, saved searches, Shopify Functions, apps, risk analysis, payouts/disputes, POS, B2B, selling plans, duties, tipping, bundles, unit prices, compounded taxes, local-delivery radius.
+Left out (each is additive later): multi-currency presentment / price lists (the hardest retrofit: it doubles every money column; `presentmentCurrencyCode` + `presentmentExchangeRateMicros` on Order keep display conversion possible), ~~order editing (the original/current column pairs already follow Shopify's shape)~~ — built in Phase 5, see Appendix Q, ~~returns objects (refund `RETURN` restock covers stock and money)~~ — built in Phase 5, see Appendix P, fulfillment services and carrier-calculated rates, publications/sales channels, translations, saved searches, Shopify Functions, apps, risk analysis, payouts/disputes, POS, B2B, selling plans, duties, tipping, bundles, unit prices, compounded taxes, local-delivery radius.
 
 Risks to manage from day one:
 - Polymorphic `Metafield.ownerType/ownerId` and `Event.subjectType/subjectId` have no FK; orphan cleanup is a job.
@@ -2469,3 +2469,218 @@ refunded".
 return-linked refund creates, the approval gate over `createRefund`, and the `returns/create` /
 `returns/update` deliveries queued with their payload and held to the webhook deny-list). The Returns
 list's tab counts are asserted against a search in the existing listing test.
+
+## Appendix Q — Phase 5 as built: order editing
+
+Items added to a placed order, and unshipped items taken off it, in one merchant save on
+`/store/{handle}/orders/{id}/edit`. An `OrderEdit` row records what happened, the `LineItem` rows it
+added point back at it, and the `Refund` it created is linked to it.
+
+**The money has two halves and they are never netted.** The design started with one figure — "the
+customer owes X" *or* "Y goes back" — and that figure cannot exist. `createRefund` with
+`amount: null` refunds `suggestRefund`'s own total, capped at what the order received, so on a paid
+order a save that adds one item and removes another really does send money back *and* leave a
+balance owed, both at once. Netting them would mean passing `createRefund` an explicit amount, which
+records a `REFUND_DISCREPANCY` adjustment — money the order claims was refunded for no item, and
+exactly what the area's own invariant forbids. So `planOrderEdit` returns `amountDue` and
+`amountToRefund` as independent numbers, the summary card prints both with a sentence each, the
+`OrderEdit` row stores `added*` and `removed*` side by side, and the timeline entry names both:
+`Order edited: added 1 × Canvas Tote ($32.00 owed); removed 1 × Everyday Tee - S / Sand ($28.00
+refunded)`.
+
+**The balance the screen promises is the balance that is written.** "Customer owes" is
+`plan.newTotalOutstanding`, which repeats what `recomputeOrder` will do — `max(0, max(0,
+newCurrentTotal − refund discrepancies) − (netPayment − amountToRefund))` — rather than adding the
+added items to the old balance. The two are not the same whenever the removal cannot be fully
+refunded: `createRefund` lowers `currentTotalPrice` by the removed units' full value while only
+sending back `min(that, received − already refunded)`, so on an unpaid, partly paid or already
+partly refunded order the difference comes *off the balance* instead of going back on a card. The
+plan therefore carries `netPayment` and the order's `REFUND_DISCREPANCY` total, and the screen prints
+the answer instead of a subtraction of its own. (A card refund settles a moment after the save, so on
+a Stripe order that figure is the balance once Stripe confirms.)
+
+**Removals are an explicit delta list.** `removals: [{ lineItemId, quantity }]` means "take one of
+this line off", not "this line's new quantity is one". That is what makes "does this edit remove
+anything?" decidable from the raw input, so `saveOrderEditAction` asks for `orders: ["write",
+"refund"]` only when something is being removed and the built-in `staff` role (write, no refund) can
+still add items — the screen hides the remove controls for them and says why. Absolute quantities
+would have made every submit look like a removal, because admin forms send every line.
+
+**Added units become a new line, never a bigger one.** The refund engine prorates with
+`round(total × (already + q) / Q) − round(total × already / Q)` over `LineItem.quantity` and
+`discountedTotal`, so raising a line's quantity after a partial refund would silently re-price
+history. A separate row keeps every earlier refund exact and makes "what did this edit add" a query
+rather than a diff. Two rows for the same variant is the visible cost and it is deliberate; the order
+page marks the newer one "Added by an edit".
+
+**Three transactions, and what each of them re-checks.** The order row lock cannot span them, so
+every check is made again where it is relied on:
+
+1. **The additions.** Lock the order, re-plan the whole edit against live rows, create the
+   `OrderEdit` anchor, then write the added lines under the same `InventoryLevel` lock `placeOrder`
+   takes — sorted `inventoryItemId`, `ORDER BY "inventoryItemId", "locationId" FOR UPDATE` — so an
+   edit and a checkout for the last unit serialize and the two can never deadlock. The DENY stock
+   gate runs *here*, under that lock and against the location the units actually leave, and before
+   any money has moved: a line that has sold out since the preview stops the save with nothing
+   written.
+2. **The removals**, through `createRefund` unchanged, with `amount: null`, the edit id as its
+   idempotency key and one new option: `expectFulfilled`, the `fulfilledQuantity` per line as the
+   plan saw it. Without it, a fulfillment shipping in the window between the two transactions makes
+   the refund take the money back while moving no stock and touching no fulfillment order —
+   `fromUnfulfilled` computes 0 and a `CANCEL` restock skips the fulfilled branch. The plan the
+   merchant saw is the contract, and a shipment in that window voids it.
+3. **The short one that applies it**: link the refund, store the removed figures, set `appliedAt`,
+   write the timeline entry, emit.
+
+**Totals.** Additions raise the as-placed columns (`totalLineItemsPrice`, `subtotalPrice`,
+`totalTax`, `totalPrice`, `totalWeightGrams`) *and* their `current*` twins; removals keep lowering
+only the `current*` ones, through the refund. Those columns therefore mean "everything ever ordered"
+rather than "the cart at checkout" — checked against every reader: `financialAggregates` compares
+against `currentTotalPrice` on open orders, analytics sum the `LineItem`/`TaxLine` rows rather than
+the columns, `suggestRefund` reads line and shipping rows, and `Discount.totalSales` is
+placement-only. `recomputeOrder` then derives everything else, so `totalOutstanding` is exactly what
+the added items cost and `Customer.amountSpent` rises with them, before the money arrives (Appendix J's
+rule). **Mark as paid** is what collects it: the payment card now offers it when an edit has added
+something, which is the one case where an already-paid order owes money again.
+
+**Where an added line goes, and what it costs.** Priced with `marketPrice(variant.price,
+order.marketPriceAdjustmentBps)` — the order's own market, not the raw catalogue price, so an item
+added to an order placed at +20% costs what the buyer paid an hour earlier. Taxed by `computeTax`
+over the added lines only, with the order's stored `taxesIncluded`/`taxExempt` and the rates for the
+address it was taxed at (pickup → shipping → billing → store, Appendix H); existing tax lines are
+never recomputed, so an edit after a rate change can leave two rates with the same title on one order
+and the payment card groups by `(title, ratePpm)` so it still reads correctly. Each added `TaxLine`
+carries `orderId` as well as `lineItemId` — `orderId` is required, and it is also what the payment
+card sums. No discount at all, and the screen says so. The line joins an open fulfillment order of
+the kind the order already has (a PICK_UP order's line a PICK_UP one at the pickup location, a
+shipping order's a SHIPPING one) **when that location can actually supply it**; otherwise it is
+routed with `routeLines`/`indexStock` the way `placeOrder` routes a new order's, and gets a shipment
+of its own. Joining is a preference, not a rule: on a multi-location store a DENY item stocked at the
+other warehouse would otherwise be refused outright and a CONTINUE one committed where the stock
+never was, driving that location negative while the units sat untouched elsewhere. A shippable line
+no location can supply still joins the open shipment rather than opening one for nothing, and a
+pickup or non-shippable line has no choice of location at all. Because routing never splits a line,
+the stock the screen reports for a shippable variant is the most any one location holds; the
+authoritative gate is the one under the `InventoryLevel` lock, against the location the units really
+leave. `fulfillmentOrders` are read oldest-first so the preview and the save pick the same one. Stock
+moves `available −q / committed +q` with reason `ORDER_PLACED` and `referenceDocumentUri:
+order:<id>`.
+
+**One id for the whole submission.** `crypto.randomUUID()` in the form becomes `OrderEdit.id` and the
+linked `Refund`'s id. A UUID because `refundInputSchema.idempotencyKey` is `z.uuid()` and a ZodError
+raised inside `createRefund` is not something `guarded()` converts — the merchant would get a crash
+after the anchor row was already committed. The form keeps the id until an edit actually applies —
+**on a refusal as well as on a lost response**, because a refusal is not evidence that nothing was
+written: the first transaction commits the added items before anything knows the removal half will
+go through. Dropping the id there is what would put a second copy of those items on the order.
+
+So a retry resumes rather than restarts, from either of the two points an attempt can die:
+
+- *after the additions* — the additions are not re-planned (that would gate them against the stock
+  they already took) and only the removals are tried again;
+- *after the refund* — the removals are not re-planned either. Re-planning them would measure them
+  against rows the refund has already decremented, find nothing removable and refuse the edit with a
+  message that isn't true ("it has shipped"), for ever. The resumed attempt reads the removed figures
+  off the committed `Refund` and goes straight to applying the edit.
+
+A refusal from the refund half therefore says so in as many words ("The items you added are already
+on this order; change what you're taking off and save again to finish the edit") instead of telling
+the merchant to start again, and the timeline entry is built from the rows the edit wrote rather than
+from the plan the last attempt happened to make — a resumed edit still describes both halves.
+
+**What it refuses.** Cancelled and archived orders. Removing more than
+`min(currentQuantity − fulfilledQuantity, open fulfillment-order remaining, currentQuantity − units a
+live return holds)` — fulfilled units are the Fulfillments card's business and a unit the customer is
+posting back is already spoken for. A DENY variant short of stock (a CONTINUE one oversells, as the
+storefront would). An empty edit. Another store's order, which is "Order not found".
+
+**Screens.** One route, no new navigation entry: the order page's More actions menu gains "Edit
+items" (`orders: ["write"]`, not cancelled, not archived). The screen lists the current items with a
+remove field capped at the removable units and a note saying where they go back, an "Add items"
+button opening the shared draft-order picker — which took an optional `search` prop so this screen
+can use its own `orders: ["write"]` action instead of the draft editor's — a reason field, a Notify
+customer checkbox and a summary card driven by a debounced server preview through the same engine the
+save uses. Save confirms in a dialog naming the money and the restock. Back on the order page: the
+new totals, the "Added by an edit" marker on the lines an edit added, and one "Order edited" entry on
+the timeline. `getOrderDetail` now carries each line's variant `inventoryItem.tracked`; the refund
+screen's loader reads it from there instead of running its own second query. Nothing reads
+per-location levels off the order page — the edit screen loads its own state, because it also needs
+variants that are not on the order at all — so the order page does not pay for them.
+
+**Notification.** `ORDER_EDITED` joins `NOTIFICATIONS` **and** `SENDABLE_KINDS` — `SendableKind` is
+the type of `Prepared.kind`, `EmailKind`, the editor's zod enum and the Settings route's slug gate, so
+half the addition compiles and the other half is invisible. Settings › Notifications lists it under
+Order processing with an editable subject, an intro and an off switch; the email says what was added,
+what was removed, and either what is still owed or what has gone back.
+
+**Webhooks.** `order_edits/create` is emitted now (21 topics, up from 20) with what was added, what
+was removed, both money figures and the `refundId` that carries the money's own event. The guarantee
+that took design: **one `orders/updated` for the edit itself**, however many transactions it took.
+The `once` dedupe key only lives as long as one transaction, so `recomputeOrder` gained
+`suppressOrderUpdated` and `createRefund` an option that passes it through; the first two
+transactions stay quiet and the last one emits. `refunds/create` is still emitted by the refund half —
+a refund is its own event — and a status transition that deserves its own topic (`orders/paid`) is
+never suppressed. The claim is about the edit, not about the order for all time: a card refund that
+Stripe settles seconds later recomputes the order again and emits its own `orders/updated`, because
+the money really did leave then. The count is asserted in an integration test (manual payments, so
+nothing settles later) that subscribes to all three topics.
+
+**Left out on purpose.** Shipping lines (adding, removing, re-rating, or changing the delivery
+method or pickup location: a `ShippingLine` carries tax lines, SHIPPING-class allocations and
+`currentDiscountedPrice` the refund engine reads, and re-rating means running Appendix G against a
+frozen address). Discounts — no code is re-evaluated, none is added or removed, and added units get
+none. Price overrides and custom non-catalogue lines (that is what draft orders are for). Raising an
+existing line's quantity in place. Editing fulfilled units, cancelled orders, or a line through a
+CLOSED/CANCELLED fulfillment order. Charging the difference automatically — there are no vaulted
+payment methods in this codebase, so an increase is collected with Mark as paid or by capturing an
+open authorization. Choosing where removed units restock (they go back to the fulfillment order's own
+location). Customer, email and address changes, staged-change `orderEditBegin`/`orderEditCommit`
+APIs, and order editing in the Admin API — when that grows write endpoints, `editOrder` and
+`previewOrderEdit` are the functions to expose.
+
+**Known gaps and risks**
+- An added item counts as a sale on the **order's** `processedAt`, not the edit's, because analytics
+  sum `LineItem` rows per order. Editing an old order silently changes a closed reporting period;
+  Shopify behaves the same way.
+- An edit on an order paid partly by gift card raises the balance owed and never re-charges the card,
+  and adding to an order with an open authorization can raise the balance above what `capturePayment`
+  may take (it caps at `min(capturable, outstanding)`) — the difference is collected another way.
+  Same shape as the gift-card gap in Appendix K.
+- Adding to an order whose fulfillment orders are all CLOSED reopens it (`recomputeOrder` clears
+  `closedAt`) and creates a new fulfillment order, which moves it back out of the Closed tab.
+- Two rows for the same variant after an increase will look like a bug to anyone comparing with
+  Shopify's merged line. The "Added by an edit" marker is the mitigation.
+- An attempt that dies between the transactions leaves the added items on the order with the edit
+  unapplied and nothing on the timeline. Saving again from the same screen finishes it, because the
+  screen still holds the id — but a merchant who navigates away first has no way back to that edit,
+  and their next one adds the items again. A "resume this edit" affordance on the order page is the
+  missing piece; the added lines are at least visible there in the meantime.
+- Analytics are not pinned by a test after an edit. Added lines carry `originalTotal`,
+  `totalDiscount: 0` and their own `TaxLine` rows with `orderId`, so the SQL and `orderSumsOf` agree
+  by construction — but that is reasoning, not coverage.
+
+**Tests.** `tests/unit/commerce/order-edit.test.ts` (19) pins the engine: the removable window,
+tax-exclusive and tax-inclusive added lines, gift cards and tax-exempt orders untaxed, market pricing,
+the DENY/CONTINUE stock gate, removals that match `suggestRefund` exactly — including a second partial
+removal of a discounted line, where cumulative proration must not drift — the refundable cap, the
+two halves being non-zero at once, and the balance afterwards on a paid, an unpaid, a part-paid and a
+goodwill-refunded order. `tests/integration/order-edit.test.ts` (25) runs it against
+Postgres: the added line with its tax line and its stock, Mark as paid collecting exactly the
+difference, market pricing, a pickup order's added line joining a PICK_UP fulfillment order, a fully
+shipped order reopening on a fulfillment order of its own, `amountSpent`, the refund half with its
+ledger row and untouched `fulfilledQuantity`, both halves in
+one save, the replay, the guards (cancelled, archived, another store, DENY, empty, shipped since the
+plan, a live return's units), the webhook counts and payload, the queued `ORDER_EDITED` email, and the
+notification's own settings row and preview. Three of them are about the seams the reviewers went
+for: the balance the screen promised against the balance the order ends up with, on an unpaid order
+and on a paid one; both interrupted attempts, driven by a hook in front of `createRefund` that is off
+unless a test arms it (a real shipment in the window, refused by the real guard, then a retry with
+the same id that finishes the edit instead of adding the items twice; and a crash after the refund
+committed, where the retry must not re-plan removals that have already been applied); and a second
+location, where an added line stocked only at the other shelf gets a shipment of its own rather than
+being refused, while one no location can supply still joins the open shipment. `tests/e2e/orders-edit.spec.ts` drives the screen on a
+paid demo-store order: add a catalogue product, take one unit off, then — with the first save's answer
+thrown away by the browser, which is exactly when the screen re-sends the same edit id — save again
+and find one edit, one refund and one timeline entry. It asserts the new total, the money owed and
+refunded, the stock both ways as a delta, that nothing shipped, and that Mark as paid collects the
+added item to the cent and no further, then cancels the order it placed.

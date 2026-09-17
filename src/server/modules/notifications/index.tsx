@@ -19,6 +19,7 @@ import {
   GiftCardCreatedEmail,
   OrderCancelledEmail,
   OrderConfirmationEmail,
+  OrderEditedEmail,
   ReadyForPickupEmail,
   RefundEmail,
   ShippingConfirmationEmail,
@@ -49,6 +50,7 @@ export type EmailJobPayload =
   | { kind: "ORDER_CONFIRMATION" | "STAFF_NEW_ORDER" | "ORDER_CANCELLED"; orderId: string }
   | { kind: "SHIPPING_CONFIRMATION" | "READY_FOR_PICKUP"; orderId: string; fulfillmentId: string }
   | { kind: "ORDER_REFUND"; orderId: string; refundId: string }
+  | { kind: "ORDER_EDITED"; orderId: string; orderEditId: string }
   | { kind: "ABANDONED_CHECKOUT"; cartId: string }
   | { kind: "DRAFT_ORDER_INVOICE"; draftOrderId: string; to: string; subject?: string; message?: string | null }
   | { kind: "GIFT_CARD_CREATED"; giftCardId: string; to?: string | null };
@@ -239,6 +241,30 @@ async function prepare(payload: EmailJobPayload): Promise<Prepared> {
         vars: { ...orderVars(ctx, order, data), refund_amount: money(refund.totalRefunded, order.currencyCode) },
         refs: { orderId: order.id, customerId: order.customerId },
         element: (intro) => <RefundEmail order={data} amount={refund.totalRefunded} items={items} intro={intro} />,
+      };
+    }
+    case "ORDER_EDITED": {
+      const order = await loadOrder(payload.orderId);
+      const ctx = await storeContext(order.storeId);
+      const edit = await db.orderEdit.findFirstOrThrow({
+        where: { id: payload.orderEditId, orderId: order.id, storeId: order.storeId },
+        include: { lineItems: true, refund: { select: { totalRefunded: true, lineItems: { include: { lineItem: true } } } } },
+      });
+      const data = await toEmailOrder(order, ctx);
+      // line totals read like every other email's: what the item costs, before any tax on top
+      const added = edit.lineItems.map((l) => ({ title: l.title, variantTitle: l.variantTitle, quantity: l.quantity, total: l.discountedTotal, imageUrl: l.imageUrl && /^https?:/.test(l.imageUrl) ? l.imageUrl : null }));
+      const removed = (edit.refund?.lineItems ?? []).map((rl) => ({ title: rl.lineItem.title, variantTitle: rl.lineItem.variantTitle, quantity: rl.quantity, total: rl.subtotal, imageUrl: null }));
+      return {
+        kind: payload.kind,
+        store: storeRow(ctx.store),
+        to: [order.email],
+        vars: orderVars(ctx, order, data),
+        refs: { orderId: order.id, customerId: order.customerId },
+        element: (intro) => (
+          // what this edit added, not the order's whole balance: an order that was already unpaid
+          // would otherwise tell the customer every cent of it is new
+          <OrderEditedEmail order={data} added={added} removed={removed} amountDue={Math.min(edit.addedTotal, order.totalOutstanding)} amountRefunded={edit.refund?.totalRefunded ?? 0} intro={intro} />
+        ),
       };
     }
     case "ABANDONED_CHECKOUT": {

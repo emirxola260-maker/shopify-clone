@@ -91,6 +91,7 @@ export function buildOrderView(
     quantity,
     struckQuantity,
     total: totalFor(l, quantity === 0 && struckQuantity !== null ? struckQuantity : quantity),
+    added: Boolean(l.orderEditId),
   });
 
   // ── open fulfillment orders ──
@@ -201,6 +202,9 @@ export function buildOrderView(
   const taxes = [...taxGroups.values()];
 
   const hasPendingManual = order.transactions.some((t) => t.kind === "SALE" && t.status === "PENDING" && t.manualPaymentGateway);
+  // an edit that added items leaves a new balance on an order that was already paid for: that money
+  // has to be collectable, and "Mark as paid" is the only control there is for it
+  const addedByEdit = order.orderEdits.some((e) => e.addedTotal > 0);
   const hasAuthorization = order.transactions.some((t) => t.kind === "AUTHORIZATION" && t.status === "SUCCESS" && t.stripePaymentIntentId);
   const payment: PaymentView = {
     currency,
@@ -220,7 +224,7 @@ export function buildOrderView(
     // a capture never takes more than the order still owes (items may have been taken off)
     captureAmount: Math.min(order.totalCapturable, order.totalOutstanding),
     gatewayName: order.paymentGatewayNames[0] ?? null,
-    canMarkAsPaid: !cancelled && order.totalOutstanding > 0 && order.totalCapturable === 0 && (hasPendingManual || order.totalReceived === 0),
+    canMarkAsPaid: !cancelled && order.totalOutstanding > 0 && order.totalCapturable === 0 && (hasPendingManual || order.totalReceived === 0 || addedByEdit),
     canCapture: !cancelled && order.totalCapturable > 0 && order.totalOutstanding > 0 && hasAuthorization,
     cancelled,
     transactions: order.transactions.map((t) => {
@@ -257,6 +261,8 @@ export function buildOrderView(
     refundLabel: refundable > 0 ? "Refund" : !cancelled && hasItems ? "Restock" : null,
     hasFulfilledItems: order.lineItems.some((l) => l.fulfilledQuantity > 0 && l.currentQuantity > 0),
     canReturn: !cancelled && order.lineItems.some((l) => (returnable.get(l.id) ?? 0) > 0),
+    // adding items is always possible on a live order, so this is only about the order's own state
+    canEdit: !cancelled && !order.archivedAt,
     openReturnName: order.returns.find((r) => r.status === "REQUESTED" || r.status === "OPEN")?.name ?? null,
     refundableAmount: refundable,
     currency,
