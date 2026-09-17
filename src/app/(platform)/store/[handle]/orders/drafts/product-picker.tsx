@@ -26,7 +26,14 @@ function stockText(v: DraftPickerProduct["variants"][number]) {
  * Search the catalog by title or SKU and choose variants (with quantities) to add.
  *
  * `search` lets another screen reuse the picker with its own server action (the order editor asks
- * for orders:write, not draft_orders:write); it defaults to the draft editor's own.
+ * for orders:write, not draft_orders:write); it defaults to the draft editor's own. It takes and
+ * returns a bare array, not an ActionResult — both existing search actions do their own
+ * requireStore() and return the raw rows — so a caller must not wrap its action in guarded().
+ * The picker's effect depends on the identity of `search`, so a caller that closes over anything
+ * (a location, a market) memoizes it with useCallback or it refetches on every render.
+ *
+ * `availableLabel` renames the stock column for a screen where "Available" alone would mislead:
+ * a transfer reads one location's stock, not the store's, so it says "Available at Shop".
  *
  * `priceAdjustmentBps` is the market adjustment the caller will charge these variants at. The order
  * editor prices an added line with `marketPrice(variant.price, order.marketPriceAdjustmentBps)`, so
@@ -38,6 +45,7 @@ export function ProductPicker({
   currency,
   initialQuery,
   priceAdjustmentBps = 0,
+  availableLabel = "Available",
   search,
   onClose,
   onAdd,
@@ -46,6 +54,7 @@ export function ProductPicker({
   currency: string;
   initialQuery: string;
   priceAdjustmentBps?: number;
+  availableLabel?: string;
   search?: (handle: string, q: string) => Promise<DraftPickerProduct[]>;
   onClose: () => void;
   onAdd: (picked: PickedVariant[]) => void;
@@ -116,7 +125,7 @@ export function ProductPicker({
             <thead className="sticky top-0 bg-[var(--p-surface-secondary)] text-left text-xs text-[var(--p-text-subdued)]">
               <tr>
                 <th className="px-3 py-2 font-medium">Product</th>
-                <th className="px-2 py-2 text-right font-medium">Available</th>
+                <th className="px-2 py-2 text-right font-medium">{availableLabel}</th>
                 <th className="px-3 py-2 text-right font-medium">Price</th>
               </tr>
             </thead>

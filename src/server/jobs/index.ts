@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import type { Prisma } from "@/generated/prisma/client";
 import { db } from "@/server/db";
 
+// Mirrors the Postgres `JobType` enum: a new job type needs an enum-value migration *and* a line here.
 export type JobType =
   | "SEND_EMAIL"
   | "WEBHOOK_DELIVERY"
@@ -15,7 +16,8 @@ export type JobType =
   | "METAFIELD_CLEANUP"
   | "BEST_SELLING_RECOMPUTE"
   | "STRIPE_EVENT_REPROCESS"
-  | "EXPORT_CSV";
+  | "EXPORT_CSV"
+  | "CAMPAIGN_SEND";
 
 type Client = Prisma.TransactionClient | typeof db;
 
@@ -24,6 +26,13 @@ export type EnqueueOptions = { storeId?: string | null; runAt?: Date; priority?:
 /**
  * Enqueue a job. Pass a transaction client to make the hand-off atomic with the write
  * that caused it (e.g. order placed → confirmation email). A uniqueKey dedupes pending jobs.
+ *
+ * Note what the uniqueKey upsert below does on a second call: it sets `attempts: 0`, a fresh
+ * `runAt` and `lastError: null` unconditionally. That re-arms a finished key, which is the point —
+ * but it also discards the retry budget, so a *recurring scan* that enqueues the same key every
+ * drain resets the backoff and the maxAttempts ceiling forever and the job can never reach FAILED.
+ * A scan must therefore claim its unit of work with a status-guarded updateMany in the same
+ * transaction and enqueue only when it won the claim: see claimAndEnqueue() in ./scan.ts.
  */
 export async function enqueue(client: Client, type: JobType, payload: Record<string, unknown>, opts: EnqueueOptions = {}) {
   const data = {

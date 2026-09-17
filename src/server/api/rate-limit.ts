@@ -110,19 +110,31 @@ function trustsForwardingHeaders(): boolean {
  * address) and the fallback is the *last* forwarded entry — the hop closest to us, the one a client
  * behind that proxy cannot write.
  */
-export function anonKey(request: Request): string {
-  const nearest = request.headers
+export function anonKeyFromHeaders(headers: Headers, namespace = "anon"): string {
+  const nearest = headers
     .get("x-forwarded-for")
     ?.split(",")
     .map((entry) => entry.trim())
     .filter(Boolean)
     .at(-1);
-  const ip = (trustsForwardingHeaders() && (request.headers.get("x-real-ip")?.trim() || nearest)) || "unknown";
+  const ip = (trustsForwardingHeaders() && (headers.get("x-real-ip")?.trim() || nearest)) || "unknown";
   const hash = createHash("sha256")
     .update(`${ip}:${process.env.BETTER_AUTH_SECRET ?? ""}`)
     .digest("hex")
     .slice(0, 32);
-  return `anon:${hash}`;
+  return `${namespace}:${hash}`;
+}
+
+/**
+ * The same window for a caller we only have `Headers` for — a Server Action has no Request.
+ *
+ * The namespace is what keeps budgets apart: the default "anon" is the API surface's shared window,
+ * which /api/storefront/search already spends at 600 a minute, so a storefront form that counted
+ * there would be drowned out by search traffic (and would drown it). A new storefront write picks
+ * its own namespace and gets its own counter over the same hashed address.
+ */
+export function anonKey(request: Request): string {
+  return anonKeyFromHeaders(request.headers);
 }
 
 export const tokenKey = (tokenId: string) => `token:${tokenId}`;

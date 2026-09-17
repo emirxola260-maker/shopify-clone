@@ -46,6 +46,8 @@ export const adminNav: NavItem[] = [
     children: [
       { label: "Collections", href: "/products/collections" },
       { label: "Inventory", href: "/products/inventory" },
+      { label: "Transfers", href: "/products/transfers" },
+      { label: "Reviews", href: "/products/reviews" },
       { label: "Gift cards", href: "/products/gift-cards" },
     ],
   },
@@ -68,7 +70,8 @@ export const adminNav: NavItem[] = [
     ],
   },
   { label: "Analytics", href: "/analytics", icon: BarChart3, resource: "analytics", children: [{ label: "Reports", href: "/analytics/reports" }] },
-  { label: "Marketing", href: "/marketing", icon: Megaphone },
+  // campaigns mail the store's customers, so Marketing is gated on the customers resource
+  { label: "Marketing", href: "/marketing", icon: Megaphone, resource: "customers", children: [{ label: "Campaigns", href: "/marketing/campaigns" }] },
   { label: "Discounts", href: "/discounts", icon: Tag, resource: "discounts" },
 ];
 

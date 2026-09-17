@@ -11,6 +11,13 @@ export type SendEmailInput = {
   text?: string;
   from?: string;
   replyTo?: string;
+  /**
+   * Extra RFC 5322 headers, passed straight through by every transport. Bulk mail needs them —
+   * List-Unsubscribe is what puts the one-click link in the client's own chrome — and the file
+   * transport writes them into the JSON so a test can read them back. Undefined stays undefined:
+   * an existing caller's .data/mail file is byte for byte what it was.
+   */
+  headers?: Record<string, string>;
 };
 
 const defaultFrom = process.env.EMAIL_FROM ?? `${PLATFORM_NAME} <no-reply@localhost>`;
@@ -51,19 +58,19 @@ export async function sendEmail(input: SendEmailInput): Promise<{ id?: string }>
 
   if (mode === "resend") {
     const resend = new Resend(process.env.RESEND_API_KEY);
-    const { data, error } = await resend.emails.send({ from, to, subject: input.subject, html: input.html, text: input.text, replyTo: input.replyTo });
+    const { data, error } = await resend.emails.send({ from, to, subject: input.subject, html: input.html, text: input.text, replyTo: input.replyTo, headers: input.headers });
     if (error) throw new Error(`Resend: ${error.message}`);
     return { id: data?.id };
   }
 
   if (mode === "smtp") {
-    const info = await smtp().sendMail({ from, to, subject: input.subject, html: input.html, text: input.text, replyTo: input.replyTo });
+    const info = await smtp().sendMail({ from, to, subject: input.subject, html: input.html, text: input.text, replyTo: input.replyTo, headers: input.headers });
     return { id: info.messageId };
   }
 
   const id = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   await mkdir(DEV_MAIL_DIR, { recursive: true });
-  await writeFile(path.join(DEV_MAIL_DIR, `${id}.json`), JSON.stringify({ id, from, to, subject: input.subject, html: input.html, text: input.text, sentAt: new Date().toISOString() }, null, 2));
+  await writeFile(path.join(DEV_MAIL_DIR, `${id}.json`), JSON.stringify({ id, from, to, subject: input.subject, html: input.html, text: input.text, headers: input.headers, sentAt: new Date().toISOString() }, null, 2));
   console.log(`[email:file] to=${to.join(",")} subject="${input.subject}" → /dev/mail`);
   return { id };
 }

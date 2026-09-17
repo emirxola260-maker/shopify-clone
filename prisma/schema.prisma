@@ -66,6 +66,7 @@ model Store {
   orderNumberFormatSuffix       String                      @default("")
   nextOrderNumber               Int                         @default(1001)
   nextDraftOrderNumber          Int                         @default(1)
+  nextTransferNumber            Int                         @default(1001)
   address1                      String?
   address2                      String?
   city                          String?
@@ -171,6 +172,12 @@ model Store {
   deliveryConditions             DeliveryCondition[]
   taxRates                       TaxRate[]
   taxOverrides                   TaxOverride[]
+
+  inventoryTransfers         InventoryTransfer[]
+  inventoryTransferLineItems InventoryTransferLineItem[]
+  reviews                    Review[]
+  campaigns                  Campaign[]
+  campaignDeliveries         CampaignDelivery[]
 }
 
 model StaffMemberProfile {
@@ -254,6 +261,8 @@ model Location {
 
   inventoryLevels      InventoryLevel[]
   inventoryAdjustments InventoryAdjustment[]
+  transfersOut         InventoryTransfer[]   @relation("TransferOrigin")
+  transfersIn          InventoryTransfer[]   @relation("TransferDestination")
 
   reservations        InventoryReservation[]
   fulfillmentOrders   FulfillmentOrder[]
@@ -329,6 +338,7 @@ enum EventSubjectType {
   STORE
   THEME
   LOCATION
+  TRANSFER
 }
 
 enum EventType {
@@ -372,6 +382,7 @@ enum JobType {
   BEST_SELLING_RECOMPUTE
   STRIPE_EVENT_REPROCESS
   EXPORT_CSV
+  CAMPAIGN_SEND
 }
 
 enum JobStatus {
@@ -492,6 +503,8 @@ model Product {
 
   lineItems     LineItem[]
   discountItems DiscountItem[]
+  reviews       Review[]
+  campaigns     Campaign[]
 
   @@unique([storeId, handle])
   @@index([storeId, status, updatedAt(sort: Desc)])
@@ -642,6 +655,7 @@ model Collection {
 
   discountItems DiscountItem[]
   taxOverrides  TaxOverride[]
+  campaigns     Campaign[]
 
   @@unique([storeId, handle])
   @@index([storeId, type])
@@ -741,6 +755,7 @@ model InventoryItem {
 
   reservations              InventoryReservation[]
   fulfillmentOrderLineItems FulfillmentOrderLineItem[]
+  transferLineItems         InventoryTransferLineItem[]
 
   @@index([storeId])
 }
@@ -756,6 +771,10 @@ model InventoryLevel {
   available       Int           @default(0)
   committed       Int           @default(0)
   reserved        Int           @default(0)
+  /// stock on its way here and nothing more: `incoming` is deliberately NOT a term of on-hand
+  /// (onHand = available + committed + reserved + damaged + safetyStock + qualityControl, see
+  /// Appendix D and the onHand expression in listInventoryRows). Units on a truck are a promise,
+  /// never sellable, so nothing may ever add this column to on-hand or to what a store can sell.
   incoming        Int           @default(0)
   damaged         Int           @default(0)
   safetyStock     Int           @default(0)
@@ -1222,12 +1241,14 @@ model Customer {
   createdAt                DateTime                    @default(now())
   updatedAt                DateTime                    @updatedAt
 
-  addresses         CustomerAddress[]  @relation("CustomerAddresses")
-  orders            Order[]
-  draftOrders       DraftOrder[]
-  carts             Cart[]
-  discountCustomers DiscountCustomer[]
-  discountUsages    DiscountUsage[]
+  addresses          CustomerAddress[]  @relation("CustomerAddresses")
+  orders             Order[]
+  draftOrders        DraftOrder[]
+  carts              Cart[]
+  discountCustomers  DiscountCustomer[]
+  discountUsages     DiscountUsage[]
+  reviews            Review[]
+  campaignDeliveries CampaignDelivery[]
 
   @@unique([storeId, email])
   @@unique([storeId, phone])
@@ -1578,6 +1599,7 @@ model Order {
   orderEdits           OrderEdit[]
   refunds              Refund[]
   discountUsages       DiscountUsage[]
+  reviews              Review[]
 
   @@unique([storeId, number])
   @@index([storeId, createdAt(sort: Desc)])
@@ -2799,6 +2821,7 @@ enum NotificationKind {
   STAFF_NEW_ORDER
   STAFF_PAYMENT_FAILED
   ORDER_EDITED
+  STAFF_NEW_REVIEW
 }
 
 enum NotificationChannel {
@@ -2921,6 +2944,8 @@ model CustomerSegment {
   query     String
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
+
+  campaigns Campaign[]
 
   @@unique([storeId, name])
 }
@@ -3254,4 +3279,206 @@ model OrderEdit {
 
   @@index([orderId])
   @@index([storeId, createdAt(sort: Desc)])
+}
+
+// ───────────────────────── Phase 5b: inventory transfers, product reviews, email campaigns ─────────────────────────
+
+enum TransferStatus {
+  DRAFT
+  PENDING
+  IN_TRANSIT
+  PARTIALLY_RECEIVED
+  COMPLETED
+  CANCELLED
+}
+
+model InventoryTransfer {
+  id                    String         @id @default(uuid(7))
+  storeId               String
+  store                 Store          @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  /// per store, allocated under the Store row lock like order numbers; name is "T1001"
+  number                Int
+  name                  String
+  status                TransferStatus @default(DRAFT)
+  originLocationId      String
+  originLocation        Location       @relation("TransferOrigin", fields: [originLocationId], references: [id])
+  destinationLocationId String
+  destinationLocation   Location       @relation("TransferDestination", fields: [destinationLocationId], references: [id])
+  /// the merchant's own reference (a PO number, a pallet id) — inert text, nothing parses it
+  referenceName         String?
+  note                  String?
+  expectedArrivalOn     DateTime?      @db.Date
+  shippedAt             DateTime?
+  completedAt           DateTime?
+  cancelledAt           DateTime?
+  createdByUserId       String?
+  createdAt             DateTime       @default(now())
+  updatedAt             DateTime       @updatedAt
+  // -- migration SQL: origin and destination must differ
+
+  lineItems InventoryTransferLineItem[]
+
+  @@unique([storeId, number])
+  @@index([storeId, status, createdAt(sort: Desc)])
+  @@index([storeId, originLocationId])
+  @@index([storeId, destinationLocationId])
+}
+
+model InventoryTransferLineItem {
+  id               String            @id @default(uuid(7))
+  storeId          String
+  store            Store             @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  transferId       String
+  transfer         InventoryTransfer @relation(fields: [transferId], references: [id], onDelete: Cascade)
+  inventoryItemId  String
+  /// Cascade like InventoryLevel and InventoryAdjustment: saveProduct/deleteProduct delete inventory
+  /// items outright, so Restrict would make deleting an ever-transferred product fail. The cost is
+  /// that a deleted product takes its lines out of an old transfer, exactly as it takes its ledger rows.
+  inventoryItem    InventoryItem     @relation(fields: [inventoryItemId], references: [id], onDelete: Cascade)
+  /// display snapshot, so a renamed variant still reads as it was sent
+  title            String
+  variantTitle     String?
+  sku              String?
+  /// units the merchant means to send
+  quantity         Int
+  /// units that actually left the origin (0 until the transfer ships, then = quantity)
+  shippedQuantity  Int               @default(0)
+  receivedQuantity Int               @default(0)
+  rejectedQuantity Int               @default(0)
+  // -- migration SQL: quantity checks
+
+  @@unique([transferId, inventoryItemId])
+  @@index([storeId])
+  @@index([inventoryItemId])
+}
+
+enum ReviewStatus {
+  PENDING
+  PUBLISHED
+  HIDDEN
+}
+
+model Review {
+  id                String       @id @default(uuid(7))
+  storeId           String
+  store             Store        @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  productId         String
+  product           Product      @relation(fields: [productId], references: [id], onDelete: Cascade)
+  /// set when the reviewer was signed in on this store's own host (a proven email, unlike the typed one)
+  customerId        String?
+  customer          Customer?    @relation(fields: [customerId], references: [id], onDelete: SetNull)
+  /// the order whose line proves the purchase; null = not verified
+  orderId           String?
+  order             Order?       @relation(fields: [orderId], references: [id], onDelete: SetNull)
+  rating            Int
+  title             String?
+  body              String
+  /// display name, shown; email is never shown on the storefront
+  authorName        String
+  email             String
+  status            ReviewStatus @default(PENDING)
+  verifiedPurchase  Boolean      @default(false)
+  replyBody         String?
+  repliedAt         DateTime?
+  repliedByUserId   String?
+  publishedAt       DateTime?
+  moderatedByUserId String?
+  createdAt         DateTime     @default(now())
+  updatedAt         DateTime     @updatedAt
+  // -- migration SQL: rating range, reply pair, published pair, one review per product per signed-in customer
+
+  @@index([storeId, status, createdAt(sort: Desc)])
+  @@index([productId, status, createdAt(sort: Desc)])
+  @@index([customerId])
+}
+
+enum CampaignStatus {
+  DRAFT
+  SCHEDULED
+  SENDING
+  SENT
+  CANCELLED
+}
+
+enum CampaignAudience {
+  ALL_SUBSCRIBED
+  SEGMENT
+}
+
+enum CampaignBlock {
+  NONE
+  PRODUCT
+  COLLECTION
+}
+
+enum CampaignDeliveryStatus {
+  PENDING
+  SENT
+  FAILED
+  SKIPPED
+  CANCELLED
+}
+
+model Campaign {
+  id              String           @id @default(uuid(7))
+  storeId         String
+  store           Store            @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  title           String
+  subject         String
+  preheader       String?
+  bodyHtml        String           @default("")
+  audience        CampaignAudience @default(ALL_SUBSCRIBED)
+  /// SetNull, not Cascade: deleting a saved segment must not delete the campaigns that used it.
+  /// A SEGMENT campaign whose segment is gone is refused at send time, where the merchant can see why.
+  segmentId       String?
+  segment         CustomerSegment? @relation(fields: [segmentId], references: [id], onDelete: SetNull)
+  block           CampaignBlock    @default(NONE)
+  /// the featured product or collection; SetNull leaves a sent campaign's body without its block
+  productId       String?
+  product         Product?         @relation(fields: [productId], references: [id], onDelete: SetNull)
+  collectionId    String?
+  collection      Collection?      @relation(fields: [collectionId], references: [id], onDelete: SetNull)
+  status          CampaignStatus   @default(DRAFT)
+  scheduledAt     DateTime?
+  startedAt       DateTime?
+  finishedAt      DateTime?
+  cancelledAt     DateTime?
+  /// keyset position over Customer.id while the audience is materialized
+  sendCursor      String?
+  audienceSize    Int?
+  sentCount       Int              @default(0)
+  failedCount     Int              @default(0)
+  skippedCount    Int              @default(0)
+  createdByUserId String?
+  createdAt       DateTime         @default(now())
+  updatedAt       DateTime         @updatedAt
+  // -- migration SQL: a block id only ever belongs to its own block kind
+
+  deliveries CampaignDelivery[]
+
+  @@index([storeId, createdAt(sort: Desc)])
+  @@index([storeId, status])
+}
+
+model CampaignDelivery {
+  id                String                 @id @default(uuid(7))
+  storeId           String
+  store             Store                  @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  campaignId        String
+  campaign          Campaign               @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+  /// null for a test send, and after the customer is deleted; the address stays in `recipient`
+  customerId        String?
+  customer          Customer?              @relation(fields: [customerId], references: [id], onDelete: SetNull)
+  recipient         String
+  status            CampaignDeliveryStatus @default(PENDING)
+  test              Boolean                @default(false)
+  providerMessageId String?
+  error             String?
+  sentAt            DateTime?
+  createdAt         DateTime               @default(now())
+
+  /// the idempotency key of a send: Postgres treats NULLs as distinct, so test rows never collide
+  /// while a real recipient is materialized at most once and a retried batch re-inserts nothing
+  @@unique([campaignId, customerId])
+  @@index([storeId, campaignId, status])
 }

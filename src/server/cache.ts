@@ -15,6 +15,15 @@ export const tags = {
   blogs: (storeId: string) => `store:${storeId}:blogs`,
   redirects: (storeId: string) => `store:${storeId}:redirects`,
   markets: (storeId: string) => `store:${storeId}:markets`,
+  /**
+   * Reviews are their own tags, deliberately not folded into product()/products(): publishing one
+   * review would otherwise expire the whole product catalogue read. `reviews` covers the store's
+   * review lists, `productReviews` the one product page the review is on — moderating a review
+   * expires both. (Campaigns need no tag at all: nothing under src/app/(platform) reads a campaign
+   * through "use cache", so a campaign write invalidates nothing.)
+   */
+  reviews: (storeId: string) => `store:${storeId}:reviews`,
+  productReviews: (productId: string) => `product-reviews:${productId}`,
 };
 
 /**

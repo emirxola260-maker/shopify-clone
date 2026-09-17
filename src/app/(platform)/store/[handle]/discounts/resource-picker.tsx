@@ -21,30 +21,54 @@ const COPY: Record<PickerResource, { title: string; search: string; empty: strin
   customers: { title: "Add customers", search: "Search customers", empty: "No customers found", failed: "Couldn't load customers. Try searching again." },
 };
 
-async function searchResource(handle: string, resource: PickerResource, q: string): Promise<ActionResult<PickerItem[]>> {
+/** What the dialog calls to fill its list. See `search` on ResourcePicker for who may replace it. */
+export type PickerSearch = (handle: string, resource: PickerResource, q: string) => Promise<ActionResult<PickerItem[]>>;
+
+const searchResource: PickerSearch = async (handle, resource, q) => {
   if (resource === "collections") return searchCollectionsAction(handle, q);
   if (resource === "customers") return searchCustomersAction(handle, q);
   const rows = await searchProductsAction(handle, q);
   return ok(rows.map((p) => ({ id: p.id, title: p.title, subtitle: p.status === "ACTIVE" ? null : p.status === "DRAFT" ? "Draft" : "Archived", imageUrl: p.imageUrl })));
-}
+};
 
-/** Resource picker dialog: search the store and tick the items to include. */
+/**
+ * Resource picker dialog: search the store and tick the items to include.
+ *
+ * `mode` is how many the caller can leave with. "multiple" (the default, what discounts use) ticks
+ * checkboxes; "single" is a radio list that replaces the choice on every click and still hands back
+ * an array — of zero or one — so callers share one shape. Choosing in single mode does not close
+ * the dialog: the merchant may want to look at the next result before pressing Add.
+ *
+ * `search` is how a screen behind another permission uses this dialog. The default below is gated on
+ * the *discount* screens' permissions (products:read through searchProductsAction, discounts:write
+ * through the other two), which a customers-gated screen does not hold, so it passes its own action
+ * instead of borrowing these. Unlike ProductPicker's, this search returns an `ActionResult` — the
+ * collection and customer actions run inside `guarded()` — and the list shows its `error` in place of
+ * the results, so a replacement is written the same way. The effect depends on the identity of
+ * `search`, so a caller that closes over anything memoizes it with `useCallback` or the picker
+ * refetches on every render.
+ */
 export function ResourcePicker({
   handle,
   resource,
+  mode = "multiple",
   initialQuery = "",
+  search,
   selected,
   onClose,
   onDone,
 }: {
   handle: string;
   resource: PickerResource;
+  mode?: "multiple" | "single";
   initialQuery?: string;
+  search?: PickerSearch;
   selected: PickerItem[];
   onClose: () => void;
   onDone: (list: PickerItem[]) => void;
 }) {
   const copy = COPY[resource];
+  const single = mode === "single";
   const [q, setQ] = useState(initialQuery);
   const [results, setResults] = useState<PickerItem[] | null>(null);
   // why the last search failed (permission, network...), shown in place of the results
@@ -53,8 +77,9 @@ export function ResourcePicker({
 
   useEffect(() => {
     let cancelled = false;
+    const run = search ?? searchResource;
     const t = setTimeout(() => {
-      searchResource(handle, resource, q).then(
+      run(handle, resource, q).then(
         (res) => {
           if (cancelled) return;
           setResults(res.ok ? res.data : []);
@@ -71,15 +96,17 @@ export function ResourcePicker({
       cancelled = true;
       clearTimeout(t);
     };
-  }, [handle, resource, q]);
+  }, [handle, resource, q, search]);
 
   const has = (id: string) => picked.some((p) => p.id === id);
+  const choose = (item: PickerItem, on: boolean) =>
+    setPicked((list) => (single ? (on ? [item] : []) : on ? [...list, item] : list.filter((x) => x.id !== item.id)));
   return (
     <Dialog open onOpenChange={(o) => !o && onClose()}>
       <DialogContent className="sm:max-w-lg">
         <DialogHeader>
           <DialogTitle>{copy.title}</DialogTitle>
-          <DialogDescription className="sr-only">{copy.search} and select the ones this discount uses.</DialogDescription>
+          <DialogDescription className="sr-only">{copy.search} and select the ones to add.</DialogDescription>
         </DialogHeader>
         <div className="relative">
           <Search className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-[var(--p-text-subdued)]" />
@@ -89,7 +116,18 @@ export function ResourcePicker({
           {results?.map((item) => (
             <li key={item.id}>
               <label className="flex items-center gap-3 px-2 py-2 text-[13px] hover:bg-[var(--p-surface-hover)]">
-                <Checkbox checked={has(item.id)} onCheckedChange={(c) => setPicked((list) => (c === true ? [...list, item] : list.filter((x) => x.id !== item.id)))} />
+                {single ? (
+                  <input
+                    type="radio"
+                    name="resource-picker-choice"
+                    className="size-4 accent-[var(--p-primary)]"
+                    aria-label={item.title}
+                    checked={has(item.id)}
+                    onChange={() => choose(item, true)}
+                  />
+                ) : (
+                  <Checkbox checked={has(item.id)} onCheckedChange={(c) => choose(item, c === true)} />
+                )}
                 {resource !== "customers" && (
                   <span className="grid size-9 shrink-0 place-items-center overflow-hidden rounded-md border border-[var(--p-border)] bg-[var(--p-surface-secondary)]">
                     {/* eslint-disable-next-line @next/next/no-img-element */}
@@ -111,7 +149,9 @@ export function ResourcePicker({
           )}
         </ul>
         <DialogFooter>
-          <span className="mr-auto self-center text-xs text-[var(--p-text-subdued)]">{picked.length} selected</span>
+          <span className="mr-auto self-center text-xs text-[var(--p-text-subdued)]">
+            {single ? (picked[0]?.title ?? "Nothing selected") : `${picked.length} selected`}
+          </span>
           <Button type="button" variant="outline" onClick={onClose}>
             Cancel
           </Button>

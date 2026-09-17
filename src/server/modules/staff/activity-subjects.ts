@@ -13,6 +13,7 @@ export const ACTIVITY_SUBJECTS: readonly { type: EventSubjectType; label: string
   { type: "PRODUCT", label: "Products", resource: "products" },
   { type: "COLLECTION", label: "Collections", resource: "products" },
   { type: "GIFT_CARD", label: "Gift cards", resource: "products" },
+  { type: "TRANSFER", label: "Transfers", resource: "products" },
   { type: "CUSTOMER", label: "Customers", resource: "customers" },
   { type: "DISCOUNT", label: "Discounts", resource: "discounts" },
   { type: "PAGE", label: "Pages", resource: "content" },
@@ -49,6 +50,8 @@ export function subjectPath(type: EventSubjectType, id: string, action: string):
       return `/products/collections/${enc}`;
     case "GIFT_CARD":
       return `/products/gift-cards/${enc}`;
+    case "TRANSFER":
+      return `/products/transfers/${enc}`;
     case "CUSTOMER":
       return `/customers/${enc}`;
     case "DISCOUNT":
@@ -68,13 +71,20 @@ export function subjectPath(type: EventSubjectType, id: string, action: string):
   }
 }
 
-/** Where a store-level action was taken, by the prefix its `Event.action` carries. */
+/**
+ * Where a store-level action was taken, by the prefix its `Event.action` carries.
+ *
+ * Every STORE subject is gated on `settings` (subjectResource above), so a member who can only
+ * read customers does not see campaign_* events in the activity log even though the campaign
+ * screens are theirs. Known and accepted — see the Phase 5b groundwork notes in docs/PLAN.md.
+ */
 const STORE_ACTION_PATHS: readonly [prefix: string, path: string][] = [
   ["staff", "/settings/users"],
   ["role", "/settings/users"],
   ["webhook", "/settings/webhooks"],
   ["token", "/settings/apps"],
   ["market", "/settings/markets"],
+  ["campaign", "/marketing/campaigns"],
   ["domain", "/settings/domains"],
   ["storefront_", "/online-store/preferences"],
   ["theme", "/online-store/themes"],

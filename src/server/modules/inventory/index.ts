@@ -21,10 +21,19 @@ const LEDGER_NAME: Record<QuantityName, "AVAILABLE" | "COMMITTED" | "RESERVED" |
   qualityControl: "QUALITY_CONTROL",
 };
 
+/**
+ * Reasons a movement can carry. Every value here is in the `InventoryAdjustmentReason` Postgres
+ * enum (it has been since the init migration); this union is the narrower list the app writes.
+ * The four MOVEMENT_* values are what a transfer between two of the store's own locations uses.
+ */
 export type InventoryReason =
   | "CORRECTION"
   | "CYCLE_COUNT_AVAILABLE"
   | "DAMAGED"
+  | "MOVEMENT_CREATED"
+  | "MOVEMENT_UPDATED"
+  | "MOVEMENT_RECEIVED"
+  | "MOVEMENT_CANCELED"
   | "OTHER"
   | "PROMOTION"
   | "QUALITY_CONTROL"

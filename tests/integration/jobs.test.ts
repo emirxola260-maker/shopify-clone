@@ -8,6 +8,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import { db } from "@/server/db";
 import { enqueue, registerJobHandler, runJobs } from "@/server/jobs";
+import { claimAndEnqueue, type ClaimAndEnqueueInput } from "@/server/jobs/scan";
 import { createTestStore } from "../support/fixtures";
 
 let ctx: Awaited<ReturnType<typeof createTestStore>>;
@@ -55,5 +56,29 @@ describe("claiming jobs", () => {
     await enqueue(db, "EXPORT_CSV", { tag }, { storeId: storeId(), uniqueKey: tag });
     await runJobs({ maxJobs: 50, budgetMs: 10_000 });
     expect(ran).toContain(tag);
+  });
+});
+
+/**
+ * The claim-first rule a recurring scan has to follow, because enqueue()'s uniqueKey upsert resets
+ * attempts, runAt and lastError: the work is taken with a status-guarded updateMany first, and the
+ * job is armed only by the caller that won it. Both jobs here are armed for an hour from now so a
+ * drain elsewhere cannot run them.
+ */
+describe("claim-first enqueue", () => {
+  it("arms the job when the claim took the work, and not when a second drain finds it gone", async () => {
+    const tag = `claim-${Date.now().toString(36)}`;
+    const later = () => new Date(Date.now() + 3600_000);
+    // the unit of work a scan would look for: a row still in the state it searches
+    await enqueue(db, "EXPORT_CSV", { tag: `${tag}-source` }, { storeId: storeId(), runAt: later(), uniqueKey: `${tag}-source` });
+    const claim: ClaimAndEnqueueInput["claim"] = (tx) => tx.job.updateMany({ where: { uniqueKey: `${tag}-source`, status: "PENDING" }, data: { status: "CANCELLED" } });
+
+    const first = await claimAndEnqueue({ claim, type: "EXPORT_CSV", payload: { tag: `${tag}-first` }, options: { storeId: storeId(), runAt: later(), uniqueKey: `${tag}-first` } });
+    expect(first).toBe(true);
+    expect(await db.job.findUnique({ where: { uniqueKey: `${tag}-first` } })).not.toBeNull();
+
+    const second = await claimAndEnqueue({ claim, type: "EXPORT_CSV", payload: { tag: `${tag}-second` }, options: { storeId: storeId(), runAt: later(), uniqueKey: `${tag}-second` } });
+    expect(second).toBe(false);
+    expect(await db.job.findUnique({ where: { uniqueKey: `${tag}-second` } })).toBeNull();
   });
 });

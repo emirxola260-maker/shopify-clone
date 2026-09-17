@@ -47,7 +47,27 @@ const styles = {
   total: { fontSize: 16, fontWeight: 700, margin: "8px 0" },
 };
 
-export function EmailLayout({ preview, storeName, storeUrl, children }: { preview: string; storeName: string; storeUrl: string; children: React.ReactNode }) {
+/**
+ * The frame every email of this store renders in.
+ *
+ * `footer` replaces what sits under the rule. Transactional mail leaves it out and keeps the
+ * reply-to line: it answers a message the recipient caused. Bulk mail has to put something else
+ * there — an unsubscribe link and a postal address — and it replaces the line rather than adding
+ * to it, because "reply to this email" is wrong for a send nobody asked for.
+ */
+export function EmailLayout({
+  preview,
+  storeName,
+  storeUrl,
+  footer,
+  children,
+}: {
+  preview: string;
+  storeName: string;
+  storeUrl: string;
+  footer?: React.ReactNode;
+  children: React.ReactNode;
+}) {
   return (
     <Html lang="en">
       <Head />
@@ -59,9 +79,11 @@ export function EmailLayout({ preview, storeName, storeUrl, children }: { previe
           </Link>
           {children}
           <Hr style={{ borderColor: "#e6e6e6", margin: "28px 0 16px" }} />
-          <Text style={{ ...styles.muted, fontSize: 12 }}>
-            If you have any questions, reply to this email or contact us at <Link href={storeUrl}>{storeUrl.replace(/^https?:\/\//, "")}</Link>.
-          </Text>
+          {footer ?? (
+            <Text style={{ ...styles.muted, fontSize: 12 }}>
+              If you have any questions, reply to this email or contact us at <Link href={storeUrl}>{storeUrl.replace(/^https?:\/\//, "")}</Link>.
+            </Text>
+          )}
         </Container>
       </Body>
     </Html>
