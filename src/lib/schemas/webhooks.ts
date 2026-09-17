@@ -29,13 +29,11 @@ export const webhookSubscriptionSchema = z.object({
   uri: webhookUriSchema,
   enabled: z.boolean().default(true),
 });
-export type WebhookSubscriptionInput = z.infer<typeof webhookSubscriptionSchema>;
 
 /** Only the URL and the on/off switch can change; a topic change is a different endpoint. */
 export const webhookUpdateSchema = z.object({
   uri: webhookUriSchema,
   enabled: z.boolean().default(true),
 });
-export type WebhookUpdateInput = z.infer<typeof webhookUpdateSchema>;
 
 export const webhookIdSchema = z.string().trim().min(1).max(64);

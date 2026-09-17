@@ -62,9 +62,12 @@ export const HONEYPOT_FIELD = "website";
 export const MIN_DWELL_MS = 1_500;
 
 /**
- * Submissions a minute from one hashed address, and from the whole store. Both windows are the
- * review form's own (see src/storefront/review-actions.ts): they are never the API's `anon:` key,
- * which /api/storefront/search already spends at 600 a minute.
+ * Submissions a minute from one hashed address anywhere on the deployment, and from one store.
+ * Both windows are the review form's own (see src/storefront/review-actions.ts): they are never the
+ * API's `anon:` key, which /api/storefront/search already spends at 600 a minute.
+ *
+ * The address window deliberately names no store. The form posts the store id, and a window keyed
+ * on a value the caller chose is one the caller can step out of by changing it.
  */
 export const REVIEWS_PER_ADDRESS_PER_MINUTE = 5;
 export const REVIEWS_PER_STORE_PER_MINUTE = 60;

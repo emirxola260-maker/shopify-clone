@@ -75,6 +75,5 @@ export const campaignScheduleSchema = z.object({
       if (problem) ctx.addIssue({ code: "custom", message: problem });
     }),
 });
-export type CampaignScheduleInput = z.infer<typeof campaignScheduleSchema>;
 
 export const campaignIdSchema = id;

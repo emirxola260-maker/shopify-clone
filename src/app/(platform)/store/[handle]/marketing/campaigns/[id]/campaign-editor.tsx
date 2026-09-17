@@ -68,6 +68,7 @@ export function CampaignEditor({
   segments,
   canWrite,
   storeLocked,
+  repricingMarket,
   timeZone,
   status,
   scheduledLabel,
@@ -80,6 +81,8 @@ export function CampaignEditor({
   segments: SegmentChoice[];
   canWrite: boolean;
   storeLocked: boolean;
+  /** the store has a live market that prices differently from the base prices this block prints */
+  repricingMarket: boolean;
   timeZone: string;
   status: "DRAFT" | "SCHEDULED";
   /** when a scheduled campaign goes out, in the store's zone */
@@ -372,6 +375,11 @@ export function CampaignEditor({
                       {blockItem ? "Change" : "Choose"}
                     </Button>
                   </div>
+                )}
+                {form.block !== "NONE" && repricingMarket && (
+                  <p className="text-xs text-[var(--p-text-subdued)]">
+                    Prices here are your base prices. One email goes to everybody, so a subscriber in a market that prices differently sees another number when they follow the link.
+                  </p>
                 )}
                 {(errors.productId?.[0] || errors.collectionId?.[0] || errors.block?.[0]) && (
                   <p className="text-xs text-[var(--p-critical)]">{errors.productId?.[0] ?? errors.collectionId?.[0] ?? errors.block?.[0]}</p>

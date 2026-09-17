@@ -19,6 +19,9 @@ import { updateMarketingConsent } from "@/server/modules/customers";
  *    Anyone holding a forwarded campaign email can unsubscribe that customer. That is the trade
  *    every marketing platform makes, because requiring a login to unsubscribe is worse. It reads
  *    nothing: it names a store, a customer and a campaign, and reaches exactly one write.
+ *  - **It only ever turns marketing off.** Eternal and bearer is fail-safe in that direction and
+ *    fail-open in the other, so putting a customer back into `SUBSCRIBED` is not something this
+ *    token can do: that needs the separate, short-lived undo capability below.
  *  - **Rotating the secret invalidates every live link.** CAMPAIGN_SECRET is documented in
  *    .env.example for that reason: pin it in production, because rotating BETTER_AUTH_SECRET
  *    without it silently turns every unsubscribe link ever sent into a 404.
@@ -95,9 +98,64 @@ export async function applyUnsubscribe(storeId: string, claim: UnsubscribeClaim)
   return setConsent(storeId, claim, "UNSUBSCRIBED");
 }
 
-/** The way back, offered on the confirmation page for the reader who clicked by mistake. */
+/**
+ * The way back, offered on the confirmation page for the reader who clicked by mistake.
+ *
+ * Its caller must hold a *resubscribe* token (below), never the campaign token: this writes consent
+ * on, and a capability that grants consent may not be one that lives as long as an email does.
+ */
 export async function applyResubscribe(storeId: string, claim: UnsubscribeClaim): Promise<{ changed: boolean }> {
   return setConsent(storeId, claim, "SUBSCRIBED");
+}
+
+// ───────────── the undo, which is a different capability ─────────────
+
+/**
+ * How long the undo offered with a successful unsubscribe stays good. Long enough for "that was the
+ * wrong button", far too short to be a standing permission somebody can come back to.
+ */
+export const RESUBSCRIBE_TTL_MS = 30 * 60_000;
+/** A clock that ran backwards a little is a stale token, not a fresh one. */
+const CLOCK_SLACK_MS = 60_000;
+
+/**
+ * The only credential that can move a customer *into* `SUBSCRIBED` from the unsubscribe page.
+ *
+ * The campaign token is deliberately eternal, because an unsubscribe link has to work for as long as
+ * the email does. Letting that same token grant consent would mean anyone who ever held a copy of
+ * any campaign email — a forward, a shared or an archived mailbox, the URL still sitting in browser
+ * history — could restore consent a customer withdrew, years later, and the timeline would record it
+ * as the customer's own doing (`userId: null`, "from a link in the campaign …"). A store's record of
+ * consent would then be worth nothing.
+ *
+ * So the grant direction has its own token: minted only inside the answer to a successful
+ * unsubscribe, carrying the moment it was minted, and signed over `u1:<payload>` so that no campaign
+ * token can be replayed as one (their payloads differ in field count as well, which is belt and
+ * braces). It is not stored anywhere, so it is not single-use in the strict sense; the half hour is
+ * what bounds it.
+ */
+export function signResubscribeToken(claim: UnsubscribeClaim, issuedAt: number = Date.now()): string {
+  const payload = Buffer.from(`${claim.storeId}:${claim.customerId}:${claim.campaignId}:${issuedAt}`, "utf8").toString("base64url");
+  return `u1~${payload}~${undoSignature(payload)}`;
+}
+
+const undoSignature = (payload: string) => createHmac("sha256", signingKey()).update(`u1:${payload}`, "utf8").digest("base64url");
+
+/** The claim inside a live undo token, or null — for a bad signature, a wrong shape, or an old one. */
+export function verifyResubscribeToken(token: string | null | undefined, now: number = Date.now()): UnsubscribeClaim | null {
+  if (!token || token.length > 512) return null;
+  const [version, payload, signature] = token.split("~");
+  if (version !== "u1" || !payload || !signature) return null;
+
+  const expected = Buffer.from(undoSignature(payload), "utf8");
+  const given = Buffer.from(signature, "utf8");
+  if (expected.length !== given.length || !timingSafeEqual(expected, given)) return null;
+
+  const [storeId, customerId, campaignId, issuedAt, ...rest] = Buffer.from(payload, "base64url").toString("utf8").split(":");
+  if (rest.length || !storeId || !customerId || !campaignId || !issuedAt || !/^\d+$/.test(issuedAt)) return null;
+  const age = now - Number(issuedAt);
+  if (age < -CLOCK_SLACK_MS || age > RESUBSCRIBE_TTL_MS) return null;
+  return { storeId, customerId, campaignId };
 }
 
 async function setConsent(storeId: string, claim: UnsubscribeClaim, state: "SUBSCRIBED" | "UNSUBSCRIBED") {

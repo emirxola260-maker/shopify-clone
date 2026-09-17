@@ -169,8 +169,16 @@ function orderVars(ctx: StoreContext, order: LoadedOrder, data: EmailOrder) {
 
 const storeRow = (s: StoreRow): StoreRow => ({ id: s.id, name: s.name, email: s.email, contactEmail: s.contactEmail });
 
-/** Load everything one queued email needs. Tenant: every related row is read within the entity's own store. */
-async function prepare(payload: EmailJobPayload): Promise<Prepared> {
+/**
+ * Load everything one queued email needs. Tenant: every related row is read within the entity's own
+ * store. Returns `null` when the thing the job was armed for is gone: a SEND_EMAIL job is
+ * enqueued inside the transaction that writes its subject, and the subject can be deleted before the
+ * queue drains (staff clearing a spam review out of the moderation queue, a draft order deleted
+ * before its invoice goes). Throwing there burns all eight attempts over four hours of backoff and
+ * lands FAILED for an email nobody wanted; `src/server/modules/campaigns/send.ts` returns quietly
+ * for exactly this reason, and so do the subjects here that have a delete path.
+ */
+async function prepare(payload: EmailJobPayload): Promise<Prepared | null> {
   switch (payload.kind) {
     case "ORDER_CONFIRMATION":
     case "ORDER_CANCELLED":
@@ -289,7 +297,9 @@ async function prepare(payload: EmailJobPayload): Promise<Prepared> {
       };
     }
     case "DRAFT_ORDER_INVOICE": {
-      const draft = await db.draftOrder.findUniqueOrThrow({ where: { id: payload.draftOrderId }, include: { lineItems: { orderBy: { position: "asc" } } } });
+      const draft = await db.draftOrder.findUnique({ where: { id: payload.draftOrderId }, include: { lineItems: { orderBy: { position: "asc" } } } });
+      // deleted between arming this job and draining it: nothing to invoice, and nothing to retry
+      if (!draft) return null;
       const ctx = await storeContext(draft.storeId);
       const { store, url } = ctx;
       // the same pricing the invoice page shows: order discount, shipping and taxes included
@@ -328,10 +338,12 @@ async function prepare(payload: EmailJobPayload): Promise<Prepared> {
       };
     }
     case "STAFF_NEW_REVIEW": {
-      const review = await db.review.findUniqueOrThrow({
+      const review = await db.review.findUnique({
         where: { id: payload.reviewId },
         select: { rating: true, title: true, body: true, authorName: true, verifiedPurchase: true, storeId: true, product: { select: { title: true } } },
       });
+      // staff deleted it from the moderation queue before the queue drained: there is nobody to tell
+      if (!review) return null;
       const ctx = await storeContext(review.storeId);
       // the same recipients STAFF_NEW_ORDER uses, and the same fallback: whoever the store lists for
       // staff notifications, else the store's own address
@@ -477,10 +489,12 @@ async function runningJob(storeId: string, payload: EmailJobPayload): Promise<Jo
 /**
  * Render and send one notification. Called by the SEND_EMAIL job handler; throws when the email
  * couldn't be handed to the transport so the job is retried. Pass the job (id and attempts) when
- * known; without it the running job is looked up by its payload.
+ * known; without it the running job is looked up by its payload. Returns null when what the job was
+ * armed for no longer exists, which is done rather than failed — see `prepare`.
  */
-export async function sendNotification(payload: EmailJobPayload, job?: JobRef | null): Promise<DispatchResult> {
+export async function sendNotification(payload: EmailJobPayload, job?: JobRef | null): Promise<DispatchResult | null> {
   const prepared = await prepare(payload);
+  if (!prepared) return null;
   return dispatch(prepared, job === undefined ? await runningJob(prepared.store.id, payload) : job);
 }
 

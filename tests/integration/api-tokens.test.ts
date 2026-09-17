@@ -271,11 +271,14 @@ describe("issuing a token", () => {
   });
 
   it("writes an activity row the log can point at Settings › Apps and API", async () => {
-    // a second of slack: the database stamps createdAt with its own clock, which can trail this one
-    const before = new Date(Date.now() - 1000);
-    const { row } = await issueToken(storeA(), { name: `Evented ${run}`, kind: "ADMIN", scopes: ["orders:read"], expiresOn: null }, ownerA);
+    // Scoped to this token's own two events, by the name every token message quotes. A window on the
+    // wall clock cannot do this job: the four tests above issue and revoke tokens for the same store
+    // inside the same second, so any slack wide enough to cover clock skew sweeps them in too.
+    const name = `Evented ${run}`;
+    const { row } = await issueToken(storeA(), { name, kind: "ADMIN", scopes: ["orders:read"], expiresOn: null }, ownerA);
     await rotateToken(storeA(), row.id, ownerA);
-    const events = await db.event.findMany({ where: { storeId: storeA(), subjectType: "STORE", createdAt: { gte: before } }, orderBy: { createdAt: "asc" } });
+    // uuid(7) ids are time-ordered, so they break a tie between two events stamped the same millisecond
+    const events = await db.event.findMany({ where: { storeId: storeA(), subjectType: "STORE", message: { contains: `“${name}”` } }, orderBy: [{ createdAt: "asc" }, { id: "asc" }] });
     expect(events.map((e) => e.action)).toEqual(["token_created", "token_rotated"]);
     for (const event of events) {
       expect(event.action.startsWith("token")).toBe(true);

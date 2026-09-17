@@ -30,7 +30,6 @@ export const createReturnInputSchema = z.object({
   /** true: the customer has asked, staff have not agreed yet (REQUESTED rather than OPEN) */
   requested: z.boolean().default(false),
 });
-export type CreateReturnInput = z.infer<typeof createReturnInputSchema>;
 
 export const receiveReturnInputSchema = z.object({
   /** where the items arrived; only needed when something is restocked or written off as damaged */
@@ -45,10 +44,8 @@ export const receiveReturnInputSchema = z.object({
     )
     .min(1, "Enter how many items arrived"),
 });
-export type ReceiveReturnInput = z.infer<typeof receiveReturnInputSchema>;
 
 export const declineReturnInputSchema = z.object({
   reason: z.enum(RETURN_DECLINE_REASONS).default("OTHER"),
   note: note(500),
 });
-export type DeclineReturnInput = z.infer<typeof declineReturnInputSchema>;

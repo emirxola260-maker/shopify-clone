@@ -66,8 +66,6 @@ const LIST_SELECT = {
   updatedAt: true,
 } satisfies Prisma.CampaignSelect;
 
-export type CampaignListRow = Prisma.CampaignGetPayload<{ select: typeof LIST_SELECT }>;
-
 const PAGE_SIZE = 25;
 const STATUS_TABS = { draft: "DRAFT", scheduled: "SCHEDULED", sending: "SENDING", sent: "SENT", cancelled: "CANCELLED" } as const;
 export type CampaignTab = keyof typeof STATUS_TABS | "all";
@@ -127,8 +125,6 @@ export async function listCampaignDeliveries(storeId: string, campaignId: string
     select: { id: true, recipient: true, status: true, test: true, error: true, sentAt: true, createdAt: true, customerId: true },
   });
 }
-
-export type CampaignDeliveryRow = Awaited<ReturnType<typeof listCampaignDeliveries>>[number];
 
 // ───────────── writes ─────────────
 

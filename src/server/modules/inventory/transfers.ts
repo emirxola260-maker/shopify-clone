@@ -5,7 +5,7 @@ import { db } from "@/server/db";
 import { UserError } from "@/lib/action";
 import { invalidate, tags } from "@/server/cache";
 import { kickJobs } from "@/server/jobs/kick";
-import { moveInventory } from "@/server/modules/inventory";
+import { byInventoryItemId, lockStockRows, moveInventory } from "@/server/modules/inventory";
 import type { DraftPickerProduct } from "@/server/modules/draft-orders/types";
 import {
   nextTransferStatus,
@@ -96,29 +96,6 @@ async function lockTransfer(tx: Tx, storeId: string, transferId: string): Promis
   // read again under the lock: another request may have moved it on while we waited
   return tx.inventoryTransfer.findFirstOrThrow({ where: { id: transferId, storeId }, include: TRANSFER_INCLUDE });
 }
-
-/**
- * Take this store's `InventoryLevel` rows for these items in a stable order, before any of them is
- * moved. The predicate and the ORDER BY are the ones `placeOrder` uses
- * (src/server/modules/orders/place.ts, copied by orders/edit.ts): every holder of these rows has to
- * take them in the same order or two of them can wait on each other and deadlock, so all four
- * stock-moving transfer paths go through here rather than only the first one written. Any drift
- * between this statement and placeOrder's is a bug.
- *
- * The predicate names no location, so a shipment's origin *and* destination rows are both covered.
- * Returns the sorted ids, which is also the order the callers then move in — `moveInventory` upserts,
- * and a row this lock could not see because it does not exist yet is inserted by whoever gets there
- * first, so the walk is kept in the same order as the lock.
- */
-async function lockStockRows(tx: Tx, storeId: string, inventoryItemIds: readonly string[]) {
-  const ids = [...new Set(inventoryItemIds)].sort();
-  if (!ids.length) return ids;
-  await tx.$queryRaw`SELECT 1 FROM "InventoryLevel" WHERE "storeId" = ${storeId} AND "inventoryItemId" = ANY(${ids}::text[]) ORDER BY "inventoryItemId", "locationId" FOR UPDATE`;
-  return ids;
-}
-
-/** The order `lockStockRows` takes the rows in, for callers walking their own lines afterwards. */
-const byInventoryItemId = <T extends { inventoryItemId: string }>(a: T, b: T) => (a.inventoryItemId < b.inventoryItemId ? -1 : a.inventoryItemId > b.inventoryItemId ? 1 : 0);
 
 function logTransferEvent(tx: Tx, storeId: string, transferId: string, action: string, message: string, userId: string | null) {
   return tx.event.create({
@@ -584,7 +561,7 @@ export async function listTransfers(storeId: string, query: TransferListQuery = 
     pageSize,
     counts: { all: counts.reduce((s, c) => s + c._count._all, 0), ...byStatus } as Record<string, number>,
     rows: rows.map((t) => {
-      const totals = transferTotals(t.lineItems);
+      const totals = transferTotals(t.lineItems, t.status);
       return {
         id: t.id,
         name: t.name,
@@ -610,13 +587,11 @@ export async function getTransferDetail(storeId: string, transferId: string) {
   const userName = new Map(users.map((u) => [u.id, u.name]));
   return {
     transfer,
-    totals: transferTotals(transfer.lineItems),
+    totals: transferTotals(transfer.lineItems, transfer.status),
     createdByName: transfer.createdByUserId ? (userName.get(transfer.createdByUserId) ?? null) : null,
     events: events.map((e) => ({ id: e.id, message: e.message, createdAt: e.createdAt, userName: e.userId ? (userName.get(e.userId) ?? null) : null })),
   };
 }
-
-export type TransferDetail = NonNullable<Awaited<ReturnType<typeof getTransferDetail>>>;
 
 /**
  * What the origin holds of variants already on a draft, keyed by variant id. The new-transfer form

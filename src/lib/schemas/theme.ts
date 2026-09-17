@@ -29,7 +29,6 @@ export const templateDataSchema = z.object({
   sections: z.record(idField, sectionSchema),
   order: z.array(idField).max(30),
 });
-export type TemplateDataInput = z.infer<typeof templateDataSchema>;
 
 export const TEMPLATE_KINDS = ["INDEX", "PRODUCT", "COLLECTION", "LIST_COLLECTIONS", "PAGE", "BLOG", "ARTICLE", "CART", "SEARCH", "PASSWORD", "NOT_FOUND"] as const;
 export const templateKindSchema = z.enum(TEMPLATE_KINDS);

@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import type { Prisma } from "@/generated/prisma/client";
 import { db } from "@/server/db";
 import { UserError } from "@/lib/action";
-import { moveInventory } from "@/server/modules/inventory";
+import { byInventoryItemId, lockStockRows, moveInventory, type MoveInventoryInput } from "@/server/modules/inventory";
 import { emitWebhook } from "@/server/modules/webhooks/emit";
 import { returnPayload } from "@/server/modules/webhooks/payloads";
 import {
@@ -296,6 +296,17 @@ export async function receiveReturnItems(storeId: string, returnId: string, raw:
     let restocked = 0;
     let damaged = 0;
     let received = 0;
+    /** The tracked inventory item behind a return line, or null for an untracked or custom one. */
+    const itemForLine = (returnLineItemId: string) => {
+      const variantId = found.lineItems.find((l) => l.id === returnLineItemId)?.lineItem.variantId;
+      return variantId ? (trackedItem.get(variantId) ?? null) : null;
+    };
+    // Every level row this receipt could move, taken through lockStockRows before any of them moves,
+    // and the movements themselves collected and applied afterwards in that same order: the receive
+    // panel names its lines in whatever order the browser built them, while transfers, fulfillments
+    // and refunds walk the same rows sorted. See src/server/modules/inventory.
+    await lockStockRows(tx, storeId, locationId ? lines.filter((l) => l.disposition !== "NONE").map((l) => itemForLine(l.returnLineItemId)) : []);
+    const moves: MoveInventoryInput[] = [];
     const seen = new Set<string>();
     for (const line of lines) {
       if (seen.has(line.returnLineItemId)) throw new UserError("Enter one quantity per item");
@@ -307,10 +318,10 @@ export async function receiveReturnItems(storeId: string, returnId: string, raw:
         throw new UserError(outstanding > 0 ? `You can receive up to ${outstanding} of ${rl.lineItem.name}` : `Every ${rl.lineItem.name} on this return has already been received`);
       }
       // an untracked variant has no stock to move, so no ledger row and no disposition counter
-      const inventoryItemId = rl.lineItem.variantId ? (trackedItem.get(rl.lineItem.variantId) ?? null) : null;
-      const moves = inventoryItemId && locationId && line.disposition !== "NONE";
-      if (moves) {
-        await moveInventory(tx, {
+      const inventoryItemId = itemForLine(rl.id);
+      const movesStock = inventoryItemId && locationId && line.disposition !== "NONE";
+      if (movesStock) {
+        moves.push({
           storeId,
           inventoryItemId,
           locationId,
@@ -325,14 +336,16 @@ export async function receiveReturnItems(storeId: string, returnId: string, raw:
         where: { id: rl.id },
         data: {
           receivedQuantity: { increment: line.quantity },
-          ...(moves && line.disposition === "RESTOCK" ? { restockedQuantity: { increment: line.quantity } } : {}),
-          ...(moves && line.disposition === "DAMAGED" ? { damagedQuantity: { increment: line.quantity } } : {}),
+          ...(movesStock && line.disposition === "RESTOCK" ? { restockedQuantity: { increment: line.quantity } } : {}),
+          ...(movesStock && line.disposition === "DAMAGED" ? { damagedQuantity: { increment: line.quantity } } : {}),
         },
       });
       received += line.quantity;
-      if (moves && line.disposition === "RESTOCK") restocked += line.quantity;
-      if (moves && line.disposition === "DAMAGED") damaged += line.quantity;
+      if (movesStock && line.disposition === "RESTOCK") restocked += line.quantity;
+      if (movesStock && line.disposition === "DAMAGED") damaged += line.quantity;
     }
+    // the stock, in the order the lock took the rows in
+    for (const m of [...moves].sort(byInventoryItemId)) await moveInventory(tx, m);
 
     // everything the customer said they would send back has arrived: nothing is left to receive
     const after = await tx.returnLineItem.findMany({ where: { returnId: found.id }, select: { quantity: true, receivedQuantity: true } });

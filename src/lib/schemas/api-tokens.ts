@@ -9,7 +9,6 @@ import { ALL_SCOPES, type ApiScope } from "@/server/modules/api-tokens/scopes";
 export const TOKEN_NAME_MAX = 60;
 
 export const accessTokenKindSchema = z.enum(["ADMIN", "STOREFRONT"]);
-export type AccessTokenKindInput = z.infer<typeof accessTokenKindSchema>;
 
 export const scopeSchema = z.enum(ALL_SCOPES as [ApiScope, ...ApiScope[]], "That isn't a scope this API grants");
 
@@ -52,7 +51,6 @@ export const paginationSchema = z.object({
     .catch(API_PAGE_SIZE_DEFAULT)
     .transform((v) => (Number.isFinite(v) ? clamp(v, 1, API_PAGE_SIZE_MAX) : API_PAGE_SIZE_DEFAULT)),
 });
-export type PaginationInput = z.infer<typeof paginationSchema>;
 
 /** A path id or a token id, before it reaches any query. */
 export const idParamSchema = z.string().trim().min(1).max(64);

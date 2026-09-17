@@ -50,6 +50,33 @@ export type InventoryReason =
   | "ORDER_LINE_REMOVED"
   | "REFUND_RESTOCK";
 
+/**
+ * Take this store's `InventoryLevel` rows for these items in a stable order, before any of them is
+ * moved. Every holder of these rows has to take them in the same order or two of them can wait on
+ * each other until Postgres kills one with a 40P01, which `guarded()` converts to nothing — the
+ * staff member sees "Something went wrong."
+ *
+ * It lives here, beside `moveInventory`, because the rule is not one area's: transfers, order
+ * placement, order editing, fulfilment, refund restocks, order cancellation and return receipts all
+ * move several level rows in one transaction, and the lock only composes if every one of them takes
+ * it — which is why there is exactly one copy of the statement, this one.
+ *
+ * The predicate names no location, so a shipment's origin *and* destination rows are both covered.
+ * Returns the sorted ids, which is also the order the callers then move in — `moveInventory` upserts,
+ * and a row this lock could not see because it does not exist yet is inserted by whoever gets there
+ * first, so the walk is kept in the same order as the lock.
+ */
+export async function lockStockRows(tx: Tx, storeId: string, inventoryItemIds: readonly (string | null | undefined)[]) {
+  const ids = [...new Set(inventoryItemIds.filter((id): id is string => Boolean(id)))].sort();
+  if (!ids.length) return ids;
+  await tx.$queryRaw`SELECT 1 FROM "InventoryLevel" WHERE "storeId" = ${storeId} AND "inventoryItemId" = ANY(${ids}::text[]) ORDER BY "inventoryItemId", "locationId" FOR UPDATE`;
+  return ids;
+}
+
+/** The order `lockStockRows` takes the rows in, for callers walking their own movements afterwards. */
+export const byInventoryItemId = <T extends { inventoryItemId: string }>(a: T, b: T) =>
+  a.inventoryItemId < b.inventoryItemId ? -1 : a.inventoryItemId > b.inventoryItemId ? 1 : 0;
+
 export type MoveInventoryInput = {
   storeId: string;
   inventoryItemId: string;

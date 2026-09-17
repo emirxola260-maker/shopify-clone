@@ -63,6 +63,22 @@ export const requireStore = cache(async (handle: string, permission?: Permission
   return { session, store: organization.store, organization, member };
 });
 
+/**
+ * "May this staff member do that?", as a boolean — the probe every `_lib/access.ts` runs to decide
+ * which controls a page draws. It is not an authorization boundary: each server action calls
+ * `requireStore` with its own permission and refuses on its own. Anything that is not an AuthError
+ * is a real failure and is rethrown, so a broken session never reads as a missing permission.
+ */
+export async function storeAllows(handle: string, permission: Permission): Promise<boolean> {
+  try {
+    await requireStore(handle, permission);
+    return true;
+  } catch (e) {
+    if (e instanceof AuthError) return false;
+    throw e;
+  }
+}
+
 /** Page helper: same as requireStore but redirects/notFound instead of throwing. */
 export async function requireStoreOrRedirect(handle: string, permission?: Permission) {
   try {

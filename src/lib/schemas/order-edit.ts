@@ -41,4 +41,3 @@ export const orderEditInputSchema = orderEditRequestSchema.extend({
     .transform((v) => (v ? v : null)),
   notifyCustomer: z.boolean().default(false),
 });
-export type OrderEditInput = z.infer<typeof orderEditInputSchema>;

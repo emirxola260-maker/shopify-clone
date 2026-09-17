@@ -28,6 +28,20 @@ import { EMPTY_RATING_COUNTS, RATINGS, averageRating, ratingSum, totalRatings, t
 
 type Tx = Prisma.TransactionClient;
 
+/**
+ * The store this id names, or null.
+ *
+ * The storefront review form posts its store id, so until something proves it, it is a string the
+ * caller chose. Everything downstream is keyed or cached on it — a rate-limit window whose key
+ * becomes a row in `ApiRateWindow`, and a `"use cache"` theme read — so an unproven id lets an
+ * anonymous caller pick the bucket it is counted in (and fill both the table and the cache with
+ * keys of its own invention). One indexed lookup, before any of that.
+ */
+export async function knownStoreId(storeId: string): Promise<string | null> {
+  const store = await db.store.findUnique({ where: { id: storeId }, select: { id: true } });
+  return store?.id ?? null;
+}
+
 /** The reviewer, as far as the server is willing to believe: a session, or nothing. */
 export type ReviewActor = {
   /** the store's Customer row for the signed-in visitor, resolved from the session — never typed */

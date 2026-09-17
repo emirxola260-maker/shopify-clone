@@ -2930,6 +2930,56 @@ DRAFT-only test had left unworded. The integration file is 30 cases now.
 
 The `setLocationActive` gap at the end of Appendix R stands as written: that file is another area's.
 
+### Appendix R, after the cross-area review
+
+The first review looked at transfers against themselves. This one looked at them against everything
+built before, and the headline claim above — "one lock, taken by all four stock movers" — turned out
+to be true of the four transfer paths and of nothing else.
+
+**The lock was never shared; it was copied.** `lockStockRows()` was module-private to
+`transfers.ts`, and the only other holders of the ordered `InventoryLevel` statement were
+`placeOrder` and `orders/edit.ts`, each with its own inline copy. The five older multi-row stock
+movers took no lock at all and walked their level rows in whatever order the request named them:
+`createFulfillment` (the browser's line order), `cancelFulfillment`, `createRefund` (twice, the
+fulfillment-order walk and the restock of shipped units), `cancelOrder` and `receiveReturnItems`. So
+a transfer shipping two SKUs out of a location and a fulfillment of the same two SKUs at the same
+location could take the two rows in opposite orders, and Postgres killed one of them with a 40P01 —
+which is not a `UserError`, so `guarded()` handed the staff member "Something went wrong. Try again."
+and no explanation. Appendix R's own "any drift between the three is a bug" only ever covered three
+of the eight places stock moves.
+
+`lockStockRows` and its `byInventoryItemId` sort now live beside `moveInventory` in
+`src/server/modules/inventory/index.ts`, exported, and all five older movers take the lock before
+their first movement. Each of them also collects its movements while it walks its own rows and
+applies them afterwards in `inventoryItemId` order, so the *other* half of the rule holds too — the
+lock cannot take a level row that does not exist yet, and `moveInventory` upserts, so the walk has to
+be sorted as well as guarded. Collecting rather than reordering the loops is deliberate: the order
+fulfillment line items, refund line items and fulfillment-order updates are written in is unchanged,
+and only the stock moves in a new order. `setAvailable` is *not* in this list and does not need to
+be: it touches exactly one level row per transaction, so it can never be a party to a cycle.
+
+`tests/integration/transfers.test.ts` pins it with the cross-area twin of the two-receipts case: two
+tracked variants at one location, and for each of eight staggers (0–10 ms) a two-line order fulfilled
+with its lines named in descending `inventoryItemId` order while a two-line transfer of the same
+variants ships out of the same location. Both must succeed, and the stock is counted afterwards.
+Removing the sorted movement pass makes it fail with `Code: 40P01, Message: deadlock detected` thrown
+out of the transfer's own `lockStockRows`, which is exactly the reported failure. The file now
+deletes its orders in `afterAll` as well, because a fulfillment order holds a location with
+`ON DELETE RESTRICT` the same way a transfer does.
+
+**The document and the ledger disagreed after both unwinds.** `unwind()` moves the stock and writes
+its event but never touches `receivedQuantity` or `rejectedQuantity` — on purpose, because folding
+written-off or returned-home units into either would claim they arrived. The consequence was that
+`outstandingUnits()` stayed positive for ever on a COMPLETED or CANCELLED transfer, so the transfer
+page kept printing an Outstanding column and the sentence "Outstanding units count as incoming at
+{destination}" about a destination whose `incoming` the same transaction had just zeroed — and for a
+cancelled transfer those units were home at the origin and sellable. `transferTotals()` now takes the
+status and reports `outstanding: 0` for anything not in flight (the argument is optional, so the
+pure-arithmetic unit tests are unchanged), the two service call sites pass it, and the page derives
+its per-line figure through `transferIsInFlight` as well. The two unwind cases in the integration
+file now assert `totals.outstanding === 0` beside the `incoming: 0` they already asserted, and that
+the line rows still say what really arrived.
+
 ## Appendix S — Phase 5 as built: product reviews
 
 A shopper writes a review on the product page; it lands **PENDING**; staff publish, hide, reply or
@@ -3185,6 +3235,44 @@ there a test that the four admin actions refuse a member with `products:read` an
 `staff-permissions.spec.ts` is the precedent and the shape of that test is known, it is simply
 another store, another invite and another minute of e2e for a `requireStore` call that reads exactly
 like its three neighbours. Both are listed here rather than left to be rediscovered.
+
+### Appendix S, after the cross-area review
+
+**A deleted review burned the queue.** The `STAFF_NEW_REVIEW` job is armed inside the review's own
+transaction, and staff may delete a PENDING review at any moment — clearing spam out of the
+moderation queue is the ordinary way to get there. `prepare()` looked the review up with
+`findUniqueOrThrow`, which is not a `UserError` and not usefully retryable, so the queue spent all
+eight attempts across four hours of backoff and landed FAILED for an email that had nobody to be
+about. Campaigns already guards the identical collision (`send.ts`: `if (!campaign) return;`), and
+now so does this: `prepare()` returns `null` when its subject is gone and `sendNotification()`
+returns `null` rather than dispatching. `DRAFT_ORDER_INVOICE` got the same treatment in the same
+pass, because `deleteDraftOrders` can remove a draft after its invoice job is armed and the exposure
+was word for word the same. The other subjects keep `findUniqueOrThrow`: an order, a cart or a gift
+card that vanishes under a job is a real inconsistency and should be loud. Pinned in
+`tests/integration/reviews.test.ts`: submit, delete, drain, and the job is SUCCEEDED at one attempt
+with no `NotificationDelivery` row at all.
+
+**The review form let its caller choose the bucket it was counted in.**
+`submitProductReviewAction` takes the store id as a Server Action argument and interpolated it into
+*both* rate-limit keys before anything proved the store existed. Varying the id gave a fresh window
+every request — so neither limiter could ever fire — while leaving two attacker-named rows in
+`ApiRateWindow` (whose primary key is the string) and filling the `"use cache"` theme read with a key
+of the caller's invention; a forged id then reached `storefrontLock`'s `findUniqueOrThrow` and came
+back as an unhandled 500. It was the only `consume()` call site in the repo whose key was not derived
+server-side or from a verified token. Now the address window is spent first under a fixed `reviews`
+namespace with **no part of the request in its key**, the store is resolved through `knownStoreId()`
+(one indexed lookup) and a store that names nothing is answered with the same `NOT_COLLECTING` a
+store that is not collecting gets, and only then is the per-store window spent and the theme read.
+The address window is therefore now five a minute per address across the deployment rather than per
+store, which is the honest reading of it. `storeForRequestHost()` is *not* the fix here, tempting as
+it looks: it returns null on the platform host and in `/s/{handle}` path mode, which is how the dev
+server and the whole e2e suite serve the storefront.
+
+**The integration file leaked a row on every failed run.** Its moderation test created a standalone
+`user` outside the store fixture and deleted it as the last statement of the test body, so any
+failure above it leaked one; two were sitting in the database when the review started. The actor is
+made once in `beforeAll` and deleted in `afterAll` now, the way `api-tokens.test.ts` has always done
+it, and the two orphans are gone.
 
 ## Appendix T — Phase 5 as built: email campaigns
 
@@ -3483,3 +3571,75 @@ stand up in an integration test; the e2e asserting the test email arrives at the
 address is the whole of the cover. And no test exercises the two picker searches against a member
 holding `customers:write` without `products:read`, which is the permission widening in the gaps
 above.
+
+### Appendix T, after the cross-area review
+
+**The eternal token granted consent as well as removing it.** The unsubscribe token's whole defence
+of never expiring is written above in one direction only: "an unsubscribe link has to work for as
+long as the email exists". That is fail-safe for *taking consent away* and fail-open for giving it
+back — and `resubscribeAction(token)` took the same campaign token as its only credential, read
+nothing about the customer's current state, and wrote `SUBSCRIBED` / `SINGLE_OPT_IN` with
+`userId: null` and the note "from a link in the campaign X", which is indistinguishable on the
+timeline from the customer opting back in themselves. Worse than the crafted-POST version of it: the
+page passed the customer's *live* consent into the panel, so merely opening any old campaign URL for
+a customer who was unsubscribed by any route drew a one-click Resubscribe button. Anyone who ever
+held a copy of any campaign email — a forward, a shared or archived mailbox, the URL still in browser
+history — could undo a withdrawal years later. This appendix also contradicted itself about it:
+"Nothing in this area moves a customer *into* `SUBSCRIBED`" and, three sections later, "Resubscribe
+walks the same path back".
+
+The grant direction now has its own capability. `signResubscribeToken()` mints a `u1~` token carrying
+the moment it was minted, signed over `u1:<payload>` so no campaign token can be replayed as one, and
+valid for thirty minutes; `unsubscribeAction` returns it in the reply to a *successful* unsubscribe
+and `resubscribeAction` takes that one instead. The panel holds it in component state and draws the
+Resubscribe button only when it has one, so an old link shows a customer their state and no button.
+A campaign email found in an archive can still unsubscribe its reader for as long as the email exists,
+and can no longer resubscribe them. `applyResubscribe` itself is unchanged — the fix is in who may
+call it. `tests/unit/marketing/unsubscribe-token.test.ts` pins both directions of the refusal (a
+campaign token is not an undo token under either version prefix, and the reverse), the expiry at its
+boundary, and that a backwards clock does not mint freshness.
+
+**`pnpm exec vitest run` was red on main.** The one test this area's commit edited outside its own
+files — `tests/integration/api-tokens.test.ts`, widening an event window to `Date.now() - 1000` to
+survive clock skew — swept in the nine creates and one revoke the four tests above it make against
+the same store inside the same second, and failed three runs out of three. The slack was also about a
+thousand times the real skew: Postgres's `clock_timestamp()` and `Date.now()` differ by 0–1 ms
+against the local database. A wall-clock window was the wrong instrument; the query is scoped to this
+token's own two events by the name every token message quotes, with `id` (uuid v7, so time-ordered)
+breaking a same-millisecond tie. The suite is 1509 passing with one expected failure.
+
+**A campaign block quotes the base price to every market.** `render.tsx` formats the featured
+product or collection with `money(card.price, store.currencyCode)`, while every storefront surface
+the block's link lands on runs the same card through `applyMarketToCard` / `marketPrice` for the
+market the reader's country resolves to — and a non-primary market may carry any
+`priceAdjustmentBps` and its own display currency. One email goes to everybody, so pricing it per
+recipient is a real change and not one to make at the end of a wave; what is wrong is that neither
+this appendix's gap list nor the editor said so. Both do now: the Featured card prints a line under
+the picker whenever the store actually has a live market that prices differently
+(`hasRepricingMarket`), so a single-market store sees nothing and a multi-market one is told before
+it sends rather than by a customer afterwards. Nothing is mischarged either way — checkout resolves
+the market itself at order time.
+
+**Test hygiene, across the suite rather than this area.** Nothing has ever pruned `.data/mail`, and
+`campaigns.test.ts` is by far its biggest writer: 113 files a run, which is more than the hundred
+`/dev/mail` shows, so one run buries every real development email. It and `reviews.test.ts` now sweep
+what they wrote through `tests/support/dev-mail.ts`, matching on the *recipient* rather than on a
+timestamp — the dev server and a concurrent Playwright worker write into the same directory in the
+same window and their mail is not ours to delete. (The 5.5 GB actually filling this disk is
+`.next/dev/cache`, which is the dev server's and was left alone.) Separately,
+`tests/e2e/phase0-platform.spec.ts` was the only spec in the directory that swept nothing: it created
+two organizations and two accounts a run and removed none, which is where the 42 leftover stores and
+42 leftover users in the local database came from. It has an `afterAll` now, and the 44 orphans were
+deleted; two runs of it leave the database with exactly the demo store and its owner.
+
+**Two pieces of housekeeping, all three areas at once.** `transferPermissions` and
+`campaignPermissions` were copies four and five of the same six-line
+`try requireStore(write) / catch AuthError → false` probe (a sixth was inlined in the reviews page),
+while the gift-card copy had already factored out the generic version and kept it module-local. That
+primitive is now `storeAllows(handle, permission)` in `src/server/session.ts` and all six sites are
+one line each; it is a draw-the-button decision in every one of them, never an authorization
+boundary, which each site still says. And the three areas added ten exported type aliases that
+nothing references, on top of ten older ones in the same house pattern — every service takes
+`raw: unknown` and parses with the schema value, so none of them ever had a consumer. All twenty are
+deleted, repo-wide in one pass rather than only in the new files, since the pattern is older than
+this wave.

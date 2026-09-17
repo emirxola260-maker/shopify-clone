@@ -65,3 +65,20 @@ export async function searchCampaignCollections(storeId: string, q: string, take
 export function subscribedCustomerCount(storeId: string) {
   return db.customer.count({ where: { storeId, emailMarketingState: "SUBSCRIBED", email: { not: null } } });
 }
+
+/**
+ * Does this store have a live market that prices differently from the primary one?
+ *
+ * A campaign's featured block prints the catalogue price in the store's own currency, because an
+ * email is written once and sent to everybody, while every storefront surface the block's link lands
+ * on prices the same card through the market the reader's country resolves to
+ * (`applyMarketToCard`, `marketPrice`). On a single-market store the two agree and there is nothing
+ * to say; on a store with an adjusted or re-denominated market they do not, and the editor says so
+ * rather than letting a merchant find out from a customer. Appendix T records it as a known gap.
+ */
+export async function hasRepricingMarket(storeId: string): Promise<boolean> {
+  const count = await db.market.count({
+    where: { storeId, isPrimary: false, status: "ACTIVE", OR: [{ priceAdjustmentBps: { not: 0 } }, { currencyCode: { not: null } }] },
+  });
+  return count > 0;
+}

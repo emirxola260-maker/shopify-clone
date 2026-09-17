@@ -17,4 +17,3 @@ export const domainHostSchema = z
   .refine((v) => /^(?=.{1,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/.test(v), "Enter a domain like shop.example.com");
 
 export const domainInputSchema = z.object({ host: domainHostSchema });
-export type DomainInput = z.infer<typeof domainInputSchema>;

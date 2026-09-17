@@ -104,7 +104,17 @@ export type TransferTotals = {
   outstanding: number;
 };
 
-export function transferTotals(lines: readonly TransferLineState[]): TransferTotals {
+/**
+ * Pass the transfer's status and `outstanding` tells the truth about a terminal one.
+ *
+ * The line rows keep their mid-flight arithmetic for ever: completing short writes the shortfall off
+ * as shrinkage and cancelling sends it home, and neither touches `receivedQuantity` or
+ * `rejectedQuantity` — deliberately, because folding written-off units into either would claim they
+ * arrived. So `shipped − received − rejected` stays positive on a COMPLETED or CANCELLED transfer
+ * while the destination's `incoming` is 0, and a screen reading it says units are on their way to a
+ * place that is no longer expecting them. Nothing is in flight unless the status says so.
+ */
+export function transferTotals(lines: readonly TransferLineState[], status?: TransferStatus): TransferTotals {
   const sum = (of: (l: TransferLineState) => number) => lines.reduce((s, l) => s + of(l), 0);
   const received = sum((l) => l.receivedQuantity);
   const rejected = sum((l) => l.rejectedQuantity);
@@ -114,7 +124,7 @@ export function transferTotals(lines: readonly TransferLineState[]): TransferTot
     received,
     rejected,
     accounted: received + rejected,
-    outstanding: sum(outstandingUnits),
+    outstanding: status && !transferIsInFlight(status) ? 0 : sum(outstandingUnits),
   };
 }
 

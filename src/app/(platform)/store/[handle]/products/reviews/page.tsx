@@ -1,5 +1,5 @@
 import { Star } from "lucide-react";
-import { AuthError, requireStore, requireStoreOrRedirect } from "@/server/session";
+import { requireStoreOrRedirect, storeAllows } from "@/server/session";
 import { listReviewsForAdmin } from "@/server/modules/reviews";
 import { AdminPage, Card, EmptyState } from "@/components/admin/page";
 import { suspended } from "@/components/suspended";
@@ -22,13 +22,7 @@ export default suspended(async function ReviewsPage({ params, searchParams }: Pa
   const sp = await searchParams;
   const { store } = await requireStoreOrRedirect(handle, { products: ["read"] });
   // which buttons to draw; actions.ts checks this again whatever the answer here was
-  const canWrite = await requireStore(handle, { products: ["write"] }).then(
-    () => true,
-    (e: unknown) => {
-      if (e instanceof AuthError) return false;
-      throw e;
-    },
-  );
+  const canWrite = await storeAllows(handle, { products: ["write"] });
 
   const str = (k: string) => (typeof sp[k] === "string" ? (sp[k] as string) : undefined);
   const q = str("q")?.trim() ?? "";

@@ -8,7 +8,7 @@ import { formatMoney } from "@/lib/money";
 import { invalidate, tags } from "@/server/cache";
 import { enqueue } from "@/server/jobs";
 import { kickJobs } from "@/server/jobs/kick";
-import { moveInventory } from "@/server/modules/inventory";
+import { lockStockRows, moveInventory } from "@/server/modules/inventory";
 import { consumeCartReservations } from "@/server/modules/inventory/reservations";
 import { giftCardRejectionMessage, spendGiftCard } from "@/server/modules/gift-cards";
 import { allocateOrderNumber, confirmationNumber, findOrCreateCustomer, logOrderEvent, snapshotAddress, type AddressInput } from "./core";
@@ -516,8 +516,12 @@ export async function placeOrder(tx: Tx, input: PlaceOrderInput): Promise<Placed
   // fulfillment orders + inventory commitment (Appendix D)
   // lock this order's stock rows in a stable order: concurrent orders for the last unit serialize here,
   // and nothing below can deadlock by moving the same rows in a different order
-  const lockItemIds = uniq(input.lines.filter((l) => l.tracked && l.inventoryItemId && liveItemIds.has(l.inventoryItemId)).map((l) => l.inventoryItemId)).sort();
-  if (lockItemIds.length) await tx.$queryRaw`SELECT 1 FROM "InventoryLevel" WHERE "storeId" = ${storeId} AND "inventoryItemId" = ANY(${lockItemIds}::text[]) ORDER BY "inventoryItemId", "locationId" FOR UPDATE`;
+  // (the same helper every other multi-row stock mover takes, see src/server/modules/inventory)
+  const lockItemIds = await lockStockRows(
+    tx,
+    storeId,
+    input.lines.filter((l) => l.tracked && l.inventoryItemId && liveItemIds.has(l.inventoryItemId)).map((l) => l.inventoryItemId),
+  );
   const consumed = input.cartId ? await consumeCartReservations(tx, storeId, input.cartId, orderId) : new Map<string, number>();
   const locations = await tx.location.findMany({ where: { storeId }, select: { id: true, isActive: true, fulfillsOnlineOrders: true, fulfillmentPriority: true, isDefault: true } });
   if (!locations.length) throw new Error("Store has no locations");

@@ -6,7 +6,7 @@ import { anonKeyFromHeaders, consume } from "@/server/api/rate-limit";
 import { getStorefrontCustomer } from "@/server/modules/customer-accounts/session";
 import { getTheme } from "@/server/storefront/queries";
 import { isLocked } from "@/server/storefront/lock";
-import { submitReview } from "@/server/modules/reviews";
+import { knownStoreId, submitReview } from "@/server/modules/reviews";
 import { kickJobs } from "@/server/jobs/kick";
 import { HONEYPOT_FIELD, REVIEWS_PER_ADDRESS_PER_MINUTE, REVIEWS_PER_STORE_PER_MINUTE, looksAutomated, templateTakesReviews } from "@/lib/commerce/reviews";
 import { fail, guarded, ok, parseInput, type ActionResult } from "@/lib/action";
@@ -21,14 +21,19 @@ import { submitReviewSchema } from "@/lib/schemas/reviews";
  *     the form — gets the same cheerful answer a real one does and writes nothing. Telling a bot
  *     which check caught it is telling it how to pass next time. This is first because it costs no
  *     query, so a script cannot make us spend the database on it.
- *  2. two rate-limit windows, both under their own namespace. Never `anon:` —
- *     /api/storefront/search spends that key at 600 a minute, so sharing it would let a shopper's
- *     typing eat the review budget, or the reverse.
- *  3. a store that is not offering the form is not collecting reviews, so it does not get a queue
+ *  2. the address window, under the review form's own namespace and **no part of the request in its
+ *     key**. Never `anon:` — /api/storefront/search spends that key at 600 a minute, so sharing it
+ *     would let a shopper's typing eat the review budget, or the reverse.
+ *  3. the store id is a value the browser posted, so it is proved before anything is keyed or
+ *     cached on it. Everything under here — the per-store window, whose key becomes a row in
+ *     `ApiRateWindow`, and the `"use cache"` theme read — would otherwise let an anonymous caller
+ *     choose its own bucket by varying the id, so that neither window could ever fire and each
+ *     request left two rows and a cache entry of the caller's invention behind.
+ *  4. a store that is not offering the form is not collecting reviews, so it does not get a queue
  *     full of them: the published product template has to draw the section with "Let visitors write
  *     a review" on, and a store still behind its password curtain is not open to anyone who has not
  *     typed the password.
- *  4. the reviewer is whoever the *session* says, resolved from the store's own host. Nothing the
+ *  5. the reviewer is whoever the *session* says, resolved from the store's own host. Nothing the
  *     form posts can make a review verified.
  *
  * Nothing is published, so no cache tag is expired and the page the visitor is looking at does not
@@ -58,30 +63,34 @@ export async function submitProductReviewAction(storeId: unknown, productId: unk
   const parsed = parseInput(submitReviewSchema, raw);
   if (!parsed.ok) return fail(parsed.error, parsed.fieldErrors);
 
-  // (2) the windows
+  // (2) the address window, keyed on nothing the caller sent
   const requestHeaders = await headers();
-  const perAddress = await consume(anonKeyFromHeaders(requestHeaders, `reviews:${store.data}`), REVIEWS_PER_ADDRESS_PER_MINUTE);
+  const perAddress = await consume(anonKeyFromHeaders(requestHeaders, "reviews"), REVIEWS_PER_ADDRESS_PER_MINUTE);
   if (!perAddress.allowed) return fail(BUSY);
-  const perStore = await consume(`reviews:store:${store.data}`, REVIEWS_PER_STORE_PER_MINUTE);
+
+  // (3) the store, proved against the database before it is allowed into a key or a cache tag
+  const known = await knownStoreId(store.data);
+  if (!known) return fail(NOT_COLLECTING);
+  const perStore = await consume(`reviews:store:${known}`, REVIEWS_PER_STORE_PER_MINUTE);
   if (!perStore.allowed) return fail(BUSY);
 
-  // (3) a store that does not offer the form does not collect reviews. The *published* template is
+  // (4) a store that does not offer the form does not collect reviews. The *published* template is
   // what counts, which is also the honest answer for the theme editor's preview: the form it draws
   // from an unpublished draft is refused here until the merchant publishes the section. The
   // section's own "Let visitors write a review" setting is read too, because a crafted call must be
   // able to reach no further than the page a visitor is shown.
-  const theme = await getTheme(store.data);
+  const theme = await getTheme(known);
   if (!templateTakesReviews(theme.templates.PRODUCT)) return fail(NOT_COLLECTING);
   // and a store that has not opened yet is not taking anything: resolveStorefront sends a visitor
   // without the unlock cookie to the password page, and this action is the one storefront write
   // that never goes through it. A visitor who typed the password carries the cookie and is fine.
-  if (await isLocked(store.data)) return fail(NOT_COLLECTING);
+  if (await isLocked(known)) return fail(NOT_COLLECTING);
 
-  // (4) who is writing, according to the session rather than the form
-  const customer = await getStorefrontCustomer(store.data);
+  // (5) who is writing, according to the session rather than the form
+  const customer = await getStorefrontCustomer(known);
 
   const result = await guarded(async () => {
-    await submitReview(store.data, product.data, parsed.data, { customerId: customer?.id ?? null });
+    await submitReview(known, product.data, parsed.data, { customerId: customer?.id ?? null });
     return { message: THANKS };
   });
   // the review committed with its SEND_EMAIL job; run it now rather than at the next cron tick

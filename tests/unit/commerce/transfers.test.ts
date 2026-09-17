@@ -119,6 +119,15 @@ describe("totals", () => {
 
   it("adds the columns up and counts rejects as accounted for", () => {
     expect(transferTotals(lines)).toEqual({ quantity: 6, shipped: 6, received: 4, rejected: 1, accounted: 5, outstanding: 1 });
+    // told the status, it stops reporting units in flight on a transfer that has none. Completing
+    // short wrote them off and cancelling sent them home; neither touches the line rows, on purpose,
+    // because moving them into received or rejected would claim they arrived.
+    expect(transferTotals(lines, "IN_TRANSIT").outstanding).toBe(1);
+    expect(transferTotals(lines, "PARTIALLY_RECEIVED").outstanding).toBe(1);
+    expect(transferTotals(lines, "COMPLETED").outstanding).toBe(0);
+    expect(transferTotals(lines, "CANCELLED").outstanding).toBe(0);
+    // and it still says what did arrive, either way
+    expect(transferTotals(lines, "CANCELLED")).toMatchObject({ quantity: 6, shipped: 6, received: 4, rejected: 1, accounted: 5 });
   });
 
   it("reads '3 of 4 received', rejects included", () => {

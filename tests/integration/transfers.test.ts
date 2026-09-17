@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { db } from "@/server/db";
 import { UserError } from "@/lib/action";
@@ -18,6 +19,8 @@ import {
   transferAvailability,
   updateTransfer,
 } from "@/server/modules/inventory/transfers";
+import { placeOrder, type PlaceOrderInput } from "@/server/modules/orders/place";
+import { createFulfillment } from "@/server/modules/orders/operations";
 import { createSubscription, deleteSubscription } from "@/server/modules/webhooks";
 import { topicWire } from "@/server/modules/webhooks/topics";
 import { listActivity } from "@/server/modules/staff/activity";
@@ -47,7 +50,9 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
-  // transfers hold both locations with ON DELETE RESTRICT, so they go before the organization
+  // transfers and fulfillment orders hold a location with ON DELETE RESTRICT, so both go before
+  // the organization
+  await db.order.deleteMany({ where: { storeId: { in: [ctx.store.id, other.store.id] } } });
   await db.inventoryTransfer.deleteMany({ where: { storeId: { in: [ctx.store.id, other.store.id] } } });
   await ctx.cleanup();
   await other.cleanup();
@@ -400,6 +405,120 @@ describe("receiving", () => {
   });
 });
 
+// ───────────── composing with the other stock movers ─────────────
+
+const ADDRESS = {
+  firstName: "Ada",
+  lastName: "Buyer",
+  company: null,
+  address1: "1 Main St",
+  address2: null,
+  city: "Springfield",
+  province: null,
+  provinceCode: "IL",
+  country: null,
+  countryCode: "US",
+  zip: "62701",
+  phone: null,
+};
+
+/** One unit of each variant, placed the way checkout places it, so the origin holds committed stock. */
+async function placeTestOrder(variants: Variant[]): Promise<string> {
+  const input: PlaceOrderInput = {
+    storeId: ctx.store.id,
+    currencyCode: "USD",
+    taxesIncluded: false,
+    taxExempt: false,
+    email: `transfers-${randomUUID().slice(0, 8)}@example.com`,
+    phone: null,
+    acceptsMarketing: false,
+    shippingAddress: ADDRESS,
+    billingAddress: ADDRESS,
+    lines: variants.map((v) => ({
+      key: v.id,
+      variantId: v.id,
+      productId: v.product.id,
+      title: v.product.title,
+      variantTitle: null,
+      sku: v.sku,
+      vendor: v.product.vendor,
+      imageUrl: null,
+      quantity: 1,
+      unitPrice: v.price,
+      discountedTotal: v.price,
+      taxable: true,
+      requiresShipping: true,
+      weightGrams: 200,
+      inventoryItemId: v.inventoryItem.id,
+      tracked: v.inventoryItem.tracked,
+      inventoryPolicy: v.inventoryPolicy,
+    })),
+    applications: [],
+    allocations: [],
+    shipping: null,
+    taxLines: [],
+    payment: { kind: "manual", providerId: null, gatewayName: "Cash on Delivery (COD)" },
+    sourceName: "web",
+    paymentTaken: false,
+  };
+  const { orderId } = await db.$transaction((tx) => placeOrder(tx, input), { timeout: 60_000 });
+  return orderId;
+}
+
+/** Fulfill one unit of each variant, naming the lines in exactly the order given. */
+async function fulfillInOrder(orderId: string, variants: Variant[]) {
+  const fo = await db.fulfillmentOrder.findFirstOrThrow({
+    where: { orderId, status: { in: ["OPEN", "IN_PROGRESS"] } },
+    include: { lineItems: { include: { lineItem: { select: { variantId: true } } } } },
+  });
+  return createFulfillment(
+    ctx.store.id,
+    orderId,
+    { fulfillmentOrderId: fo.id, lines: variants.map((v) => ({ fulfillmentOrderLineItemId: fo.lineItems.find((l) => l.lineItem.variantId === v.id)!.id, quantity: 1 })), notifyCustomer: false },
+    null,
+  );
+}
+
+const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+describe("a transfer shipping beside the other stock movers", () => {
+  it("ships while the same two items are fulfilled, whichever order the fulfillment names them in", async () => {
+    // The lock transfers take is not theirs: placing an order, editing one, fulfilling one, refunding
+    // one, cancelling one and receiving a return all move several InventoryLevel rows in one
+    // transaction, and they only compose if every one of them takes the rows in the same order.
+    // Fulfillment took none at all — it walked the lines the browser posted — so a shipment and a
+    // fulfillment at the same location for the same two SKUs could take the two rows the other way
+    // round and Postgres would kill one with a 40P01. That is not a UserError, so guarded() lets it
+    // through as "Something went wrong. Try again." and the staff member is told nothing true.
+    const a = await makeVariant("Compose A", { available: 120 });
+    const b = await makeVariant("Compose B", { available: 120 });
+    // named to the fulfillment in the opposite order to the one lockStockRows takes them in
+    const descending = [a, b].sort((x, y) => (x.inventoryItemId < y.inventoryItemId ? 1 : -1));
+
+    // the window only opens when the fulfillment starts first: the transfer reaches its FOR UPDATE
+    // well before a fulfillment reaches its first movement, so the shipment is staggered behind it
+    for (const stagger of [0, 2, 3, 4, 5, 6, 8, 10]) {
+      const orderId = await placeTestOrder([a, b]);
+      const transfer = await draft([
+        { variant: a, quantity: 1 },
+        { variant: b, quantity: 1 },
+      ]);
+      const [fulfillment, shipped] = await Promise.all([
+        fulfillInOrder(orderId, descending),
+        wait(stagger).then(() => shipTransfer(ctx.store.id, transfer.id, STAFF)),
+      ]);
+      expect(fulfillment.totalQuantity, `stagger ${stagger}ms`).toBe(2);
+      expect(shipped, `stagger ${stagger}ms`).toEqual({ status: "IN_TRANSIT", units: 2 });
+    }
+
+    // and every unit is where it should be: 8 rounds took 1 of each off the origin twice over
+    for (const v of [a, b]) {
+      expect(await level(v.inventoryItemId, origin().id)).toMatchObject({ available: 120 - 8 - 8 });
+      expect(await level(v.inventoryItemId, shop.id)).toMatchObject({ incoming: 8, available: 0 });
+    }
+  });
+});
+
 // ───────────── the two unwinds ─────────────
 
 describe("completing a short transfer", () => {
@@ -425,6 +544,12 @@ describe("completing a short transfer", () => {
     const detail = (await getTransferDetail(ctx.store.id, transfer.id))!;
     expect(detail.events[0].message).toContain("2 items never received");
     expect(detail.events[0].message).toContain("shrinkage at Shop");
+    // and the document agrees with the ledger: the two written-off units are not still in transit,
+    // which is what the page's "Outstanding units count as incoming at Shop" sentence would claim
+    expect(detail.totals.outstanding).toBe(0);
+    expect((await listTransfers(ctx.store.id, { q: transfer.name })).rows[0].totals.outstanding).toBe(0);
+    // they were never claimed to have arrived either: the lines still say 2 of 4 were received
+    expect(detail.transfer.lineItems[0]).toMatchObject({ shippedQuantity: 4, receivedQuantity: 2, rejectedQuantity: 0 });
   });
 
   /**
@@ -466,6 +591,12 @@ describe("cancelling", () => {
     expect(back.find((r) => r.locationId === shop.id)).toMatchObject({ name: "INCOMING", delta: -3 });
     // nothing was created or destroyed anywhere
     expect((await level(item, origin().id)).onHand + (await level(item, shop.id)).onHand).toBe(10);
+
+    // the three that went home are not outstanding: `incoming` is 0 and the document has to say so
+    const detail = (await getTransferDetail(ctx.store.id, transfer.id))!;
+    expect(detail.totals.outstanding).toBe(0);
+    expect((await listTransfers(ctx.store.id, { q: transfer.name })).rows[0].totals.outstanding).toBe(0);
+    expect(detail.transfer.lineItems[0]).toMatchObject({ shippedQuantity: 4, receivedQuantity: 1, rejectedQuantity: 0 });
   });
 
   it("refuses a second cancel rather than moving the same stock twice", async () => {

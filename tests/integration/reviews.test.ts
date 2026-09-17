@@ -11,6 +11,7 @@ import { placeOrder, type PlaceOrderInput, type PlaceOrderLine, type PlaceOrderP
 import { cancelOrder } from "@/server/modules/orders/operations";
 import {
   deleteReviews,
+  knownStoreId,
   listReviewsForAdmin,
   moderateReviews,
   publishedReviewsFor,
@@ -21,6 +22,7 @@ import {
 } from "@/server/modules/reviews";
 import type { ProductInput, VariantInput } from "@/lib/schemas/product";
 import { createTestStore } from "../support/fixtures";
+import { sweepDevMail } from "../support/dev-mail";
 
 /**
  * Product reviews against the real database (docs/PLAN.md Appendix S).
@@ -36,12 +38,18 @@ let ctx: Awaited<ReturnType<typeof createTestStore>>;
 let other: Awaited<ReturnType<typeof createTestStore>>;
 /** A store of its own for the list tests, whose whole-store counts are the point of the assertion. */
 let listing: Awaited<ReturnType<typeof createTestStore>>;
+/** The staff member the moderation tests act as. Made once, so a failing case cannot leak the row. */
+let moderator: { id: string };
+/** Read before anything has been sent, so the sweep at the end need not read the whole directory. */
+const startedAt = Date.now() - 1;
 const storeId = () => ctx.store.id;
 
 beforeAll(async () => {
   ctx = await createTestStore("Reviews");
   other = await createTestStore("Other Reviews");
   listing = await createTestStore("Listed Reviews");
+  const id = `u-${Date.now().toString(36)}`;
+  moderator = await db.user.create({ data: { id, name: "Moderator", email: `mod-${id}@example.com`, emailVerified: true, createdAt: new Date(), updatedAt: new Date() }, select: { id: true } });
 });
 
 afterAll(async () => {
@@ -50,6 +58,11 @@ afterAll(async () => {
   await ctx.cleanup();
   await other.cleanup();
   await listing.cleanup();
+  // the moderator hangs off no organization, so nothing above cascades to it
+  await db.user.deleteMany({ where: { id: moderator.id } });
+  // staff notifications go to each store's own address, which is this file's and nobody else's
+  const ours = new Set([ctx.store.email, other.store.email, listing.store.email]);
+  sweepDevMail(startedAt, (to) => to.some((address) => ours.has(address)));
 });
 
 // ───────────── builders ─────────────
@@ -343,19 +356,17 @@ describe("moderation", () => {
 
   it("writes an event per step, attributed to the staff member who took it", async () => {
     const product = await makeProduct();
-    const user = await db.user.create({ data: { id: `u-${Date.now().toString(36)}`, name: "Moderator", email: `mod-${Date.now().toString(36)}@example.com`, emailVerified: true, createdAt: new Date(), updatedAt: new Date() } });
     const { id } = await submitReview(storeId(), product.id, submission());
 
-    await moderateReviews(storeId(), { ids: [id], status: "PUBLISHED" }, user.id);
-    await replyToReview(storeId(), id, { body: "Thanks, Ada!" }, user.id);
-    await moderateReviews(storeId(), { ids: [id], status: "HIDDEN" }, user.id);
-    await deleteReviews(storeId(), { ids: [id] }, user.id);
+    await moderateReviews(storeId(), { ids: [id], status: "PUBLISHED" }, moderator.id);
+    await replyToReview(storeId(), id, { body: "Thanks, Ada!" }, moderator.id);
+    await moderateReviews(storeId(), { ids: [id], status: "HIDDEN" }, moderator.id);
+    await deleteReviews(storeId(), { ids: [id] }, moderator.id);
 
     const events = await eventsFor(product.id);
     expect(events.map((e) => e.action)).toEqual(["review_submitted", "review_published", "review_replied", "review_hidden", "review_deleted"]);
-    for (const e of events.slice(1)) expect(e).toMatchObject({ userId: user.id, attributeToUser: true });
+    for (const e of events.slice(1)) expect(e).toMatchObject({ userId: moderator.id, attributeToUser: true });
     expect(await db.review.count({ where: { id } })).toBe(0);
-    await db.user.delete({ where: { id: user.id } });
   });
 
   it("does nothing, and writes nothing, when the review is already in that state", async () => {
@@ -467,6 +478,22 @@ describe("the admin list", () => {
   });
 });
 
+describe("the store id the form posts", () => {
+  it("is proved against the database before anything is keyed or cached on it", async () => {
+    // submitProductReviewAction takes the store id as a Server Action argument, and both of the
+    // things downstream of it remember what they were given: a rate-limit key becomes a row in
+    // ApiRateWindow, and getTheme() is a "use cache" read. Keyed on an unproved id, an anonymous
+    // caller picks a fresh bucket every request — so neither window can ever fire — and leaves a row
+    // and a cache entry of its own invention behind each time.
+    expect(await knownStoreId(storeId())).toBe(storeId());
+    expect(await knownStoreId(`${storeId()}-nope`)).toBeNull();
+    expect(await knownStoreId("forged-store-1")).toBeNull();
+    // and another store's id is a real id: this check is existence, not tenancy, which is what the
+    // template and password gates below it answer for
+    expect(await knownStoreId(other.store.id)).toBe(other.store.id);
+  });
+});
+
 describe("the staff notification", () => {
   /** Emails the file transport wrote since `since`, newest first. */
   const mailSince = (since: number) =>
@@ -476,22 +503,28 @@ describe("the staff notification", () => {
       .reverse()
       .map((f) => JSON.parse(readFileSync(path.join(DEV_MAIL_DIR, f), "utf8")) as { to: string[]; subject: string; html: string });
 
+  /**
+   * Drain exactly one job. runJobs() claims across the whole database, so everything else is parked
+   * two days out (past any session offset) first, RUNNING rows included — its stale-job recovery
+   * would otherwise claim those too.
+   */
+  async function drainOnly(jobId: string) {
+    const parked = await db.job.findMany({ where: { status: { in: ["PENDING", "RUNNING"] }, id: { not: jobId } }, select: { id: true, runAt: true } });
+    await db.job.updateMany({ where: { id: { in: parked.map((j) => j.id) } }, data: { runAt: new Date(Date.now() + 2 * 86_400_000) } });
+    registerAllJobHandlers();
+    try {
+      return await runJobs({ maxJobs: 5, budgetMs: 15_000 });
+    } finally {
+      for (const job of parked) await db.job.update({ where: { id: job.id }, data: { runAt: job.runAt } });
+    }
+  }
+
   it("reaches the store's address when the queue runs the job the submission armed", async () => {
     const product = await makeProduct({ title: "Notified Kettle" });
     const since = Date.now() - 1;
     const { id } = await submitReview(storeId(), product.id, submission({ rating: 4, authorName: "Ada" }));
     const ours = await db.job.findUniqueOrThrow({ where: { uniqueKey: `staff-new-review:${id}` }, select: { id: true } });
-
-    // runJobs() claims across the whole database: park everything else two days out (past any
-    // session offset), including RUNNING rows, which its stale-job recovery would otherwise claim
-    const parked = await db.job.findMany({ where: { status: { in: ["PENDING", "RUNNING"] }, id: { not: ours.id } }, select: { id: true, runAt: true } });
-    await db.job.updateMany({ where: { id: { in: parked.map((j) => j.id) } }, data: { runAt: new Date(Date.now() + 2 * 86_400_000) } });
-    registerAllJobHandlers();
-    try {
-      expect((await runJobs({ maxJobs: 5, budgetMs: 15_000 })).processed).toBe(1);
-    } finally {
-      for (const job of parked) await db.job.update({ where: { id: job.id }, data: { runAt: job.runAt } });
-    }
+    expect((await drainOnly(ours.id)).processed).toBe(1);
 
     const delivery = await db.notificationDelivery.findFirstOrThrow({ where: { storeId: storeId(), kind: "STAFF_NEW_REVIEW" } });
     expect(delivery.status).toBe("SENT");
@@ -504,5 +537,27 @@ describe("the staff notification", () => {
     expect(mail!.to).toContain(ctx.store.email);
     expect(mail!.html).toContain("Ada");
     expect(mail!.html).toContain("Moderate reviews");
+  });
+
+  it("finishes rather than retrying when the review is deleted before the queue drains", async () => {
+    // The job is armed inside the review's own transaction, and staff may delete a PENDING review at
+    // any moment — clearing spam out of the moderation queue is the ordinary way to reach this.
+    // Looking the review up with findUniqueOrThrow threw in prepare(), which is not a UserError and
+    // not retryable in any useful sense: the queue spent all eight attempts over four hours of
+    // backoff and landed FAILED, for an email that had nobody to be about.
+    const product = await makeProduct({ title: "Deleted Kettle" });
+    const before = await db.notificationDelivery.count({ where: { storeId: storeId(), kind: "STAFF_NEW_REVIEW" } });
+    const { id } = await submitReview(storeId(), product.id, submission({ rating: 1, authorName: "Spammer" }));
+    const ours = await db.job.findUniqueOrThrow({ where: { uniqueKey: `staff-new-review:${id}` }, select: { id: true } });
+    await deleteReviews(storeId(), { ids: [id] }, null);
+
+    expect((await drainOnly(ours.id)).processed).toBe(1);
+
+    const job = await db.job.findUniqueOrThrow({ where: { id: ours.id } });
+    expect(job.status).toBe("SUCCEEDED");
+    expect(job.attempts).toBe(1);
+    expect(job.lastError).toBeNull();
+    // and nothing was logged as sent or suppressed: there was no email to have an outcome
+    expect(await db.notificationDelivery.count({ where: { storeId: storeId(), kind: "STAFF_NEW_REVIEW" } })).toBe(before);
   });
 });

@@ -32,6 +32,7 @@ import { saveProduct } from "@/server/modules/products";
 import { campaignBlockView, campaignStore } from "@/server/modules/campaigns/render";
 import type { ProductInput, VariantInput } from "@/lib/schemas/product";
 import { createTestStore } from "../support/fixtures";
+import { sweepDevMail } from "../support/dev-mail";
 
 /**
  * Email campaigns against the real database (docs/PLAN.md Appendix T).
@@ -50,6 +51,8 @@ import { createTestStore } from "../support/fixtures";
 
 let ctx: Awaited<ReturnType<typeof createTestStore>>;
 let other: Awaited<ReturnType<typeof createTestStore>>;
+/** Read before anything has been sent, so the sweep at the end need not read the whole directory. */
+const startedAt = Date.now() - 1;
 const storeId = () => ctx.store.id;
 const store = () => ({ id: ctx.store.id, currencyCode: ctx.store.currencyCode, ianaTimezone: ctx.store.ianaTimezone });
 
@@ -61,12 +64,17 @@ beforeAll(async () => {
 afterAll(async () => {
   await ctx.cleanup();
   await other.cleanup();
+  // this file is by far .data/mail's biggest writer and nothing else ever prunes it; every address
+  // it mails comes from nextEmail(), so the sweep can name exactly its own and nobody else's
+  sweepDevMail(startedAt, (to) => to.some((address) => OUR_ADDRESS.test(address)));
 });
 
 // ───────────── builders ─────────────
 
 let seq = 0;
 const nextEmail = () => `c${Date.now().toString(36)}-${seq++}@example.com`;
+/** Every address this file mails, and no address any other writer of .data/mail uses. */
+const OUR_ADDRESS = /^c[0-9a-z]+-\d+@example\.com$/;
 
 async function makeCustomer(over: { state?: "SUBSCRIBED" | "UNSUBSCRIBED" | "PENDING" | "NOT_SUBSCRIBED"; email?: string | null; tags?: string[]; firstName?: string; storeId?: string } = {}) {
   return db.customer.create({

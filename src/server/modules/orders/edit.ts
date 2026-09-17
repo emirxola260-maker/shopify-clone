@@ -5,7 +5,7 @@ import { db } from "@/server/db";
 import { UserError } from "@/lib/action";
 import { formatMoney } from "@/lib/money";
 import { enqueue } from "@/server/jobs";
-import { moveInventory } from "@/server/modules/inventory";
+import { lockStockRows, moveInventory } from "@/server/modules/inventory";
 import { indexStock, routeLines, type DeliveryMethodType } from "@/lib/commerce/routing";
 import { initialFulfillmentOrderStatus } from "@/lib/commerce/order-status";
 import { pickTaxAddress, type TaxAddress } from "@/lib/commerce/tax";
@@ -414,13 +414,14 @@ async function writeAdditions(tx: Tx, storeId: string, order: EditOrder, plan: O
     return { addition, variant, kind: delivery.kindFor(variant.inventoryItem.requiresShipping), fulfillmentOrderId: null, locationId: null };
   });
 
-  // Lock this order's stock rows in a stable order — the identical predicate placeOrder uses
-  // (sorted inventoryItemId, then ORDER BY "inventoryItemId", "locationId") — so an edit and a
-  // checkout for the last unit serialize here and the two can never deadlock against each other.
-  const lockItemIds = [...new Set(placed.filter((p) => p.variant.inventoryItem.tracked).map((p) => p.variant.inventoryItemId))].sort();
-  if (lockItemIds.length) {
-    await tx.$queryRaw`SELECT 1 FROM "InventoryLevel" WHERE "storeId" = ${storeId} AND "inventoryItemId" = ANY(${lockItemIds}::text[]) ORDER BY "inventoryItemId", "locationId" FOR UPDATE`;
-  }
+  // Lock this order's stock rows in a stable order through the one helper every stock mover takes
+  // (src/server/modules/inventory), so an edit and a checkout for the last unit serialize here and
+  // the two can never deadlock against each other.
+  const lockItemIds = await lockStockRows(
+    tx,
+    storeId,
+    placed.filter((p) => p.variant.inventoryItem.tracked).map((p) => p.variant.inventoryItemId),
+  );
 
   const [locations, levels] = await Promise.all([
     tx.location.findMany({ where: { storeId }, select: { id: true, name: true, isActive: true, fulfillsOnlineOrders: true, fulfillmentPriority: true, isDefault: true } }),

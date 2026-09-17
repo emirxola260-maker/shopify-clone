@@ -41,7 +41,6 @@ export const submitReviewSchema = z.object({
   /** milliseconds the form was on screen; absent for a browser that never ran our script */
   elapsedMs: z.number().int().min(0).max(86_400_000).nullish(),
 });
-export type SubmitReviewInput = z.infer<typeof submitReviewSchema>;
 
 const idList = z.array(z.string().trim().min(1).max(64)).min(1, "Choose a review").max(100, "That is more reviews than one go can take");
 
@@ -50,13 +49,10 @@ export const moderateReviewsSchema = z.object({
   /** PENDING is where a review starts; staff move it to one of the other two and back. */
   status: z.enum(["PUBLISHED", "HIDDEN"]),
 });
-export type ModerateReviewsInput = z.infer<typeof moderateReviewsSchema>;
 
 export const deleteReviewsSchema = z.object({ ids: idList });
-export type DeleteReviewsInput = z.infer<typeof deleteReviewsSchema>;
 
 export const replyReviewSchema = z.object({
   /** null (or blank) removes the reply; the database keeps replyBody and repliedAt in step. */
   body: optionalText(REPLY_MAX, `Use ${REPLY_MAX.toLocaleString("en-US")} characters or fewer`),
 });
-export type ReplyReviewInput = z.infer<typeof replyReviewSchema>;

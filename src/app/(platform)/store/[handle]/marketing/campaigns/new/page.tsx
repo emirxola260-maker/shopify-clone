@@ -1,7 +1,7 @@
 import { requireStoreOrRedirect } from "@/server/session";
 import { isLocked } from "@/server/storefront/lock";
 import { suspended } from "@/components/suspended";
-import { listSegmentChoices } from "../queries";
+import { hasRepricingMarket, listSegmentChoices } from "../queries";
 import { CampaignEditor } from "../[id]/campaign-editor";
 
 export const metadata = { title: "New campaign" };
@@ -15,7 +15,7 @@ export const metadata = { title: "New campaign" };
 export default suspended(async function NewCampaignPage({ params }: PageProps<"/store/[handle]/marketing/campaigns/new">) {
   const { handle } = await params;
   const { store } = await requireStoreOrRedirect(handle, { customers: ["write"] });
-  const [segments, locked] = await Promise.all([listSegmentChoices(store.id), isLocked(store.id)]);
+  const [segments, locked, repricingMarket] = await Promise.all([listSegmentChoices(store.id), isLocked(store.id), hasRepricingMarket(store.id)]);
 
   return (
     <CampaignEditor
@@ -29,6 +29,7 @@ export default suspended(async function NewCampaignPage({ params }: PageProps<"/
       segments={segments}
       canWrite
       storeLocked={locked}
+      repricingMarket={repricingMarket}
       timeZone={store.ianaTimezone}
     />
   );

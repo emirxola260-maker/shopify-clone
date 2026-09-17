@@ -6,7 +6,7 @@ import { suspended } from "@/components/suspended";
 import { dateTimeLabel } from "@/lib/dates";
 import { CAMPAIGN_AUDIENCE_LABELS, canEditCampaign } from "@/lib/marketing/campaign";
 import { campaignPermissions } from "../_lib/access";
-import { blockChoice, listSegmentChoices } from "../queries";
+import { blockChoice, hasRepricingMarket, listSegmentChoices } from "../queries";
 import { CampaignEditor } from "./campaign-editor";
 import { CampaignReport } from "./campaign-report";
 
@@ -30,7 +30,12 @@ export default suspended(async function CampaignPage({ params }: PageProps<"/sto
   const audienceLabel = campaign.audience === "SEGMENT" ? (campaign.segment?.name ?? "A deleted segment") : CAMPAIGN_AUDIENCE_LABELS.ALL_SUBSCRIBED;
 
   if (canEditCampaign(campaign.status)) {
-    const [segments, block, locked] = await Promise.all([listSegmentChoices(store.id), blockChoice(store.id, campaign.block, campaign.productId, campaign.collectionId), isLocked(store.id)]);
+    const [segments, block, locked, repricingMarket] = await Promise.all([
+      listSegmentChoices(store.id),
+      blockChoice(store.id, campaign.block, campaign.productId, campaign.collectionId),
+      isLocked(store.id),
+      hasRepricingMarket(store.id),
+    ]);
     return (
       <CampaignEditor
         handle={handle}
@@ -53,6 +58,7 @@ export default suspended(async function CampaignPage({ params }: PageProps<"/sto
         segments={segments}
         canWrite={canWrite}
         storeLocked={locked}
+        repricingMarket={repricingMarket}
         timeZone={zone}
       />
     );

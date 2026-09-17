@@ -52,11 +52,9 @@ const locationsDiffer = <T extends { originLocationId: string; destinationLocati
   });
 
 export const createTransferInputSchema = locationsDiffer(z.object(transferBody));
-export type CreateTransferInput = z.output<typeof createTransferInputSchema>;
 
 /** Editing replaces the whole draft, which is why it takes the same shape. DRAFT only. */
 export const updateTransferInputSchema = locationsDiffer(z.object(transferBody));
-export type UpdateTransferInput = z.output<typeof updateTransferInputSchema>;
 
 export const receiveTransferInputSchema = z.object({
   lines: z
@@ -69,11 +67,8 @@ export const receiveTransferInputSchema = z.object({
     )
     .min(1, "Enter how many units arrived"),
 });
-export type ReceiveTransferInput = z.output<typeof receiveTransferInputSchema>;
 
 /** Completing a short transfer writes the missing units off, so the note is the merchant's record. */
 export const completeTransferInputSchema = z.object({ note: optionalText(500) });
-export type CompleteTransferInput = z.output<typeof completeTransferInputSchema>;
 
 export const cancelTransferInputSchema = z.object({ note: optionalText(500) });
-export type CancelTransferInput = z.output<typeof cancelTransferInputSchema>;

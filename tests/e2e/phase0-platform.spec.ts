@@ -1,3 +1,5 @@
+import { execSync } from "node:child_process";
+import { config as loadEnv } from "dotenv";
 import { expect, test } from "@playwright/test";
 import { storefrontUrl } from "./urls";
 
@@ -6,13 +8,31 @@ import { storefrontUrl } from "./urls";
  * and each store's subdomain renders its own storefront.
  * Uses a throwaway account generated per run.
  */
-test("sign up, create two stores, switch, open storefronts", async ({ page }) => {
-  const run = Date.now().toString(36);
-  const email = `e2e-${run}@example.com`;
-  const password = `pw-${run}-Aa1!`;
-  const storeA = { name: `Alpha ${run}`, handle: `alpha-${run}` };
-  const storeB = { name: `Beta ${run}`, handle: `beta-${run}` };
+loadEnv({ path: [".env.local", ".env"], quiet: true });
 
+const run = Date.now().toString(36);
+const email = `e2e-${run}@example.com`;
+const password = `pw-${run}-Aa1!`;
+const storeA = { name: `Alpha ${run}`, handle: `alpha-${run}` };
+const storeB = { name: `Beta ${run}`, handle: `beta-${run}` };
+const intruderEmail = `intruder-${run}@example.com`;
+
+function sql(query: string) {
+  return execSync(`psql "${process.env.DATABASE_URL}" -At -F '|' -c "${query.replace(/"/g, '\\"')}"`, { encoding: "utf8" }).trim();
+}
+
+/**
+ * Two accounts and two stores a run, none of it reused by the next one: without this the database
+ * grew by two organizations and two users every time the suite ran, and this was the only spec in
+ * the directory that swept nothing. The organizations go first — their `member` rows reference the
+ * users.
+ */
+test.afterAll(() => {
+  sql(`delete from organization where slug in ('${storeA.handle}', '${storeB.handle}')`);
+  sql(`delete from "user" where email in ('${email}', '${intruderEmail}')`);
+});
+
+test("sign up, create two stores, switch, open storefronts", async ({ page }) => {
   // Sign up
   await page.goto("/signup");
   await page.getByLabel("Full name").fill("E2E Tester");
@@ -67,10 +87,9 @@ test("sign up, create two stores, switch, open storefronts", async ({ page }) =>
 });
 
 test("a user cannot open another user's store admin", async ({ page }) => {
-  const run = Date.now().toString(36);
   await page.goto("/signup");
   await page.getByLabel("Full name").fill("Intruder");
-  await page.getByLabel("Email").fill(`intruder-${run}@example.com`);
+  await page.getByLabel("Email").fill(intruderEmail);
   await page.getByLabel("Password").fill(`pw-${run}-Bb2!`);
   await page.getByRole("button", { name: "Create account" }).click();
   await expect(page).toHaveURL(/\/stores$/);

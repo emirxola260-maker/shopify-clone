@@ -1,5 +1,5 @@
 import "server-only";
-import { AuthError, requireStore } from "@/server/session";
+import { storeAllows } from "@/server/session";
 
 /**
  * What the current staff member may do on the campaign screens.
@@ -12,14 +12,8 @@ import { AuthError, requireStore } from "@/server/session";
  * deferred rather than added here.
  *
  * The list and the report are read-gated; every action is a write and re-checks on the server, so
- * this only decides what is drawn. Same helper the transfers and gift card screens use.
+ * this only decides what is drawn. The probe is `storeAllows` in src/server/session.ts.
  */
 export async function campaignPermissions(handle: string): Promise<{ canWrite: boolean }> {
-  try {
-    await requireStore(handle, { customers: ["write"] });
-    return { canWrite: true };
-  } catch (e) {
-    if (e instanceof AuthError) return { canWrite: false };
-    throw e;
-  }
+  return { canWrite: await storeAllows(handle, { customers: ["write"] }) };
 }

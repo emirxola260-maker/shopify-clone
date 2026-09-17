@@ -6,7 +6,7 @@ import { db } from "@/server/db";
 import { UserError } from "@/lib/action";
 import { invalidate, tags } from "@/server/cache";
 import { formatMoney } from "@/lib/money";
-import { moveInventory } from "@/server/modules/inventory";
+import { byInventoryItemId, lockStockRows, moveInventory, type MoveInventoryInput } from "@/server/modules/inventory";
 import { enqueue } from "@/server/jobs";
 import { kickJobs } from "@/server/jobs/kick";
 import { getStripe } from "@/server/payments/stripe";
@@ -308,15 +308,25 @@ export async function createFulfillment(storeId: string, orderId: string, raw: u
       },
     });
     const groupId = randomUUID();
+    // The level rows this fulfillment will move, taken through lockStockRows before any of them
+    // moves — the request names its lines in whatever order the browser posted them, and a transfer
+    // shipping the same two SKUs out of the same location walks them sorted. Two walkers in
+    // different orders is a 40P01 that reaches the staff member as "Something went wrong".
+    const moves = requested.flatMap((r) => {
+      const foLine = fo.lineItems.find((l) => l.id === r.fulfillmentOrderLineItemId)!;
+      const inventoryItemId = foLine.lineItem.variant?.inventoryItem?.tracked ? foLine.inventoryItemId : null;
+      return inventoryItemId ? [{ inventoryItemId, quantity: r.quantity }] : [];
+    });
+    await lockStockRows(tx, storeId, moves.map((m) => m.inventoryItemId));
     for (const r of requested) {
       const foLine = fo.lineItems.find((l) => l.id === r.fulfillmentOrderLineItemId)!;
       await tx.fulfillmentLineItem.create({ data: { storeId, fulfillmentId: fulfillment.id, lineItemId: foLine.lineItemId, quantity: r.quantity } });
       await tx.fulfillmentOrderLineItem.update({ where: { id: foLine.id }, data: { remainingQuantity: { decrement: r.quantity } } });
       await tx.lineItem.update({ where: { id: foLine.lineItemId }, data: { fulfilledQuantity: { increment: r.quantity } } });
-      const item = foLine.lineItem.variant?.inventoryItem;
-      if (item?.tracked && foLine.inventoryItemId) {
-        await moveInventory(tx, { storeId, inventoryItemId: foLine.inventoryItemId, locationId: fo.assignedLocationId, changes: { committed: -r.quantity }, reason: "ORDER_FULFILLED", referenceDocumentUri: `fulfillment:${fulfillment.id}`, userId, groupId });
-      }
+    }
+    // and the stock itself, in the order the lock took the rows in
+    for (const m of [...moves].sort(byInventoryItemId)) {
+      await moveInventory(tx, { storeId, inventoryItemId: m.inventoryItemId, locationId: fo.assignedLocationId, changes: { committed: -m.quantity }, reason: "ORDER_FULFILLED", referenceDocumentUri: `fulfillment:${fulfillment.id}`, userId, groupId });
     }
     if (input.tracking && (input.tracking.number || input.tracking.url)) {
       await tx.fulfillmentTrackingInfo.create({
@@ -356,14 +366,23 @@ export async function cancelFulfillment(storeId: string, fulfillmentId: string, 
       if (li.fulfilledQuantity + (open._sum.remainingQuantity ?? 0) > li.currentQuantity) throw new UserError("Some items in this fulfillment were refunded, so it can't be cancelled");
     }
     const groupId = randomUUID();
+    // what will move, before anything moves, in lockStockRows' order (see createFulfillment above)
+    const moves: { inventoryItemId: string; quantity: number }[] = [];
+    for (const fl of f.lineItems) {
+      const foLine = f.fulfillmentOrder.lineItems.find((l) => l.lineItemId === fl.lineItemId);
+      if (foLine?.inventoryItemId) {
+        const item = await tx.inventoryItem.findUnique({ where: { id: foLine.inventoryItemId }, select: { tracked: true } });
+        if (item?.tracked) moves.push({ inventoryItemId: foLine.inventoryItemId, quantity: fl.quantity });
+      }
+    }
+    await lockStockRows(tx, storeId, moves.map((m) => m.inventoryItemId));
     for (const fl of f.lineItems) {
       const foLine = f.fulfillmentOrder.lineItems.find((l) => l.lineItemId === fl.lineItemId);
       if (foLine) await tx.fulfillmentOrderLineItem.update({ where: { id: foLine.id }, data: { remainingQuantity: { increment: fl.quantity } } });
       await tx.lineItem.update({ where: { id: fl.lineItemId }, data: { fulfilledQuantity: { decrement: fl.quantity } } });
-      if (foLine?.inventoryItemId) {
-        const item = await tx.inventoryItem.findUnique({ where: { id: foLine.inventoryItemId }, select: { tracked: true } });
-        if (item?.tracked) await moveInventory(tx, { storeId, inventoryItemId: foLine.inventoryItemId, locationId: f.locationId, changes: { committed: fl.quantity }, reason: "FULFILLMENT_CANCELLED", referenceDocumentUri: `fulfillment:${f.id}`, userId, groupId });
-      }
+    }
+    for (const m of [...moves].sort(byInventoryItemId)) {
+      await moveInventory(tx, { storeId, inventoryItemId: m.inventoryItemId, locationId: f.locationId, changes: { committed: m.quantity }, reason: "FULFILLMENT_CANCELLED", referenceDocumentUri: `fulfillment:${f.id}`, userId, groupId });
     }
     await tx.fulfillment.update({ where: { id: f.id }, data: { status: "CANCELLED", displayStatus: "CANCELED" } });
     const otherActive = await tx.fulfillment.count({ where: { fulfillmentOrderId: f.fulfillmentOrderId, status: "SUCCESS" } });
@@ -665,6 +684,19 @@ export async function createRefund(storeId: string, orderId: string, raw: unknow
 
     // line quantities, discount allocations, fulfillment orders, inventory
     const groupId = randomUUID();
+    // Every level row this refund could move, taken through lockStockRows before any of them moves.
+    // The movements themselves are collected and applied afterwards in that same order: the loop
+    // below walks the refunded lines in the order the screen sent them, and a transfer or a
+    // fulfillment touching the same SKUs walks them sorted. See src/server/modules/inventory.
+    await lockStockRows(
+      tx,
+      storeId,
+      suggested.lineItems.map((line) => {
+        const li = order.lineItems.find((l) => l.id === line.lineItemId)!;
+        return li.variant?.inventoryItem?.tracked ? li.variant.inventoryItemId : null;
+      }),
+    );
+    const moves: MoveInventoryInput[] = [];
     for (const line of suggested.lineItems) {
       const requested = input.lines.find((l) => l.lineItemId === line.lineItemId)!;
       const li = order.lineItems.find((l) => l.id === line.lineItemId)!;
@@ -691,7 +723,7 @@ export async function createRefund(storeId: string, orderId: string, raw: unknow
         await tx.fulfillmentOrderLineItem.update({ where: { id: foLine.id }, data: { remainingQuantity: { decrement: take }, totalQuantity: { decrement: take } } });
         if (inventoryItemId) {
           const restock = requested.restockType === "CANCEL" || requested.restockType === "RETURN";
-          await moveInventory(tx, {
+          moves.push({
             storeId, inventoryItemId, locationId: foLine.fulfillmentOrder.assignedLocationId, changes: restock ? { committed: -take, available: take } : { committed: -take },
             reason: restock ? "REFUND_RESTOCK" : "ORDER_LINE_REMOVED", referenceDocumentUri: `refund:${refundId}`, userId, groupId,
           });
@@ -718,9 +750,11 @@ export async function createRefund(storeId: string, orderId: string, raw: unknow
       }
       if (fromFulfilled > 0 && inventoryItemId && requested.restockType === "RETURN") {
         const locationId = requested.locationId ?? li.fulfillmentOrderLineItems[0]?.fulfillmentOrder.assignedLocationId;
-        if (locationId) await moveInventory(tx, { storeId, inventoryItemId, locationId, changes: { available: fromFulfilled }, reason: "REFUND_RESTOCK", referenceDocumentUri: `refund:${refundId}`, userId, groupId });
+        if (locationId) moves.push({ storeId, inventoryItemId, locationId, changes: { available: fromFulfilled }, reason: "REFUND_RESTOCK", referenceDocumentUri: `refund:${refundId}`, userId, groupId });
       }
     }
+    // the stock, in the order the lock took the rows in
+    for (const m of [...moves].sort(byInventoryItemId)) await moveInventory(tx, m);
 
     // current totals
     const lineSubtotal = suggested.lineItems.reduce((s, l) => s + l.subtotal, 0);
@@ -876,16 +910,26 @@ export async function cancelOrder(storeId: string, orderId: string, raw: unknown
     // release whatever is still committed on open fulfillment orders
     const fos = await tx.fulfillmentOrder.findMany({ where: { orderId, status: { notIn: ["CLOSED", "CANCELLED"] } }, include: { lineItems: true } });
     const groupId = randomUUID();
+    // what will move, before anything moves, in lockStockRows' order (see createFulfillment above)
+    const moves: MoveInventoryInput[] = [];
     for (const fo of fos) {
       for (const l of fo.lineItems) {
         if (l.remainingQuantity <= 0 || !l.inventoryItemId) continue;
         const item = await tx.inventoryItem.findUnique({ where: { id: l.inventoryItemId }, select: { tracked: true } });
         if (item?.tracked) {
-          await moveInventory(tx, {
+          moves.push({
             storeId, inventoryItemId: l.inventoryItemId, locationId: fo.assignedLocationId, changes: input.restock ? { committed: -l.remainingQuantity, available: l.remainingQuantity } : { committed: -l.remainingQuantity },
             reason: input.restock ? "ORDER_CANCELLED" : "ORDER_LINE_REMOVED", referenceDocumentUri: `order:${orderId}`, userId, groupId,
           });
         }
+      }
+    }
+    await lockStockRows(tx, storeId, moves.map((m) => m.inventoryItemId));
+    for (const m of [...moves].sort(byInventoryItemId)) await moveInventory(tx, m);
+    for (const fo of fos) {
+      for (const l of fo.lineItems) {
+        // the same predicate the movement pass used, so this zeroes exactly the lines it zeroed before
+        if (l.remainingQuantity <= 0 || !l.inventoryItemId) continue;
         await tx.fulfillmentOrderLineItem.update({ where: { id: l.id }, data: { remainingQuantity: 0 } });
       }
       await tx.fulfillmentOrder.update({ where: { id: fo.id }, data: { status: nextFulfillmentOrderStatus(fo.status, "CANCEL_ORDER") } });

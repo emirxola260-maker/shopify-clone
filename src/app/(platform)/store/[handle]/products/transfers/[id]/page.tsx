@@ -2,7 +2,7 @@ import { notFound } from "next/navigation";
 import { ArrowRight } from "lucide-react";
 import { requireStoreOrRedirect } from "@/server/session";
 import { getTransferDetail } from "@/server/modules/inventory/transfers";
-import { outstandingUnits, transferReceivedLabel, transferSentUnits } from "@/lib/commerce/transfers";
+import { outstandingUnits, transferIsInFlight, transferReceivedLabel, transferSentUnits } from "@/lib/commerce/transfers";
 import { AdminPage, Card } from "@/components/admin/page";
 import { suspended } from "@/components/suspended";
 import { calendarDateLabel, dateTimeLabel } from "@/lib/dates";
@@ -21,6 +21,11 @@ export default suspended(async function TransferPage({ params }: PageProps<"/sto
   if (!detail) notFound();
   const { transfer, totals, events, createdByName } = detail;
   const zone = store.ianaTimezone;
+  // A terminal transfer has nothing on its way anywhere: completing short wrote the shortfall off as
+  // shrinkage and cancelling sent it home, in both cases zeroing the destination's `incoming`. The
+  // line rows keep their mid-flight arithmetic (see transferTotals), so the status is what says
+  // whether that arithmetic still means anything.
+  const inFlight = transferIsInFlight(transfer.status);
   const lines = transfer.lineItems.map((l) => ({
     id: l.id,
     name: l.variantTitle ? `${l.title} - ${l.variantTitle}` : l.title,
@@ -29,7 +34,7 @@ export default suspended(async function TransferPage({ params }: PageProps<"/sto
     shipped: l.shippedQuantity,
     received: l.receivedQuantity,
     rejected: l.rejectedQuantity,
-    outstanding: outstandingUnits(l),
+    outstanding: inFlight ? outstandingUnits(l) : 0,
   }));
 
   const detailRow = (label: string, value: React.ReactNode) => (
