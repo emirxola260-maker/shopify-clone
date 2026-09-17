@@ -16,6 +16,7 @@ import {
   RefundEmail,
   ShippingConfirmationEmail,
   StaffNewOrderEmail,
+  StaffNewReviewEmail,
 } from "@/emails/templates";
 import { notificationInfo, type PlaceholderName, type SendableKind } from "./catalog";
 
@@ -34,6 +35,7 @@ const SAMPLE = {
   trackingCompany: "UPS",
   trackingNumber: "1Z999AA10123456784",
   location: { name: "Main store", address: ["12 Harbour Street", "Springfield IL 62701", "US"], instructions: "Collect from the counter at the back of the shop." },
+  review: { rating: 5, title: "Exactly what I wanted", body: "Beautifully made and it arrived faster than I expected. I'd buy it again." },
 };
 
 export type SampleNotification = {
@@ -96,6 +98,8 @@ export async function sampleNotification(storeId: string, kind: SendableKind): P
     code: SAMPLE.code,
     gift_card_value: m(giftCardValue),
     item_count: String(lines.reduce((s, l) => s + l.quantity, 0)),
+    product_title: lines[0].title,
+    review_rating: String(SAMPLE.review.rating),
   };
   const vars = Object.fromEntries(notificationInfo(kind).placeholders.map((p) => [p, all[p]]));
   const staff = readCheckoutSettings(store.checkoutSettings).staffNotificationEmails;
@@ -138,5 +142,23 @@ export async function sampleNotification(storeId: string, kind: SendableKind): P
       ));
     case "STAFF_NEW_ORDER":
       return sample((intro) => <StaffNewOrderEmail order={order} adminUrl={platformUrl(`/store/${store.organization.slug}/orders`)} intro={intro} />, staff.length ? staff : [store.email]);
+    case "STAFF_NEW_REVIEW":
+      return sample(
+        (intro) => (
+          <StaffNewReviewEmail
+            storeName={store.name}
+            storeUrl={url}
+            productTitle={lines[0].title}
+            rating={SAMPLE.review.rating}
+            title={SAMPLE.review.title}
+            body={SAMPLE.review.body}
+            authorName={`${SAMPLE.firstName} Lovelace`}
+            verifiedPurchase
+            adminUrl={platformUrl(`/store/${store.organization.slug}/products/reviews`)}
+            intro={intro}
+          />
+        ),
+        staff.length ? staff : [store.email],
+      );
   }
 }

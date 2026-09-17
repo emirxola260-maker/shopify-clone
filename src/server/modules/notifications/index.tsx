@@ -24,6 +24,7 @@ import {
   RefundEmail,
   ShippingConfirmationEmail,
   StaffNewOrderEmail,
+  StaffNewReviewEmail,
 } from "@/emails/templates";
 import { TEST_SENDS_PER_MINUTE, TEST_SUBJECT_PREFIX, notificationInfo, type SendableKind } from "./catalog";
 import { cleanIntro, cleanSubject, interpolate, type PlaceholderValues } from "./placeholders";
@@ -53,7 +54,8 @@ export type EmailJobPayload =
   | { kind: "ORDER_EDITED"; orderId: string; orderEditId: string }
   | { kind: "ABANDONED_CHECKOUT"; cartId: string }
   | { kind: "DRAFT_ORDER_INVOICE"; draftOrderId: string; to: string; subject?: string; message?: string | null }
-  | { kind: "GIFT_CARD_CREATED"; giftCardId: string; to?: string | null };
+  | { kind: "GIFT_CARD_CREATED"; giftCardId: string; to?: string | null }
+  | { kind: "STAFF_NEW_REVIEW"; reviewId: string };
 
 /** The job a send runs in: its id and how many times it has been claimed in the current run. */
 export type JobRef = { id: string; attempts: number };
@@ -323,6 +325,37 @@ async function prepare(payload: EmailJobPayload): Promise<Prepared> {
         refs: { customerId: draft.customerId },
         element: (intro) => <DraftOrderInvoiceEmail order={data} payUrl={`${url.replace(/\/$/, "")}/invoices/${draft.invoiceToken}`} message={payload.message ?? null} intro={intro} />,
         afterSend: (tx) => tx.draftOrder.update({ where: { id: draft.id }, data: { status: draft.status === "COMPLETED" ? "COMPLETED" : "INVOICE_SENT", invoiceSentAt: new Date() } }),
+      };
+    }
+    case "STAFF_NEW_REVIEW": {
+      const review = await db.review.findUniqueOrThrow({
+        where: { id: payload.reviewId },
+        select: { rating: true, title: true, body: true, authorName: true, verifiedPurchase: true, storeId: true, product: { select: { title: true } } },
+      });
+      const ctx = await storeContext(review.storeId);
+      // the same recipients STAFF_NEW_ORDER uses, and the same fallback: whoever the store lists for
+      // staff notifications, else the store's own address
+      const { staffNotificationEmails } = readCheckoutSettings(ctx.store.checkoutSettings);
+      return {
+        kind: payload.kind,
+        store: storeRow(ctx.store),
+        to: staffNotificationEmails.length ? staffNotificationEmails : [ctx.store.email],
+        vars: { shop_name: ctx.store.name, product_title: review.product.title, review_rating: String(review.rating) },
+        refs: {},
+        element: (intro) => (
+          <StaffNewReviewEmail
+            storeName={ctx.store.name}
+            storeUrl={ctx.url}
+            productTitle={review.product.title}
+            rating={review.rating}
+            title={review.title}
+            body={review.body}
+            authorName={review.authorName}
+            verifiedPurchase={review.verifiedPurchase}
+            adminUrl={platformUrl(`/store/${ctx.handle}/products/reviews`)}
+            intro={intro}
+          />
+        ),
       };
     }
     case "GIFT_CARD_CREATED": {

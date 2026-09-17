@@ -1,0 +1,397 @@
+import "server-only";
+import { Prisma } from "@/generated/prisma/client";
+import { db } from "@/server/db";
+import { UserError } from "@/lib/action";
+import { invalidate, tags } from "@/server/cache";
+import { enqueue } from "@/server/jobs";
+import { deleteReviewsSchema, moderateReviewsSchema, replyReviewSchema, submitReviewSchema } from "@/lib/schemas/reviews";
+import { EMPTY_RATING_COUNTS, RATINGS, averageRating, ratingSum, totalRatings, type Rating, type RatingCounts, type ReviewStatus } from "@/lib/commerce/reviews";
+
+/**
+ * Product reviews (docs/PLAN.md Appendix S): what a shopper writes, what staff do with it, and
+ * what the storefront is allowed to show.
+ *
+ * The one rule the whole area rests on: **a review lands PENDING**. Nothing a stranger types
+ * reaches the storefront before a staff member clicks Publish, which is the real spam control —
+ * the rate limiter and the honeypot in the action only keep the moderation queue and this table
+ * from filling up.
+ *
+ * The second rule: **verified means proven**. A review is attributed to a Customer row only when
+ * the reviewer was signed in on the store's own host, and the "Verified purchase" badge is derived
+ * from that customer's own order lines. A typed-in email proves nothing, so it decides nothing —
+ * not the badge, and not whether a second review is refused (the unique index is on
+ * (productId, customerId), not on the address).
+ *
+ * Every query is scoped by storeId, every write logs a PRODUCT `Event` against the product, and
+ * moderation ends in invalidate() so the storefront's cached reads expire.
+ */
+
+type Tx = Prisma.TransactionClient;
+
+/** The reviewer, as far as the server is willing to believe: a session, or nothing. */
+export type ReviewActor = {
+  /** the store's Customer row for the signed-in visitor, resolved from the session — never typed */
+  customerId: string | null;
+};
+
+const isUniqueViolation = (e: unknown) => e instanceof Prisma.PrismaClientKnownRequestError && e.code === "P2002";
+
+/** What the admin list and the storefront both need off a Review row. */
+const REVIEW_SELECT = {
+  id: true,
+  rating: true,
+  title: true,
+  body: true,
+  authorName: true,
+  status: true,
+  verifiedPurchase: true,
+  replyBody: true,
+  repliedAt: true,
+  publishedAt: true,
+  createdAt: true,
+} satisfies Prisma.ReviewSelect;
+
+// ───────────────────────── verified purchase ─────────────────────────
+
+/**
+ * The order whose line proves this customer bought this product, or null.
+ *
+ * Deliberately narrow: it takes a `customerId` the session resolved, never an email — anyone can
+ * type ada@example.com, nobody can borrow her session. A cancelled order is out, and so is one
+ * whose money never moved (PENDING is an unpaid manual/cash-on-delivery order, VOIDED an
+ * authorization that was released): placing an order you never pay for must not earn a badge that
+ * says you bought the thing. Anything from AUTHORIZED upward counts, including a refunded order —
+ * the purchase happened, and returning it is a fair thing to write a review about.
+ */
+export async function verifiedPurchaseOrderId(tx: Tx | typeof db, storeId: string, productId: string, customerId: string | null): Promise<string | null> {
+  if (!customerId) return null;
+  const order = await tx.order.findFirst({
+    where: {
+      storeId,
+      customerId,
+      cancelledAt: null,
+      financialStatus: { notIn: ["PENDING", "VOIDED"] },
+      lineItems: { some: { productId } },
+    },
+    orderBy: { createdAt: "asc" },
+    select: { id: true },
+  });
+  return order?.id ?? null;
+}
+
+// ───────────────────────── submit ─────────────────────────
+
+export type SubmitReviewResult = { id: string; verifiedPurchase: boolean };
+
+/**
+ * Store one review from the storefront form. The caller (src/storefront/review-actions.ts) has
+ * already dropped the automated submissions and spent the rate-limit slots; everything from here
+ * is about the store's own rules.
+ *
+ * The STAFF_NEW_REVIEW email is enqueued inside the same transaction as the row, so a review that
+ * exists always has its notification armed and one that rolled back never does. The action kicks
+ * the queue after the response, which is what actually sends it.
+ */
+export async function submitReview(storeId: string, productId: string, raw: unknown, actor: ReviewActor = { customerId: null }): Promise<SubmitReviewResult> {
+  const input = submitReviewSchema.parse(raw);
+  try {
+    return await db.$transaction(async (tx) => {
+      // a product the shopper could not have been looking at cannot be the one they reviewed
+      const product = await tx.product.findFirst({ where: { id: productId, storeId, status: "ACTIVE", publishedAt: { not: null } }, select: { id: true, title: true } });
+      if (!product) throw new UserError("This product isn't available for reviews");
+
+      const customerId = actor.customerId ? ((await tx.customer.findFirst({ where: { id: actor.customerId, storeId }, select: { id: true } }))?.id ?? null) : null;
+      const orderId = await verifiedPurchaseOrderId(tx, storeId, productId, customerId);
+
+      const review = await tx.review.create({
+        data: {
+          storeId,
+          productId,
+          customerId,
+          orderId,
+          rating: input.rating,
+          title: input.title,
+          body: input.body,
+          authorName: input.authorName,
+          email: input.email,
+          status: "PENDING",
+          verifiedPurchase: Boolean(orderId),
+        },
+        select: { id: true, verifiedPurchase: true },
+      });
+
+      await tx.event.create({
+        data: {
+          storeId,
+          subjectType: "PRODUCT",
+          subjectId: productId,
+          action: "review_submitted",
+          message: `${input.authorName} left a ${input.rating}-star review of "${product.title}", waiting to be approved`,
+          // nobody on the staff did this: the online store did. attributeToApp/appTitle is where the
+          // schema keeps that, though the activity log's own query does not select them yet, so the
+          // row shows in its "system" bucket until it does (Appendix S, known gaps).
+          attributeToApp: true,
+          appTitle: "Online Store",
+        },
+      });
+
+      await enqueue(tx, "SEND_EMAIL", { kind: "STAFF_NEW_REVIEW", reviewId: review.id }, { storeId, uniqueKey: `staff-new-review:${review.id}` });
+      return review;
+    });
+  } catch (e) {
+    // the partial unique index on (productId, customerId): this customer has reviewed this product
+    if (isUniqueViolation(e)) throw new UserError("You've already reviewed this product");
+    throw e;
+  }
+}
+
+// ───────────────────────── moderation ─────────────────────────
+
+const MODERATION_MESSAGES: Record<"PUBLISHED" | "HIDDEN", (name: string, title: string) => string> = {
+  PUBLISHED: (name, title) => `Published ${name}'s review of "${title}"`,
+  HIDDEN: (name, title) => `Hid ${name}'s review of "${title}"`,
+};
+
+/** Reviews of this store, with the product each is on — the rows every write below starts from. */
+async function loadForModeration(tx: Tx, storeId: string, ids: string[]) {
+  const rows = await tx.review.findMany({
+    where: { id: { in: ids }, storeId },
+    select: { id: true, productId: true, status: true, authorName: true, product: { select: { title: true } } },
+  });
+  if (rows.length === 0) throw new UserError("Those reviews are no longer here");
+  return rows;
+}
+
+/** Expire everything a review change is visible through: the store's lists and the product's page. */
+function invalidateReviews(storeId: string, productIds: string[]) {
+  invalidate(tags.reviews(storeId), ...[...new Set(productIds)].map(tags.productReviews));
+}
+
+/**
+ * Publish or hide reviews. `publishedAt` says exactly what PUBLISHED says — the database has a
+ * CHECK on that pair — so hiding a review clears the stamp and publishing it again re-dates it.
+ */
+export async function moderateReviews(storeId: string, raw: unknown, userId: string | null): Promise<{ count: number }> {
+  const input = moderateReviewsSchema.parse(raw);
+  const result = await db.$transaction(async (tx) => {
+    const rows = await loadForModeration(tx, storeId, input.ids);
+    const changing = rows.filter((r) => r.status !== input.status);
+    if (changing.length === 0) return { count: 0, productIds: [] as string[] };
+    const now = new Date();
+    await tx.review.updateMany({
+      where: { id: { in: changing.map((r) => r.id) }, storeId },
+      data: { status: input.status, publishedAt: input.status === "PUBLISHED" ? now : null, moderatedByUserId: userId },
+    });
+    await tx.event.createMany({
+      data: changing.map((r) => ({
+        storeId,
+        subjectType: "PRODUCT" as const,
+        subjectId: r.productId,
+        action: input.status === "PUBLISHED" ? "review_published" : "review_hidden",
+        message: MODERATION_MESSAGES[input.status](r.authorName, r.product.title),
+        userId: userId ?? null,
+        attributeToUser: Boolean(userId),
+      })),
+    });
+    return { count: changing.length, productIds: changing.map((r) => r.productId) };
+  });
+  invalidateReviews(storeId, result.productIds);
+  return { count: result.count };
+}
+
+/**
+ * Delete reviews for good. It is the only way to take a person's email out of the store, and the
+ * only way a customer who wants to rewrite their review gets their slot back — both stated in the
+ * appendix, because neither is undoable.
+ */
+export async function deleteReviews(storeId: string, raw: unknown, userId: string | null): Promise<{ count: number }> {
+  const input = deleteReviewsSchema.parse(raw);
+  const result = await db.$transaction(async (tx) => {
+    const rows = await loadForModeration(tx, storeId, input.ids);
+    await tx.review.deleteMany({ where: { id: { in: rows.map((r) => r.id) }, storeId } });
+    await tx.event.createMany({
+      data: rows.map((r) => ({
+        storeId,
+        subjectType: "PRODUCT" as const,
+        subjectId: r.productId,
+        action: "review_deleted",
+        message: `Deleted ${r.authorName}'s review of "${r.product.title}"`,
+        userId: userId ?? null,
+        attributeToUser: Boolean(userId),
+      })),
+    });
+    return { count: rows.length, productIds: rows.map((r) => r.productId) };
+  });
+  invalidateReviews(storeId, result.productIds);
+  return { count: result.count };
+}
+
+/**
+ * The store's answer under a review, or `body: null` to take it back. Both columns move together
+ * because the database insists they do (`Review_reply_pair`), and a reply is only ever the store's
+ * own words — staff never edit what the customer wrote.
+ */
+export async function replyToReview(storeId: string, reviewId: string, raw: unknown, userId: string | null): Promise<{ id: string; replied: boolean }> {
+  const input = replyReviewSchema.parse(raw);
+  const result = await db.$transaction(async (tx) => {
+    const [review] = await loadForModeration(tx, storeId, [reviewId]);
+    await tx.review.update({
+      where: { id: review.id },
+      data: input.body ? { replyBody: input.body, repliedAt: new Date(), repliedByUserId: userId } : { replyBody: null, repliedAt: null, repliedByUserId: null },
+      select: { id: true },
+    });
+    await tx.event.create({
+      data: {
+        storeId,
+        subjectType: "PRODUCT",
+        subjectId: review.productId,
+        action: "review_replied",
+        message: input.body ? `Replied to ${review.authorName}'s review of "${review.product.title}"` : `Removed the reply to ${review.authorName}'s review of "${review.product.title}"`,
+        userId: userId ?? null,
+        attributeToUser: Boolean(userId),
+      },
+    });
+    return { id: review.id, replied: Boolean(input.body), productId: review.productId };
+  });
+  invalidateReviews(storeId, [result.productId]);
+  return { id: result.id, replied: result.replied };
+}
+
+// ───────────────────────── storefront reads (uncached) ─────────────────────────
+
+export type PublishedReview = {
+  id: string;
+  rating: number;
+  title: string | null;
+  body: string;
+  authorName: string;
+  verifiedPurchase: boolean;
+  publishedAt: Date | null;
+  createdAt: Date;
+  reply: { body: string; at: Date } | null;
+};
+
+/**
+ * The published reviews of one product, newest first. Uncached on purpose: the cached wrappers in
+ * src/server/storefront/reviews.ts add "use cache" and the tags, and an integration test can call
+ * this one (cacheLife() throws outside a Next render).
+ */
+export async function publishedReviewsFor(storeId: string, productId: string, limit = 5): Promise<PublishedReview[]> {
+  const rows = await db.review.findMany({
+    where: { storeId, productId, status: "PUBLISHED" },
+    orderBy: [{ publishedAt: "desc" }, { createdAt: "desc" }],
+    take: Math.min(Math.max(limit, 1), 50),
+    select: { ...REVIEW_SELECT, replyBody: true, repliedAt: true },
+  });
+  return rows.map((r) => ({
+    id: r.id,
+    rating: r.rating,
+    title: r.title,
+    body: r.body,
+    authorName: r.authorName,
+    verifiedPurchase: r.verifiedPurchase,
+    publishedAt: r.publishedAt,
+    createdAt: r.createdAt,
+    reply: r.replyBody && r.repliedAt ? { body: r.replyBody, at: r.repliedAt } : null,
+  }));
+}
+
+export type ReviewSummary = { count: number; average: number | null; counts: RatingCounts };
+
+/**
+ * The rating of one product, from its published reviews only. Two cheap aggregates rather than
+ * columns on Product: an average that is derived can never drift out of step with the rows it
+ * came from, and nothing here has to be reconciled by a job.
+ */
+export async function reviewSummaryFor(storeId: string, productId: string): Promise<ReviewSummary> {
+  const grouped = await db.review.groupBy({ by: ["rating"], where: { storeId, productId, status: "PUBLISHED" }, _count: { _all: true } });
+  const counts: Record<Rating, number> = { ...EMPTY_RATING_COUNTS };
+  for (const row of grouped) if (RATINGS.includes(row.rating as Rating)) counts[row.rating as Rating] = row._count._all;
+  const count = totalRatings(counts);
+  return { count, average: averageRating(ratingSum(counts), count), counts };
+}
+
+// ───────────────────────── admin list ─────────────────────────
+
+export type ReviewListQuery = { status?: string; q?: string; productId?: string; page?: number; pageSize?: number };
+
+export type AdminReviewRow = {
+  id: string;
+  rating: number;
+  title: string | null;
+  body: string;
+  authorName: string;
+  email: string;
+  status: ReviewStatus;
+  verifiedPurchase: boolean;
+  reply: string | null;
+  repliedAt: Date | null;
+  createdAt: Date;
+  product: { id: string; title: string };
+  order: { id: string; name: string } | null;
+};
+
+const REVIEW_PAGE_SIZE = 25;
+
+/**
+ * Products › Reviews: one page of the list, with the per-status counts the tabs show. The counts
+ * are taken under the same search and product filter as the rows, because a count above a filtered
+ * table has to be the count of that table.
+ */
+export async function listReviewsForAdmin(storeId: string, query: ReviewListQuery = {}) {
+  const pageSize = Math.min(query.pageSize ?? REVIEW_PAGE_SIZE, 100);
+  const page = Math.max(query.page ?? 1, 1);
+  const q = query.q?.trim();
+  const status = query.status && query.status !== "all" ? (query.status.toUpperCase() as ReviewStatus) : undefined;
+  const filters: Prisma.ReviewWhereInput = {
+    storeId,
+    ...(query.productId ? { productId: query.productId } : {}),
+    ...(q
+      ? {
+          OR: [
+            { authorName: { contains: q, mode: "insensitive" as const } },
+            { title: { contains: q, mode: "insensitive" as const } },
+            { body: { contains: q, mode: "insensitive" as const } },
+            { email: { contains: q, mode: "insensitive" as const } },
+            { product: { title: { contains: q, mode: "insensitive" as const } } },
+          ],
+        }
+      : {}),
+  };
+  const where: Prisma.ReviewWhereInput = { ...filters, ...(status ? { status } : {}) };
+  const [total, rows, counts] = await Promise.all([
+    db.review.count({ where }),
+    db.review.findMany({
+      where,
+      orderBy: { createdAt: "desc" },
+      skip: (page - 1) * pageSize,
+      take: pageSize,
+      select: { ...REVIEW_SELECT, email: true, product: { select: { id: true, title: true } }, order: { select: { id: true, name: true } } },
+    }),
+    db.review.groupBy({ by: ["status"], where: filters, _count: { _all: true } }),
+  ]);
+  const byStatus = Object.fromEntries(counts.map((c) => [c.status, c._count._all]));
+  return {
+    total,
+    page,
+    pageSize,
+    counts: { all: counts.reduce((s, c) => s + c._count._all, 0), ...byStatus } as Record<string, number>,
+    rows: rows.map(
+      (r): AdminReviewRow => ({
+        id: r.id,
+        rating: r.rating,
+        title: r.title,
+        body: r.body,
+        authorName: r.authorName,
+        email: r.email,
+        status: r.status,
+        verifiedPurchase: r.verifiedPurchase,
+        reply: r.replyBody,
+        repliedAt: r.repliedAt,
+        createdAt: r.createdAt,
+        product: r.product,
+        order: r.order,
+      }),
+    ),
+  };
+}

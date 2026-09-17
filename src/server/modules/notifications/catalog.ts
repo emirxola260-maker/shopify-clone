@@ -31,6 +31,8 @@ export const PLACEHOLDERS = {
   code: "The one-time login code",
   gift_card_value: "Gift card value, with currency",
   item_count: "Number of items in the cart",
+  product_title: "Name of the product a review is about",
+  review_rating: "Star rating a review gave, 1 to 5",
 } as const;
 export type PlaceholderName = keyof typeof PLACEHOLDERS;
 
@@ -225,6 +227,18 @@ export const NOTIFICATIONS: readonly NotificationInfo[] = [
     placeholders: ["shop_name", "order_name", "customer_email", "total"],
     timelineLabel: "New order notification",
   },
+  {
+    kind: "STAFF_NEW_REVIEW",
+    group: "staff",
+    title: "New product review",
+    description: "Sent to the people who receive your new-order notifications, whenever a shopper writes a review. Reviews are never public until you publish them, so this is how you know one is waiting.",
+    sent: true,
+    audience: "staff",
+    control: "toggle",
+    defaultSubject: "[{{shop_name}}] New {{review_rating}}-star review of {{product_title}}",
+    placeholders: ["shop_name", "product_title", "review_rating"],
+    // no timelineLabel: a review is not about an order, so there is no order timeline to write to
+  },
   { kind: "STAFF_PAYMENT_FAILED", group: "staff", title: "Payment failed", description: "Not sent yet.", sent: false, audience: "staff", control: "toggle", defaultSubject: "", placeholders: [] },
 ];
 
@@ -241,6 +255,7 @@ export const SENDABLE_KINDS = [
   "ABANDONED_CHECKOUT",
   "GIFT_CARD_CREATED",
   "STAFF_NEW_ORDER",
+  "STAFF_NEW_REVIEW",
 ] as const satisfies readonly NotificationKind[];
 export type SendableKind = (typeof SENDABLE_KINDS)[number];
 

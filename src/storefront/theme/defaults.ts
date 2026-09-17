@@ -73,8 +73,12 @@ export const DEFAULT_TEMPLATES: Partial<Record<TemplateKind, TemplateData>> = {
         block_order: ["vendor", "title", "price", "picker", "qty", "buy", "desc", "ship"],
       },
       recommendations: { type: "product-recommendations", settings: { heading: "You may also like", products_to_show: 4 } },
+      // Stores created from here on show reviews; an older store adds the section in the theme
+      // editor, because loadPublishedTheme only falls back to these defaults for a template it has
+      // no stored row for — and every store gets a row for every template when it is created.
+      reviews: { type: "product-reviews", settings: { heading: "Customer reviews", reviews_to_show: 5, show_breakdown: true, show_form: true } },
     },
-    order: ["main", "recommendations"],
+    order: ["main", "recommendations", "reviews"],
   },
   COLLECTION: {
     sections: {

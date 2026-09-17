@@ -1,7 +1,9 @@
 import type { Metadata } from "next";
 import { redirectOrNotFound } from "@/server/storefront/redirects";
 import { resolveStorefront } from "@/server/storefront/context";
-import { getProductByHandle } from "@/server/storefront/queries";
+import { getProductByHandle, getTheme } from "@/server/storefront/queries";
+import { getProductReviewSummary } from "@/server/storefront/reviews";
+import { templateShowsReviews } from "@/lib/commerce/reviews";
 import { stripHtml } from "@/server/sanitize";
 import { RenderTemplate } from "@/storefront/render";
 import { suspended } from "@/components/suspended";
@@ -27,6 +29,11 @@ export default suspended(async function ProductPage({ params }: PageProps<"/sf/[
   const product = await getProductByHandle(sf.store.id, handle);
   if (!product) return redirectOrNotFound(sf.store.id, sf.base, `/products/${handle}`);
   const cheapest = [...product.variants].sort((a, b) => a.price - b.price)[0];
+  // A rating Google is told about is a rating the page shows: the published product template has to
+  // carry an enabled reviews section, and something has to be published in it. Both reads are
+  // cached and tagged, so the page stays exactly as static as it was.
+  const theme = await getTheme(sf.store.id);
+  const reviews = templateShowsReviews(theme.templates.PRODUCT) ? await getProductReviewSummary(sf.store.id, product.id) : null;
   const jsonLd = {
     "@context": "https://schema.org",
     "@type": "Product",
@@ -34,6 +41,10 @@ export default suspended(async function ProductPage({ params }: PageProps<"/sf/[
     image: product.media.map((m) => m.url),
     description: stripHtml(product.descriptionHtml).slice(0, 500),
     brand: product.vendor ? { "@type": "Brand", name: product.vendor } : undefined,
+    aggregateRating:
+      reviews && reviews.count > 0 && reviews.average !== null
+        ? { "@type": "AggregateRating", ratingValue: reviews.average, reviewCount: reviews.count, bestRating: 5, worstRating: 1 }
+        : undefined,
     // structured data stays in the store's own currency — the only one anything can be charged in —
     // with this market's adjustment applied, so it names the price the page promises
     offers: product.variants.map((v) => ({

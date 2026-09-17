@@ -2739,3 +2739,449 @@ Three known gaps are written down here instead of being papered over:
 - **Campaign events are gated on the wrong resource.** They are STORE subjects, and every STORE subject maps to `settings` in `activity-subjects.ts`, so a customers-only member never sees their own campaign events in the activity log. Inventing a subject type for it costs another enum value and another migration for a log entry; the mismatch is accepted.
 - **Test sends are budgeted twice.** The notification editor counts `NotificationDelivery` rows whose subject starts with `TEST_SUBJECT_PREFIX`; a campaign test send counts `CampaignDelivery` rows with `test = true`. They are different counters, so a merchant gets `TEST_SENDS_PER_MINUTE` (3) from each surface rather than 3 in total.
 - **Consent has four write surfaces and only three will agree.** Campaigns owns the unsubscribe path and nothing else: the designed `updateCustomerProfile` refactor is struck, because that function already holds the customer row inside its own `db.$transaction` while `updateMarketingConsent` opens a second one and takes `SELECT … FOR UPDATE` on the same row — routing one through the other deadlocks. Checkout is struck too: it writes `emailMarketingState` inline in `src/server/modules/orders/core.ts` with no `Event` and no `customers/update` emit, in a file no area lists. The admin, the account page and the unsubscribe page agree; checkout does not.
+
+## Appendix R — Phase 5 as built: inventory transfers
+
+Stock moves between two of a store's own locations with a document that records what was sent and
+what arrived. Products › Transfers: a list, `/products/transfers/new` (and `/{id}/edit` for a
+draft), and `/products/transfers/{id}` with the actions legal from its status.
+
+**Six statuses, not seven.** `DRAFT → PENDING → IN_TRANSIT → PARTIALLY_RECEIVED → COMPLETED`, plus
+`CANCELLED`. "Received" is not a stored state: a receipt that accounts for every shipped unit closes
+the transfer to COMPLETED in the same transaction and the page prints "4 of 4 received", so a fully
+received transfer and a short one the merchant closed are told apart by the numbers rather than by
+two terminal statuses that would behave identically. PENDING only freezes the lines — DRAFT is the
+one editable state — and a merchant can ship straight from DRAFT or reopen a PENDING one.
+`nextTransferStatus()` returns `null` rather than throwing, unlike the returns engine: that is one
+fewer error class, and the service turns the null into a sentence that names the current status
+("This transfer is in transit, so its items can't be changed").
+
+**Stock moves at three moments, all through `moveInventory()`, all tagged `transfer:<id>`, one
+`groupId` per action.**
+
+| Moment | Movement | Reason |
+|---|---|---|
+| Ship | origin `available −q`, destination `incoming +q` | MOVEMENT_CREATED |
+| Receive (accepted a, rejected r) | destination `incoming −(a+r)`, `available +a`, `damaged +r`, in one call | MOVEMENT_RECEIVED |
+| Cancel in transit | destination `incoming −out`, origin `available +out` | MOVEMENT_CANCELED |
+| Complete short | destination `incoming −out` | SHRINKAGE |
+
+Origin on-hand falls at ship time because `available` is a term of on-hand; destination on-hand does
+*not* rise, because `incoming` is deliberately not one (the `///` comment the groundwork put on
+`model InventoryLevel`, Appendix D, and the `onHand` expression in `listInventoryRows`). Units on a
+truck are a promise, never sellable — the e2e proves it from the buyer's side: after 4 of 10 ship,
+the storefront refuses a cart of 7 with "Only 6 … available" and sells exactly 6.
+
+Rejected units land in `damaged` rather than vanishing, so on-hand is conserved across the move and
+the write-off stays visible. That is a deliberate deviation from Shopify, which drops rejects.
+Cancelling a DRAFT or PENDING transfer moves nothing, because nothing moved. **Every terminal path
+zeroes the outstanding `incoming`** — complete writes it off, cancel sends it home — because a leak
+there is invisible to on-hand and so would never be noticed.
+
+**The gate is at ship time, under `placeOrder`'s row lock.** Nothing is reserved while a transfer is
+DRAFT or PENDING, so "5 available when I drafted it" is not a promise; the draft form says so with
+an inline warning instead of refusing, because refusing at draft time would stop a merchant writing
+down a transfer for stock that is about to arrive. `shipTransfer` takes the identical predicate and
+ordering `placeOrder` takes (`SELECT 1 FROM "InventoryLevel" WHERE "storeId" = $1 AND
+"inventoryItemId" = ANY($2::text[]) ORDER BY "inventoryItemId", "locationId" FOR UPDATE`, sorted
+ids) — the third holder of that lock after `placeOrder` and `writeAdditions` in `orders/edit.ts`, and
+any drift between the three is a bug.
+
+Under that lock it re-reads **everything the draft was checked against**, not just availability: each
+line's `inventoryItem.tracked` and both locations' `isActive`, because a merchant can untrack a
+variant or deactivate a location in between and `moveInventory` checks neither — it would upsert a
+level row at −q for an untracked item that `listInventoryRows` (which filters `tracked: true`) then
+never shows. It also refuses an item with **no level row at the origin** rather than letting the
+upsert create one at −q; the CHECK constraints only guard the transfer's own columns. The gate is
+`available >= q` whatever the variant's `inventoryPolicy` says: CONTINUE governs overselling to a
+buyer, not shipping stock the store does not hold. Every refusal names the item and the real number
+and writes nothing — the whole transaction rolls back.
+
+Unwinding is never blocked by a setting changed mid-flight: receiving and cancelling do **not**
+require the destination to be active. `setLocationActive` still only refuses on `committed > 0`, so
+a location holding `incoming` can be switched off with no warning; that is left as it was rather
+than widened here, and the two integration cases pin that a stranded transfer can still be finished.
+
+**Lines are chosen by variant, stored by inventory item.** `ProductPicker` hands back
+`DraftPickerProduct` variants, whose `id` is a ProductVariant id and which carry no inventory item
+id, and that shape is shared with the draft-order and order-edit screens. So
+`createTransferInputSchema` takes `variantId` and the service resolves it — which is where it
+belongs anyway: that lookup is scoped by `storeId` and is the first place a variant of another store
+(simply not found, never a cross-store move) or an untracked one is refused. The picker is reused
+through its `search` prop with `availableLabel="Available at Shop location"`, because "Available"
+alone would imply store-wide stock; the closure over the origin is memoized with `useCallback`, or
+the picker's effect would refetch on every render. Both props came from the groundwork, and the
+search action returns a **bare array**, not an `ActionResult`.
+
+**Gating**, following the precedent the Phase 5 review set: the list and the transfer page gate on
+`products: ["read"]` — a warehouse worker should be able to look up what is on its way — and the
+new/edit screens, whose every action is a write, gate on `products: ["write"]`. Because the transfer
+page mixes both, it has the one thing that earns a `_lib/access.ts`: `transferPermissions(handle)`
+returns `{ canWrite }` and `TransferActions` renders nothing without it. The e2e asserts that by
+flipping the owner's `member.role` to the built-in `limited` and back. Every action re-checks the
+permission on the server regardless.
+
+Numbers come from `Store.nextTransferNumber` through the same `UPDATE … RETURNING` store-row lock
+`allocateOrderNumber` uses, so they are gapless; names read `T1001`. Timeline entries are `Event`
+rows with `subjectType: "TRANSFER"` and read as sentences — `Transfer T1001 created: 4 items from
+Shop location to Warehouse`, `Marked as shipped: 4 items left Shop location`, `Received 4 items at
+Warehouse (1 rejected)`, `Transfer T1001 completed with 2 items never received (written off as
+shrinkage at Warehouse)` — and appear in Settings › Store activity log under Transfers. Every
+`moveInventory` call passes `userId`, so the ledger names the actor the way `setAvailable` and every
+order path do. The two confirmations that move stock say what they will do in words rather than
+asking "are you sure": *"2 items never arrived. Completing writes them off as shrinkage at
+Warehouse"*, *"2 items are still in transit. Cancelling puts them back at Shop location"*.
+
+No webhook topic was added: `inventory_levels/update` already fires from inside `moveInventory` for
+every movement, carrying the level's full column set and `referenceDocumentUri: "transfer:<id>"`, so
+a receiver can already tell a transfer movement from an order's. A two-line shipment queues four
+deliveries (two locations × two lines); a receipt queues one per line, because a receipt is one
+movement at one location however many columns it touches. Nothing is added to the storefront, which
+is the point of parking shipped units in `incoming`. Every mutation ends with
+`invalidate(tags.products(storeId), ...productIds.map(tags.product))` then `kickJobs()` — one exit
+for all of them, so a draft-only save expires the same tags for nothing rather than four exits that
+drift apart.
+
+Products › Inventory gained the **Incoming** column between Committed and Available.
+`listInventoryRows` had always returned the field; nothing had ever written it until now.
+
+Out of scope, and named so nobody assumes otherwise: carriers and tracking (no `trackingNumber`
+column — `referenceName` is inert merchant text), purchase orders, suppliers and landed cost,
+"from supplier" as an origin (it breaks the conservation invariant every guard here is written
+against), transfer webhook topics, Admin API endpoints, multiple or partial shipments per transfer,
+splitting and merging, editing after shipping, CSV, packing slips, attachments, tags, reserving
+stock while a transfer is pending, routing orders to incoming stock, any email at all (transfers are
+internal, so no `NotificationKind` was added), and a Transfers tab on the product page.
+
+Tests: `tests/unit/commerce/transfers.test.ts` (the whole transition table, the auto-close rule,
+outstanding arithmetic and totals), `tests/integration/transfers.test.ts` (25 cases against real
+Postgres — ship, receive with rejects, the self-closing second receipt, both unwinds, the four
+ship-time refusals, the creation guards including another store's location and variant, DRAFT-only
+editing, unwinding after the destination is deactivated, numbering, the timeline reaching the
+activity log, the picker's per-location availability, and the `inventory_levels/update` deliveries),
+and `tests/e2e/inventory-transfers.spec.ts` on a store of its own: sign up, create the store, add a
+second location through Settings › Locations, create a product with 10 units, draft 4 through the
+picker (which shows 10 at the origin, not a store-wide number), watch a read-only member lose every
+action, ship, read 6 available and 4 incoming on the Inventory page, get refused at 7 and buy 6 on
+the storefront, receive 3 and reject 1, and assert the levels and ledger as deltas through psql.
+
+**Known gap.** `setLocationActive` refuses to deactivate a location only when `committed > 0`; it
+does not look at `incoming`, so a destination with units in transit can still be switched off with
+no hint. Transfers deliberately keep working in that state (unwinding must never be blocked), so
+this is a missing warning on the Locations screen rather than a broken invariant — and that screen
+is not this area's file.
+
+### Appendix R, after review
+
+Four things the review found, and where they landed. (Appended here rather than edited into
+Appendix R above, because this file is being appended to by more than one area at a time.)
+
+**One lock, taken by all four stock movers.** Appendix R said `shipTransfer` was the third holder of
+`placeOrder`'s ordered `InventoryLevel` lock; it was also the *only* transfer path that took it.
+Receiving moved a level row per line in whatever order the receive panel had built `input.lines`,
+and both unwinds walked `transfer.lineItems` in the title order `TRANSFER_INCLUDE` sorts them into
+for the screens — so two receipts into the same destination for the same two SKUs, sent in opposite
+orders, could take the two rows the other way round and wait on each other until Postgres killed one
+with a 40P01 (`guarded()` converts only `UserError` and `AuthError`, so the staff member would have
+seen "Something went wrong. Try again." and no receipt). The statement now lives in one place,
+`lockStockRows()`, and ship, receive, complete and cancel all call it before anything moves; each
+then walks its own lines in that same `inventoryItemId` order, because `moveInventory` upserts and a
+row that does not exist yet is not a row the lock could take. `receiveTransferItems` also resolves
+every `transferLineItemId` to one of this transfer's own lines *before* the lock rather than inside
+the movement loop, which is the same guard read in one place instead of per iteration.
+
+`tests/integration/transfers.test.ts` now pins it: two shipped transfers of the same two items are
+received concurrently with their lines named in opposite orders, and both must complete with the
+destination holding two of each and no `incoming` left. Without the pre-lock that case deadlocked on
+three runs out of three, so the risk the spec named as this area's headline is now a caught bug
+rather than a reasoned one.
+
+**Editing a draft whose location was deactivated.** `/{id}/edit` loaded only active locations while
+the selects' values came off the stored transfer, so a draft whose origin or destination had been
+switched off since opened with a select the browser rendered blank — the real id still in React
+state, the line table headed "Available at this location". The edit page now loads every location
+and keeps the inactive ones that this transfer actually points at, labelled `Name (inactive)`;
+saving one is still refused by name ("Warehouse isn't active, so stock can't arrive there"), which
+is the right answer, but now after a screen that says what is wrong. `/new` is unchanged: a new
+transfer may only be drawn between two active locations.
+
+**Two tests that proved less than they read.** The e2e's read-only-member block asserted only that
+*an* `h1` existed before checking the three write controls were absent — which a redirect to
+`/store/{handle}?forbidden=1` would also satisfy, so tightening the transfer page to `write` would
+have left the block green and empty. It is now anchored to the transfer's own name and Draft badge,
+and to the transfers list still listing it, so it can only pass while a read-only member really is
+looking at the page. And an integration case named "moves nothing when everything already arrived"
+in fact shipped 2, received 1 and asserted `lost === 1`: a second copy of the case above it. It is
+renamed to what it tests, with a comment recording that `completeTransfer` can never be reached with
+nothing outstanding — `receiveTransferItems` closes the transfer itself on the last unit and an
+empty shipment is refused — so the `outstanding === 0` skip inside `unwind()` exists to keep the
+Complete dialog's wording honest, not because a caller can get there.
+
+**Five gaps in coverage**, all now integration cases: shipping stock that was spent *after* the
+draft was written (the refusal has to name what is really left, which the pre-existing "origin is
+short" case never exercised because its variant never held enough); `reopenTransfer` against the
+database — PENDING → DRAFT writes its event, moves nothing, makes the lines editable again and is
+refused from IN_TRANSIT and from DRAFT; receiving with a `transferLineItemId` belonging to another
+transfer of the same store, the cross-document guard on the one action that takes ids from the
+browser; `transferAvailability` returning the *new* origin's numbers, 0 for an item not stocked
+there, nothing for an untracked variant or another store's, and no number for this store's item at
+another store's location; and `updateTransfer` against COMPLETED and CANCELLED, whose refusals the
+DRAFT-only test had left unworded. The integration file is 30 cases now.
+
+The `setLocationActive` gap at the end of Appendix R stands as written: that file is another area's.
+
+## Appendix S — Phase 5 as built: product reviews
+
+A shopper writes a review on the product page; it lands **PENDING**; staff publish, hide, reply or
+delete it in Products › Reviews; the storefront section and the product page's `aggregateRating`
+follow. Everything rests on one sentence: **nothing a stranger types reaches the storefront before a
+staff member clicks Publish.** That, not the rate limiter and not the honeypot, is the spam control.
+The limiter and the honeypot protect the moderation queue and the `Review` table; the queue protects
+the store.
+
+### The model, and what it deliberately is not
+
+`Review` (groundwork commit, `20260917090200_product_reviews`) is one row per review: rating 1–5,
+optional title, body, the reviewer's display name and email, `PENDING | PUBLISHED | HIDDEN`, an
+optional staff reply and an optional order link. Four hand-written constraints say what Prisma's
+schema language cannot: the rating is between 1 and 5; `replyBody` and `repliedAt` are both set or
+both null; `status = 'PUBLISHED'` **is** `publishedAt IS NOT NULL`, so hiding a review clears the
+stamp; and the uniqueness index is partial on `("productId", "customerId") WHERE "customerId" IS NOT
+NULL`.
+
+That last one is the design's biggest correction, made in groundwork and built on here. The original
+design keyed uniqueness on `(productId, lower(email))` and called it a spam control. It is not one: a
+bot varies the address and the index never fires, while a stranger who types a real customer's
+address occupies that customer's slot until staff delete the row — and the refusal message answers
+"has this address reviewed this product?" for anything typed. **Uniqueness follows what is proven.**
+A signed-in customer gets one review per product, and a second attempt is a `UserError` ("You've
+already reviewed this product") rather than a P2002 escaping as a 500. Two guests typing the same
+address both get a row, both PENDING, and staff see both.
+
+Nothing is denormalized onto `Product`: the summary is one `groupBy` over published rows, so the
+average cannot drift and no reconcile job is needed. The price is that collection cards and search
+results cannot show stars — that would want aggregate columns, which is a schema decision worth
+taking on its own.
+
+### What a submission goes through
+
+`submitProductReviewAction` (`src/storefront/review-actions.ts`) is the only place on the storefront
+that writes a row for an anonymous visitor, and it runs four gates in this order:
+
+1. **The two bot checks, before any query.** `looksAutomated()` catches a filled honeypot (the
+   `website` input, hidden from sight *and* from screen readers, never autofilled) and a submission
+   posted faster than `MIN_DWELL_MS` (1.5s) after the form mounted. Either one gets the same cheerful
+   "Thanks — your review appears once the store has approved it." a real submission gets, and writes
+   nothing: telling a bot which check caught it is telling it how to pass next time. They run first
+   because they cost no query, so a script cannot make us spend the database on it. Both are weak by
+   construction — a bot that renders the page and skips a hidden input passes both — and what it
+   earns is a row in a queue nobody publishes.
+2. **Two rate-limit windows**, 5 a minute per hashed address and 60 a minute per store, through
+   `anonKeyFromHeaders(headers, "reviews:{storeId}")` and `consume()`. Deliberately **not** the API's
+   `anon:` key: `/api/storefront/search` spends that at 600 a minute, so sharing it would let a
+   shopper's typing eat the review budget or the reverse. Be honest about the ceiling: `anonKey`
+   returns `"unknown"` for everyone unless `VERCEL` or `TRUSTED_PROXY_HEADERS` is set, so on a laptop
+   and on any un-proxied deployment one noisy submitter spends the window for every visitor.
+3. **The published product template must carry an enabled `product-reviews` section.** A store that
+   does not show reviews does not collect them. This is also the honest answer to what the theme
+   editor's preview does: the preview renders the *draft* on the platform host, so a form drawn from
+   an unpublished draft is refused here; once the section is published, a submission from the preview
+   is an ordinary guest review, exactly like one from the live store.
+4. **The reviewer is whoever the session says.** `getStorefrontCustomer(storeId)` resolves the
+   store's `Customer` row, and only on the store's own host — on the platform host and in `/s/{handle}`
+   path mode it returns null, which is the right boundary. Nothing the form posts can make a review
+   verified.
+
+Then `submitReview()` refuses a product that is not ACTIVE-and-published in this store, derives
+`verifiedPurchase`, inserts PENDING, writes the PRODUCT event and enqueues the staff email **inside
+the same transaction as the row**, so a review that exists always has its notification armed and one
+that rolled back never does. The action calls `kickJobs()` after the commit, so the email goes out
+with the request rather than at the next cron tick.
+
+### Verified purchase
+
+`verifiedPurchaseOrderId(tx, storeId, productId, customerId)` takes a customer id the *session*
+resolved and looks for a `LineItem` for that product on an order of theirs that is not cancelled and
+whose `financialStatus` is not `PENDING` or `VOIDED`. The design left "should it require a paid
+order?" open; it does now. `PENDING` is an unpaid manual or cash-on-delivery order, so without that
+term anyone could place a COD order they never pay for and earn a badge saying they bought the thing.
+`AUTHORIZED` upward counts, refunded included: the purchase happened, and returning something is a
+fair thing to review. The `Order.id` is stored so the admin row can name it.
+
+Expect the badge to be rarer than a merchant assumes: it needs customer accounts on, a code login on
+the store's own host, and an order. A guest who types a buyer's address gets a review, never a badge.
+
+### The storefront and the JSON-LD gate
+
+The `product-reviews` theme section (`src/storefront/sections/review-sections.tsx`) renders the
+summary (average to one decimal, star row, count, optional 5→1 bars), the most recent published
+reviews with the store's reply, and the form. Its settings are heading, `reviews_to_show` (3–20,
+default 5), `show_breakdown` and `show_form`. Both reads go through
+`src/server/storefront/reviews.ts`: `"use cache"` + `cacheLife("hours")` +
+`cacheTag(tags.reviews(storeId), tags.productReviews(productId))`, so the section is as static as the
+rest of the product page and moderating a review is what expires it. Nothing in the section touches
+`cookies()` or `headers()` — which is also why a signed-in visitor's name is not pre-filled.
+
+The product page gains `aggregateRating` **only** when the published PRODUCT template really contains
+an enabled reviews section *and* something is published in it. A rating Google is told about is a
+rating the page shows. Both reads it needs are cached and tagged, so the page stays exactly as static
+as it was.
+
+`DEFAULT_TEMPLATES.PRODUCT` now carries the section, so every store created from here on has it. Be
+precise about what that changes: `loadPublishedTheme` only falls back to the defaults for a template
+it has **no stored row for**, and `installDefaultTheme` writes a row for every template at store
+creation — so existing databases are untouched and an older store's merchant adds the section in the
+theme editor. A fresh `pnpm db:reset`, on the other hand, gives the seeded demo store a public review
+form on its product pages; the storefront specs that visit demo product pages (phase1-catalog,
+checkout-flows, checkout-manual, gift-cards-admin, orders-drafts, exclusive-customer-accounts,
+settings-markets) are the ones to re-run after a reset.
+
+### The admin
+
+Products › Reviews is a read-gated list (`products: ["read"]`) with write-gated actions, which is the
+precedent the Phase 5 review commit set: a list page gates on read, and each of Publish, Hide, Reply
+and Delete re-checks `products: ["write"]` on the server, whatever the page chose to draw. A member
+with read alone sees the reviews and no buttons. Tabs (All / Pending / Published / Hidden with their
+counts), search and the `?product=` filter are plain links and a GET form; only the four row actions
+ship JavaScript. Pending is the default tab when anything is waiting, because that is the only state
+that needs a person. There is no review detail route — the row *is* the detail — and there is
+deliberately no way to edit what a customer wrote: staff publish, hide, reply and delete.
+
+Each write appends a PRODUCT `Event` (`review_published`, `review_hidden`, `review_replied`,
+`review_deleted`) attributed to the staff member, and `subjectType: "PRODUCT"` with
+`subjectId: productId` already routes to `/products/{id}`, so `activity-subjects.ts` needed nothing.
+
+### The staff email
+
+`STAFF_NEW_REVIEW` is wired the way `ORDER_EDITED` was: a `NotificationInfo` in `catalog.ts` (group
+"staff", `sent: true`, control "toggle", `product_title` and `review_rating` placeholders), the kind
+in `SENDABLE_KINDS` — which is what gives it an editor at
+`/settings/notifications/staff-new-review` and gets its placeholders validated by `draftErrors()` for
+free — a `prepare()` case, a sample for the preview and test send, and `StaffNewReviewEmail` in
+`src/emails/templates.tsx`. It goes to `readCheckoutSettings(...).staffNotificationEmails`, falling
+back to the store's own address exactly as `STAFF_NEW_ORDER` does. No `timelineLabel`: a review is
+not about an order, so there is no order timeline to write to.
+
+### Known gaps, said out loud
+
+- **The submission event shows as a System event.** It is written with `attributeToApp: true` and
+  `appTitle: "Online Store"`, which is where the schema keeps "an app did this" — but
+  `listActivity()` selects only `userId` and maps a null one to the system bucket, so the activity
+  log says "System" until that query and its row renderer learn the two columns. `activity.ts` is not
+  this area's file; the data is right and the label is pending.
+- **One email per stored review.** A burst of spam that gets past the limiter is a burst of email.
+  Settings › Notifications can turn `STAFF_NEW_REVIEW` off, and that is the only control; digesting
+  and throttling are not built.
+- **`Review.email` is personal data with no retention rule.** It is stored in full, shown only in the
+  admin, and deleting the review is the only way to remove it. Deleting a customer sets
+  `Review.customerId` to null and leaves the row, with its email, in place.
+- **A customer cannot revise their own review.** One per product is enforced in the database; the
+  escape is staff deleting the old row. Editing your own review, and a "my reviews" area, are not
+  built.
+- **Publishing expires the whole store's review tag** as well as the product's, so a store that
+  publishes constantly re-renders more than the one page that changed.
+- **Template suffixes are not covered by the JSON-LD gate.** `loadPublishedTheme` reads only suffix
+  `""` templates, so a product on a suffixed template is judged by the default template's sections.
+- **Deleting a review is irreversible** behind one confirm dialog — the same trade the API's DELETE
+  endpoints made.
+
+### Out of scope
+
+Photos and video on a review and any upload path; review-request emails after a purchase (the one
+honest way to verify a guest buyer, via a signed per-order-line token); imports and exports from
+other review apps; helpful votes, sorting and filtering by rating, and paging past
+`reviews_to_show`; stars on product cards, in collections and in search (it would want denormalized
+aggregates); automatic publishing, profanity or AI moderation, block lists; webhook topics and
+Admin/Storefront API endpoints for reviews; per-variant reviews and review metafields; CAPTCHA or any
+third-party bot service.
+
+### Tests
+
+`tests/unit/commerce/reviews.test.ts` covers the arithmetic (`averageRating` rounding and the
+count-0 → null case, `ratingBreakdown` percentages that always total 100 with the leftover point
+going to the largest share, `starFill` on halves), both bot checks including the `MIN_DWELL_MS`
+boundary and a missing dwell time, the theme gate (absent, present, disabled, not in `order`), and
+every branch of the schemas. `tests/integration/reviews.test.ts` runs against real Postgres: a
+submission lands PENDING and is invisible to `publishedReviewsFor`/`reviewSummaryFor`; the event is
+`attributeToApp` with `appTitle: "Online Store"`; the `SEND_EMAIL` job is armed with its uniqueKey
+inside the transaction, and a refused submission queues nothing; another store's product, a DRAFT
+product and an unpublished one are all refused; a second review from the same customer is a
+`UserError` while two guests sharing a typed address both get a row; `verifiedPurchase` follows a paid
+order and not a cancelled, unpaid or wrong-product one; publish/hide move the summary and the CHECK
+on `publishedAt` holds; reply sets and clears both columns; the list's tabs, counts, search, product
+filter and paging stay inside one store; and the queue actually renders and delivers the staff email
+to `.data/mail`. `tests/e2e/product-reviews.spec.ts` walks the done-when on the demo store — add the
+section in the theme editor, a honeypot submission that stores nothing, a real one that says it is
+waiting while the page and its JSON-LD stay unchanged, Publish, the review and `aggregateRating`
+appearing together, a reply, Hide taking both away, the staff email in `.data/mail` — and puts the
+demo store's product template back through the editor at the end.
+
+### Appendix S, after review
+
+The review pass found one thing that would have made the e2e spec unrunnable and one that made it a
+bad neighbour, and both had the same root: the spec was written against the shared demo store.
+
+**The spec now runs against a store of its own** (`tests/e2e/product-reviews.spec.ts`), signed up and
+created through the UI like `domains-admin.spec.ts`, with one product created in the admin. This is
+what the design asked for in the first place, and it is free now that `DEFAULT_TEMPLATES.PRODUCT`
+carries the section: a store created today already draws reviews, so no theme has to be edited and
+nothing has to be put back.
+
+Two failures go away with it. The first was a trap the old spec could not climb out of: its `afterAll`
+restored the demo store with raw SQL — templates, `Review` rows, `Event` rows — and raw SQL runs no
+`invalidate()`. Both storefront reads are `cacheLife("hours")`, so a run that failed after publishing
+left the shared demo product page advertising an `aggregateRating` for a review that no longer
+existed, and the spec's own opening assertion ("the page advertises no rating") then failed for an
+hour — the only way out was an app-side write. The second was that the old spec and
+`theme-editor.spec.ts` both mutated the demo store's MAIN theme and both nulled `draftJson` for every
+template of it, and `workers: 2` will happily run them at once; a comment cannot keep two workers
+apart. Verified: the two files now pass together in one run at `--workers=2`, and after a run the
+demo store's PRODUCT template is still `["main", "recommendations"]` with no `Review` rows anywhere.
+A failed run leaves at most one throwaway store, which the next run neither sees nor shares a cache
+with.
+
+The spec gained two assertions while it was being rewritten: the published page carries the review
+and **never the address the reviewer typed**, and unticking "Let visitors write a review" in the theme
+editor takes the form off the page while the section keeps showing what is published.
+
+**The form gate is now the form, not the section.** `templateShowsReviews()` still answers "does this
+page show ratings?" — which is what the JSON-LD gate needs — and a new `templateTakesReviews()`
+answers "does this page offer the form?", which is what `submitProductReviewAction` needs: the same
+enabled-section test plus the section's own `show_form` setting. A crafted call can now reach no
+further than the page a visitor is shown. The action also refuses a store that is still behind its
+password curtain (`isLocked`), which `resolveStorefront` enforces for every storefront page and which
+this action, the one storefront write that does not go through it, was skipping — worth having now
+that every new store ships with the section published on day one, including one that has never
+launched. A visitor who typed the password carries the unlock cookie and is unaffected.
+
+**Correction to a known gap.** The first version of this appendix said existing databases are
+untouched and named the specs to re-run "after a `pnpm db:reset`". The first half is right — a stored
+template is never rewritten — but the boundary was wrong: `installDefaultTheme` runs on **every store
+creation**, so every store created from now on carries the section, including the ones the e2e suite
+creates during a run. Of those, only `settings-markets.spec.ts` renders its own store's product page;
+it passes. A `db:reset` is what extends the change to the seeded demo store, and that is when the
+specs named in Appendix S are worth re-running.
+
+**Smaller things.** `getReviewForEmail()` is gone: nothing called it (the `STAFF_NEW_REVIEW`
+`prepare()` case does its own query), and it was the one function in the module that took no
+`storeId`, contradicting the module's own docblock. And the storefront star row no longer emits a
+`<linearGradient id="star-half">` per star — a page with several half-rated reviews repeated the same
+id, which `url(#…)` resolves to whichever came first. The gradient is defined once per section, and
+both it and the section's heading id are keyed to the section instance, so two reviews sections on
+one page name four different ids. It paints with `var(--sf-accent)` rather than `currentColor`,
+because it is now defined outside the star that uses it.
+
+**Coverage added**, in the words of what it pins: a published review's shape carries no `email` and
+the address appears nowhere in it, while the admin row still shows it; a moderate/delete batch mixing
+this store's ids with another store's touches only this store's and reports a count of what changed,
+never of what was asked for; and `templateTakesReviews` across absent, disabled, unticked and
+never-stored settings.
+
+**Still not tested, deliberately.** `submitProductReviewAction` itself has no test of its own: its
+two `consume()` windows and its `NOT_COLLECTING` refusal want a Next request scope (`headers()`,
+`cookies()`), which is a test harness this repo does not have — the gate's logic is unit-tested and
+its effect is now visible in the e2e (no form drawn), but a crafted POST is not exercised. Nor is
+there a test that the four admin actions refuse a member with `products:read` and not `write`;
+`staff-permissions.spec.ts` is the precedent and the shape of that test is known, it is simply
+another store, another invite and another minute of e2e for a `requireStore` call that reads exactly
+like its three neighbours. Both are listed here rather than left to be rediscovered.

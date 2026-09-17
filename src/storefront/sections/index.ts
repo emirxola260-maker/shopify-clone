@@ -1,6 +1,7 @@
 import { layoutSections } from "./layout-sections";
 import { homeSections } from "./home-sections";
 import { productSections } from "./product-sections";
+import { reviewSections } from "./review-sections";
 import { collectionSections } from "./collection-sections";
 import { miscSections } from "./misc-sections";
 import { contentSections } from "./content-sections";
@@ -12,6 +13,7 @@ export const SECTIONS: Record<string, SectionDefinition> = {
   ...layoutSections,
   ...homeSections,
   ...productSections,
+  ...reviewSections,
   ...collectionSections,
   ...miscSections,
   ...contentSections,

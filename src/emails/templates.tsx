@@ -220,3 +220,46 @@ export function CustomerLoginCodeEmail({ storeName, storeUrl, code, minutes, int
     </EmailLayout>
   );
 }
+
+/**
+ * A shopper wrote a review and it is waiting for a decision. Staff-facing, like StaffNewOrderEmail:
+ * it says what was written and links to the moderation queue, because nothing in it is public yet.
+ */
+export function StaffNewReviewEmail({
+  storeName,
+  storeUrl,
+  productTitle,
+  rating,
+  title,
+  body,
+  authorName,
+  verifiedPurchase,
+  adminUrl,
+  intro,
+}: WithIntro & {
+  storeName: string;
+  storeUrl: string;
+  productTitle: string;
+  rating: number;
+  title: string | null;
+  body: string;
+  authorName: string;
+  verifiedPurchase: boolean;
+  adminUrl: string;
+}) {
+  const stars = `${"★".repeat(Math.max(0, Math.min(5, rating)))}${"☆".repeat(Math.max(0, 5 - rating))}`;
+  return (
+    <EmailLayout preview={`New ${rating}-star review of ${productTitle}`} storeName={storeName} storeUrl={storeUrl}>
+      <Intro text={intro} />
+      <Title>New review of {productTitle}</Title>
+      <Paragraph>
+        {authorName} left {rating} out of 5 stars {stars}
+        {verifiedPurchase ? " — a verified purchase." : "."}
+      </Paragraph>
+      {title && <Paragraph>{title}</Paragraph>}
+      <Text style={{ backgroundColor: "#f6f6f7", borderRadius: 6, fontSize: 14, padding: 12, whiteSpace: "pre-line" }}>{body}</Text>
+      <Paragraph>It stays hidden from your storefront until you publish it.</Paragraph>
+      <Cta href={adminUrl}>Moderate reviews</Cta>
+    </EmailLayout>
+  );
+}
