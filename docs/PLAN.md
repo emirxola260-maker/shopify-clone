@@ -2950,7 +2950,8 @@ of the eight places stock moves.
 
 `lockStockRows` and its `byInventoryItemId` sort now live beside `moveInventory` in
 `src/server/modules/inventory/index.ts`, exported, and all five older movers take the lock before
-their first movement. Each of them also collects its movements while it walks its own rows and
+their first movement; `placeOrder` and `orders/edit.ts` call the same helper instead of their inline
+copies, so the statement exists exactly once. Each of them also collects its movements while it walks its own rows and
 applies them afterwards in `inventoryItemId` order, so the *other* half of the rule holds too — the
 lock cannot take a level row that does not exist yet, and `moveInventory` upserts, so the walk has to
 be sorted as well as guarded. Collecting rather than reordering the loops is deliberate: the order
