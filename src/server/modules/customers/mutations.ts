@@ -216,8 +216,21 @@ export async function updateCustomer(storeId: string, customerId: string, patch:
   return result;
 }
 
+/**
+ * Where a consent change came from, when it was not a staff member on the customer's own screen.
+ * It changes the timeline message and the Event arguments and nothing else — the lock, the refusal
+ * to subscribe a customer with no email and the customers/update emit are the same whoever asks.
+ */
+export type MarketingConsentOrigin = { campaignId: string; campaignTitle: string };
+
 /** Set the email marketing consent (state + opt-in level); the consent date moves to now on every change. */
-export async function updateMarketingConsent(storeId: string, customerId: string, input: MarketingConsentInput, userId: string | null): Promise<{ changed: boolean }> {
+export async function updateMarketingConsent(
+  storeId: string,
+  customerId: string,
+  input: MarketingConsentInput,
+  userId: string | null,
+  origin?: MarketingConsentOrigin,
+): Promise<{ changed: boolean }> {
   let queued = 0;
   const result = await db.$transaction(async (tx) => {
     await lockCustomer(tx, storeId, customerId);
@@ -231,9 +244,11 @@ export async function updateMarketingConsent(storeId: string, customerId: string
       cur.emailMarketingState === input.state
         ? `Email marketing opt-in level changed from ${OPT_IN_LEVEL_LABELS[cur.emailMarketingOptInLevel]} to ${OPT_IN_LEVEL_LABELS[input.optInLevel]}`
         : `Email marketing status changed from ${consentLabel(cur.emailMarketingState, cur.emailMarketingOptInLevel)} to ${consentLabel(input.state, input.optInLevel)}`;
-    await logCustomerEvent(tx, storeId, customerId, "email_marketing_consent", message, {
+    // the reader clicked a link in one particular email: say which, so the timeline explains itself
+    const note = origin ? `${message}, from a link in the campaign “${origin.campaignTitle}”` : message;
+    await logCustomerEvent(tx, storeId, customerId, "email_marketing_consent", note, {
       userId,
-      arguments: { from: { state: cur.emailMarketingState, optInLevel: cur.emailMarketingOptInLevel }, to: input },
+      arguments: { from: { state: cur.emailMarketingState, optInLevel: cur.emailMarketingOptInLevel }, to: input, ...(origin ? { campaignId: origin.campaignId } : {}) },
     });
     queued = await emitWebhook(tx, storeId, "CUSTOMERS_UPDATE", () => customerPayload(tx, storeId, customerId));
     return { changed: true };

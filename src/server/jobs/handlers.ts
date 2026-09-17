@@ -4,6 +4,7 @@ import { sendNotification, type EmailJobPayload } from "@/server/modules/notific
 import { recomputeSmartCollection } from "@/server/modules/collections";
 import { issueGiftCardsForOrder } from "@/server/modules/gift-cards/issue";
 import { deliverWebhook } from "@/server/modules/webhooks/deliver";
+import { runCampaignBatch } from "@/server/modules/campaigns/send";
 
 /** Wire every job type to its handler. Imported once by whatever runs the queue. */
 let registered = false;
@@ -24,5 +25,10 @@ export function registerAllJobHandlers() {
   // was the last try before marking the delivery failed
   registerJobHandler("WEBHOOK_DELIVERY", async (job) => {
     await deliverWebhook(job);
+  });
+  // the whole row again: the batch has to know whether this was its last attempt, so a campaign
+  // that can never finish ends terminally instead of staying SENDING behind a FAILED job
+  registerJobHandler("CAMPAIGN_SEND", async (job) => {
+    await runCampaignBatch(job);
   });
 }

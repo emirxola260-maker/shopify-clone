@@ -6,10 +6,17 @@ import { tags } from "@/server/cache";
 import { loadPublishedTheme } from "@/server/modules/theme";
 import { resolveMenu } from "@/server/modules/menus";
 
-/** Products a shopper may see. */
-const visible = { status: "ACTIVE", publishedAt: { not: null } } satisfies Prisma.ProductWhereInput;
+/**
+ * Products a shopper may see.
+ *
+ * `visible`, `cardInclude` and `toCard` are exported for one reason: a campaign's featured-product
+ * block is built by a *job*, and every read in this file is "use cache" + cacheLife(), which throws
+ * outside a Next request. Exporting the three pieces keeps one definition of "a published product"
+ * and one shape of product card, instead of a second copy drifting in the campaigns module.
+ */
+export const visible = { status: "ACTIVE", publishedAt: { not: null } } satisfies Prisma.ProductWhereInput;
 
-const cardInclude = {
+export const cardInclude = {
   media: { orderBy: { position: "asc" }, take: 2, include: { mediaFile: { select: { url: true, alt: true, width: true, height: true } } } },
   variants: {
     orderBy: { position: "asc" },
@@ -49,7 +56,7 @@ export function variantAvailable(v: VariantStock) {
   return v.inventoryItem.inventoryLevels.reduce((s, l) => s + l.available, 0) > 0;
 }
 
-function toCard(p: CardRow): ProductCard {
+export function toCard(p: CardRow): ProductCard {
   const cheapest = [...p.variants].sort((a, b) => a.price - b.price)[0];
   const prices = new Set(p.variants.map((v) => v.price));
   const img = (i: number) => (p.media[i] ? { url: p.media[i].mediaFile.url, alt: p.media[i].alt ?? p.media[i].mediaFile.alt } : null);

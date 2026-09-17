@@ -271,7 +271,8 @@ describe("issuing a token", () => {
   });
 
   it("writes an activity row the log can point at Settings › Apps and API", async () => {
-    const before = new Date();
+    // a second of slack: the database stamps createdAt with its own clock, which can trail this one
+    const before = new Date(Date.now() - 1000);
     const { row } = await issueToken(storeA(), { name: `Evented ${run}`, kind: "ADMIN", scopes: ["orders:read"], expiresOn: null }, ownerA);
     await rotateToken(storeA(), row.id, ownerA);
     const events = await db.event.findMany({ where: { storeId: storeA(), subjectType: "STORE", createdAt: { gte: before } }, orderBy: { createdAt: "asc" } });

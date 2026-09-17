@@ -3,9 +3,10 @@
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useId, useRef, useState, useTransition } from "react";
-import { Mail, RefreshCw } from "lucide-react";
+import { Mail } from "lucide-react";
 import { toast } from "sonner";
 import { AdminPage, Card } from "@/components/admin/page";
+import { EmailPreview } from "@/components/admin/email-preview";
 import { Field, StatusBadge } from "@/components/admin/fields";
 import { SaveBar } from "@/components/admin/save-bar";
 import { Button } from "@/components/ui/button";
@@ -235,30 +236,7 @@ export function NotificationEditor({ handle, slug, info, initial, canWrite }: { 
             </Card>
           </div>
 
-          <Card
-            title="Preview"
-            className="min-w-0 self-start"
-            actions={
-              <Button type="button" variant="ghost" size="sm" disabled={loadingPreview} onClick={() => loadPreview(form)}>
-                <RefreshCw className={loadingPreview ? "size-4 animate-spin" : "size-4"} aria-hidden /> Refresh
-              </Button>
-            }
-          >
-            {previewError ? (
-              <p className="text-[13px] text-[var(--p-critical)]">{previewError}</p>
-            ) : preview ? (
-              <div className="space-y-2">
-                <p className="text-[13px]">
-                  <span className="text-[var(--p-text-subdued)]">Subject: </span>
-                  {preview.subject}
-                </p>
-                <p className="text-xs text-[var(--p-text-subdued)]">To {preview.to} · sample data</p>
-                <iframe title={`${info.title} preview`} sandbox="" srcDoc={preview.html} className="h-[560px] w-full rounded-lg border border-[var(--p-border)] bg-white" />
-              </div>
-            ) : (
-              <p className="text-[13px] text-[var(--p-text-subdued)]">Loading the preview…</p>
-            )}
-          </Card>
+          <EmailPreview label={info.title} className="min-w-0 self-start" preview={preview} error={previewError} loading={loadingPreview} onRefresh={() => loadPreview(form)} />
         </div>
       </AdminPage>
     </>

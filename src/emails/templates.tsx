@@ -1,5 +1,5 @@
-import { Text } from "react-email";
-import { AddressBlock, Cta, DeliveryBlock, EmailLayout, Intro, LineItems, Paragraph, Title, Totals, money, type EmailOrder } from "./components";
+import { Link, Section, Text } from "react-email";
+import { AddressBlock, Cta, DeliveryBlock, EmailLayout, Intro, LineItems, Paragraph, ProductBlock, ProductGrid, Title, Totals, money, type EmailOrder, type EmailProductCard } from "./components";
 
 /** Every template takes the store's optional intro message (Settings › Notifications), shown above its own content. */
 type WithIntro = { intro?: string | null };
@@ -260,6 +260,68 @@ export function StaffNewReviewEmail({
       <Text style={{ backgroundColor: "#f6f6f7", borderRadius: 6, fontSize: 14, padding: 12, whiteSpace: "pre-line" }}>{body}</Text>
       <Paragraph>It stays hidden from your storefront until you publish it.</Paragraph>
       <Cta href={adminUrl}>Moderate reviews</Cta>
+    </EmailLayout>
+  );
+}
+
+/** What a campaign features under its body: nothing, one product, or one collection. */
+export type CampaignBlockView =
+  | { kind: "PRODUCT"; product: EmailProductCard }
+  | { kind: "COLLECTION"; title: string; url: string; products: EmailProductCard[] };
+
+/**
+ * A marketing campaign, the one email of this store nobody asked for individually.
+ *
+ * Two things set it apart from every template above. Its body is the merchant's own HTML, written
+ * in the same editor as Pages and sanitized by the same `sanitizeRichText` before it was stored, so
+ * it is injected rather than composed — the security model is the storefront's, unchanged. And its
+ * footer replaces the "reply to this email" line with an unsubscribe link and the store's postal
+ * address, because a bulk send has to carry a way out; the same URL travels in a List-Unsubscribe
+ * header so a mail client can offer it in its own chrome.
+ */
+export function CampaignEmail({
+  storeName,
+  storeUrl,
+  preheader,
+  bodyHtml,
+  block,
+  unsubscribeUrl,
+  postalAddress,
+  intro,
+}: WithIntro & {
+  storeName: string;
+  storeUrl: string;
+  preheader: string;
+  bodyHtml: string;
+  block: CampaignBlockView | null;
+  unsubscribeUrl: string;
+  postalAddress: string[] | null;
+}) {
+  return (
+    <EmailLayout
+      preview={preheader}
+      storeName={storeName}
+      storeUrl={storeUrl}
+      footer={
+        <>
+          <Text style={{ color: "#6b6b6b", fontSize: 12, lineHeight: "18px", margin: "0 0 8px" }}>
+            You are receiving this because you subscribed to email from {storeName}.{" "}
+            <Link href={unsubscribeUrl} data-campaign-unsubscribe="">
+              Unsubscribe
+            </Link>
+            .
+          </Text>
+          {postalAddress?.length ? <Text style={{ color: "#6b6b6b", fontSize: 12, lineHeight: "18px", margin: 0 }}>{postalAddress.join(", ")}</Text> : null}
+        </>
+      }
+    >
+      <Intro text={intro} />
+      {/* the merchant's own markup, sanitized when it was saved — the same HTML their pages render */}
+      <Section style={{ margin: "20px 0 4px" }}>
+        <div style={{ color: "#303030", fontSize: 15, lineHeight: "23px" }} dangerouslySetInnerHTML={{ __html: bodyHtml }} />
+      </Section>
+      {block?.kind === "PRODUCT" && <ProductBlock product={block.product} />}
+      {block?.kind === "COLLECTION" && <ProductGrid heading={block.title} url={block.url} products={block.products} />}
     </EmailLayout>
   );
 }

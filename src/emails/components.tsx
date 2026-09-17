@@ -214,3 +214,78 @@ export function AddressBlock({ title, lines }: { title: string; lines: string[] 
     </Section>
   );
 }
+
+/**
+ * One product or one collection, featured under a campaign's body.
+ *
+ * Money arrives already formatted: the block is built by a job that knows the store's currency, and
+ * an email template is the wrong place to decide how a price is written.
+ */
+export type EmailProductCard = { title: string; url: string; imageUrl: string | null; price: string; compareAtPrice: string | null };
+
+export function ProductBlock({ product, cta = "View product" }: { product: EmailProductCard; cta?: string }) {
+  return (
+    <Section style={{ border: "1px solid #e6e6e6", borderRadius: 8, margin: "20px 0", padding: 16 }} data-campaign-block="product">
+      <Row>
+        {product.imageUrl ? (
+          <Column style={{ width: 96, verticalAlign: "top" }}>
+            <Link href={product.url}>
+              <Img src={product.imageUrl} width={80} height={80} alt="" style={{ borderRadius: 6, objectFit: "cover" }} />
+            </Link>
+          </Column>
+        ) : null}
+        <Column style={{ verticalAlign: "top" }}>
+          <Text style={{ fontSize: 16, fontWeight: 700, margin: "0 0 4px" }}>
+            <Link href={product.url} style={{ color: "#111111", textDecoration: "none" }}>
+              {product.title}
+            </Link>
+          </Text>
+          <Text style={{ fontSize: 14, margin: 0 }}>
+            {product.compareAtPrice ? <span style={{ color: "#6b6b6b", marginRight: 6, textDecoration: "line-through" }}>{product.compareAtPrice}</span> : null}
+            {product.price}
+          </Text>
+          <Text style={{ margin: "12px 0 0" }}>
+            <Link href={product.url} style={{ ...styles.button, display: "inline-block" }}>
+              {cta}
+            </Link>
+          </Text>
+        </Column>
+      </Row>
+    </Section>
+  );
+}
+
+/** A collection: its name, a few of the products in it, and one link to the rest. */
+export function ProductGrid({ heading, url, products, cta = "Shop the collection" }: { heading: string; url: string; products: EmailProductCard[]; cta?: string }) {
+  return (
+    <Section style={{ border: "1px solid #e6e6e6", borderRadius: 8, margin: "20px 0", padding: 16 }} data-campaign-block="collection">
+      <Text style={{ fontSize: 16, fontWeight: 700, margin: "0 0 12px" }}>
+        <Link href={url} style={{ color: "#111111", textDecoration: "none" }}>
+          {heading}
+        </Link>
+      </Text>
+      {products.map((p) => (
+        <Row key={p.url} style={{ marginBottom: 10 }}>
+          {p.imageUrl ? (
+            <Column style={{ width: 64, verticalAlign: "top" }}>
+              <Img src={p.imageUrl} width={56} height={56} alt="" style={{ borderRadius: 6, objectFit: "cover" }} />
+            </Column>
+          ) : null}
+          <Column style={{ verticalAlign: "top" }}>
+            <Text style={{ fontSize: 14, margin: 0 }}>
+              <Link href={p.url} style={{ color: "#111111", textDecoration: "none" }}>
+                {p.title}
+              </Link>
+            </Text>
+            <Text style={{ color: "#6b6b6b", fontSize: 13, margin: 0 }}>{p.price}</Text>
+          </Column>
+        </Row>
+      ))}
+      <Text style={{ margin: "12px 0 0" }}>
+        <Link href={url} style={{ ...styles.button, display: "inline-block" }}>
+          {cta}
+        </Link>
+      </Text>
+    </Section>
+  );
+}

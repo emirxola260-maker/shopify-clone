@@ -150,7 +150,7 @@ Theme editor with live preview: add/remove/reorder sections and blocks per templ
 
 ### Phase 5 — Platform tail
 Markets (multi-currency pricing per market, country routing), Admin API + Storefront API with per-store access tokens, outgoing webhooks (HMAC-signed, retried), order editing, returns, inventory transfers, product reviews, basic email campaigns, optional Stripe-based subscriptions. Each item is its own small spec when reached.
-**Built:** the first five — webhooks (Appendix M), the Admin and Storefront APIs (N), markets (O), returns (P) and order editing (Q). **Not built:** inventory transfers, product reviews, basic email campaigns and Stripe-based subscriptions; none of them has a model, a module or a migration, and nothing later depends on one. They stay on this list rather than moving to Appendix I, because they are still wanted.
+**Built:** the first five — webhooks (Appendix M), the Admin and Storefront APIs (N), markets (O), returns (P) and order editing (Q). Then, in a second pass, inventory transfers (Appendix R), product reviews (S) and basic email campaigns (T). **Not built:** Stripe-based subscriptions — deferred until real Stripe test keys exist, because without them the area reduces to an unpaid-order scheduler and a test suite that asserts our own assumptions about Stripe back to us; the design is kept with the other Phase 5 specs and nothing later depends on it. It stays on this list rather than moving to Appendix I, because it is still wanted.
 **Done when:** a merchant can register a webhook endpoint and watch signed deliveries arrive and retry, read and write the store over both HTTP APIs with a scoped token, sell the same catalogue at a market's own prices, take items back through a return that restocks and refunds, and add or remove items on a placed order with the money on both sides landing to the cent.
 
 ## Phase 0 in detail
@@ -2731,7 +2731,7 @@ What the three share landed first, in one commit:
 - **Email signatures first**, so both areas write against the final shape: `EmailLayout` gains an optional `footer` node (every existing caller keeps today's reply-to line, which is the wrong sentence under bulk mail), and `SendEmailInput` gains optional `headers`, forwarded to Resend and nodemailer and written into `.data/mail/*.json` so an e2e can assert `List-Unsubscribe`. An existing caller's mail file is unchanged, because an absent `headers` is absent from the JSON.
 - **Gating precedent, settled once** (what the Phase 5 review commit did for the return screens): a list page gates on `read`; a screen whose every action is a write gates on `write`; a per-area `_lib/access.ts` returning `{ canWrite }` appears only where one page mixes both and the UI must hide what a member cannot do. Transfers and reviews each waffled between a read-gated page and a write-only action set — pick one per screen and make the e2e assert what the mechanism actually does.
 - **Permission vocabulary**: nothing is added to `src/server/permissions.ts` (the standing Phase 5 rule). Transfers and reviews ride on `products`, campaigns on `customers` — **which means anyone who can edit customers can mail all of them**. A dedicated `marketing` statement is deferred because every existing custom `OrganizationRole` row would lack it and would have to be migrated; it is said here rather than discovered later.
-- **Appendix letters are reserved in build order**: R inventory transfers, S product reviews, T email campaigns. Each area writes its appendix to **its own file** — `docs/appendix-R.md`, `docs/appendix-S.md`, `docs/appendix-T.md` — and the lead splices them into the end of this file in letter order at the end of the wave. Assigning letters stops two builders picking the same one; it does not stop two of them appending to the end of one file at the same moment and clobbering each other, and transfers and reviews run in parallel. The Phase 5 roadmap line ("**Not built:** inventory transfers, product reviews, basic email campaigns and Stripe-based subscriptions") is edited **once, at the end of the wave**, leaving subscriptions named as not built with the keys reason. No Appendix I line needs striking: none of these three is on its left-out list (only "selling plans" is, which belongs to the deferred area).
+- **Appendix letters are reserved in build order**: R inventory transfers, S product reviews, T email campaigns. In practice each area appended its appendix to the end of this file (re-reading the tail first, appending only), and the lead moved each "after review" addendum under its own appendix afterwards — which is how M–Q were handled too. The Phase 5 roadmap line ("**Not built:** inventory transfers, product reviews, basic email campaigns and Stripe-based subscriptions") is edited **once, at the end of the wave**, leaving subscriptions named as not built with the keys reason. No Appendix I line needs striking: none of these three is on its left-out list (only "selling plans" is, which belongs to the deferred area).
 - **Build order**: transfers and reviews in parallel (file-disjoint after this groundwork), then campaigns alone and last — it is the first real user of the claim-first job pattern, and the only one that writes customer consent, where a mistake reaches a person's inbox rather than a screen.
 
 Three known gaps are written down here instead of being papered over:
@@ -3185,3 +3185,301 @@ there a test that the four admin actions refuse a member with `products:read` an
 `staff-permissions.spec.ts` is the precedent and the shape of that test is known, it is simply
 another store, another invite and another minute of e2e for a `requireStore` call that reads exactly
 like its three neighbours. Both are listed here rather than left to be rediscovered.
+
+## Appendix T — Phase 5 as built: email campaigns
+
+A merchant writes one email in Marketing › Campaigns, previews it, mails a test to themselves, and
+sends it or schedules it. Every customer whose `emailMarketingState` is `SUBSCRIBED` receives one
+copy, nobody else receives any, and every copy carries a link that turns their consent off with no
+login. Everything rests on one sentence: **the consent filter is ANDed last and unconditionally.**
+
+```
+{ emailMarketingState: "SUBSCRIBED", email: { not: null } }
+```
+
+A segment is a query a merchant wrote and can say anything, including things that would widen the
+audience. Putting consent outside it means no segment, however written, can ever reach somebody who
+did not subscribe. `PENDING` is deliberately never mailed, even though `acceptsEmailMarketing()` in
+the customer-accounts module counts it as consent for the account checkbox: that helper answers "did
+they say yes", a campaign asks "may I send bulk mail to this address", and only a confirmed
+`SUBSCRIBED` does. Nothing in this area moves a customer *into* `SUBSCRIBED`.
+
+### The models, and what they hold
+
+`Campaign` and `CampaignDelivery` landed in the groundwork commit (`20260917090300_email_campaigns`),
+mirroring the `WebhookSubscription`/`WebhookDelivery` pair Appendix M established. Nothing was added
+to `NotificationKind` or `NotificationDelivery`: the notification catalogue is a fixed vocabulary of
+transactional kinds a merchant customises once per store, while a campaign's text is written per
+campaign and its log needs a per-recipient unique key on a table every other email writes to.
+
+`@@unique([campaignId, customerId])` is the idempotency key of the whole send. Postgres treats NULLs
+as distinct, so test sends (`customerId` null, `test = true`) never collide, while a real recipient
+is materialised at most once and a replayed batch re-inserts nothing.
+
+The two block CHECK constraints are **one-directional** — `"productId" IS NULL OR "block" =
+'PRODUCT'` — and there is no constraint pairing `audience = SEGMENT` with a `segmentId`. The design
+asked for the symmetric versions; they are incompatible with the `ON DELETE SET NULL` relations in
+the same design, because Postgres performs a SET NULL as an UPDATE it then checks and CHECKs are not
+deferrable, so deleting a featured product would have aborted `deleteProducts` with a raw constraint
+error. The merchant-facing rule lives in `campaignDraftSchema`'s `superRefine` instead, and the
+service nulls the id the block does not use before it writes. What a deleted product actually leaves
+behind is a campaign whose body has no block — which was the design's own stated behaviour.
+
+`audienceSize` does double duty: it is the total *and* the "materialisation finished" marker. While
+it is null the keyset walk over `Customer.id` is still going and the only honest total is "not known
+yet", which is why the list says "3 sent" rather than "3 of ?" until the walk ends.
+
+### Sending: one batch per job, claim first
+
+`CAMPAIGN_SEND` runs one batch and re-arms itself while work remains. Five rules, each of which the
+design review caught first:
+
+1. **The retry budget belongs to one batch.** `enqueue()`'s uniqueKey upsert sets `attempts: 0` and
+   `lastError: null` unconditionally, so a job that re-armed itself *before* doing its work would
+   reset its own backoff for ever and never reach FAILED. The re-enqueue is therefore the last
+   statement of a successful run: the batch that finished is the claim, and it is on disk before the
+   next job is armed. This is the rule `src/server/jobs/scan.ts` states and campaigns is its first
+   user.
+2. **Every delivery is claimed out of PENDING *before* the transport sees it.** Materialisation is
+   idempotent (`skipDuplicates` plus the unique index), but that dedupes rows, not sends. The first
+   build spent its status-guarded `updateMany` *after* `sendEmail()` returned, which made it a
+   bookkeeping guard rather than a send guard: two runs of one batch read the same PENDING page and
+   both mailed it, while the log and the three counts still read "one each". A review probe caught
+   it — twenty messages on disk for ten addresses, ten delivery rows, all SENT. Two runs is not
+   exotic: `recoverStale()` (`src/server/jobs/index.ts`) returns any job RUNNING for more than ten
+   minutes to PENDING without knowing whether it crashed or is merely slow, so a throttled transport
+   is enough. So the claim is now the write that *finishes* the row and the send follows it; a
+   second worker's `updateMany` matches nothing and steps over the recipient. The three counts are
+   recomputed from the log with a `groupBy` rather than incremented, so a retry cannot double-count
+   either, and a cancel that lands mid-flight can no longer record a delivered email as CANCELLED —
+   the row was already SENT before the cancel could reach it.
+3. **Delivery is at-most-once.** The row says SENT before the transport accepts it, so a crash in
+   that window leaves a recipient unmailed with a row that claims otherwise. That is the side of the
+   trade to be on: the other side re-mails a whole in-flight batch every time a slow run is recovered
+   as stale, invisibly. A send that *fails* is walked back to FAILED by id, so only a crash in that
+   window can lose one. The unique index dedupes materialisation, not sends; this sentence is the
+   whole of the caveat.
+3b. **A run stops well before it looks crashed.** `SEND_BUDGET_MS` (three minutes) is a fraction of
+   `recoverStale()`'s ten: a run that reaches it stops, writes down what it did and lets the next job
+   take the remainder, so no batch is still sending when the queue gives up on it. Twenty emails a
+   batch against a transport taking thirty seconds each would otherwise sit exactly on that line.
+4. **Consent is re-read immediately before each send.** A customer who unsubscribed after being
+   queued comes out SKIPPED with the reason on the log, never SENT. There is no guard the other way:
+   somebody who subscribes mid-send is picked up if the cursor has not passed their id and missed if
+   it has. Who received a campaign is the delivery log, and only the delivery log.
+5. **Cancel lands within one email.** The campaign's status is re-read between recipients, so
+   cancelling stops the *next* one; an email already handed to the transport cannot be recalled, and
+   the report screen says exactly that rather than implying otherwise.
+
+A campaign that cannot finish ends terminally rather than sitting in SENDING behind a FAILED job: a
+segment deleted mid-send abandons at once (retrying will not make it compile), and a batch that
+burns the job's last attempt abandons too. `CampaignStatus` has no FAILED value and this area added
+no migration, so the terminal state is CANCELLED with the reason on the remaining delivery rows and a
+`campaign_send_failed` event. A job whose campaign row is gone — `deleteCampaign` allows DRAFT and
+CANCELLED while a PENDING job may still exist under its key — returns quietly instead of throwing
+and burning all eight attempts.
+
+**Scheduling** writes `status = SCHEDULED` and `scheduledAt` and enqueues nothing. `scanDueCampaigns()`
+in `/api/cron/jobs` claims each due campaign with a status-guarded `SCHEDULED → SENDING` updateMany
+and arms the job in the same transaction, which is the claim-first rule again and is what stops a
+rescheduled campaign resetting a running job's retry budget. It also runs `assertSendable()` again,
+right before the claim, because a SCHEDULED campaign stays editable — that is the point of scheduling
+one — so the check `scheduleCampaign()` ran says nothing about the body, audience or featured block
+it holds when its moment comes. Without it a body emptied after scheduling went out as a blank email,
+since this is the only path a scheduled send takes. A campaign that now refuses is abandoned with the
+reason on the activity log (it will refuse identically in ten minutes); anything else that throws —
+a database blip during the scan — leaves it SCHEDULED for the next drain rather than throwing away a
+send over a transient failure. `assertSendable` lives in `campaigns/sendable.ts` for that reason:
+`send.ts` reaches it without importing `index.ts`, which imports `send.ts`. `scheduledAt` is naive UTC like every
+other DateTime here, so the comparison happens in JS against `new Date()`, never in SQL against a
+bare `now()`. The cron runs every ten minutes, so a campaign scheduled for 09:00 goes out somewhere
+in 09:00–09:10, and the Schedule dialog says so.
+
+### Unsubscribe
+
+Every campaign email carries `.../unsubscribe/{token}` in its footer and the same URL in a
+`List-Unsubscribe` header. The token is `v1~<base64url(storeId:customerId:campaignId)>~<HMAC-SHA256>`
+under a key derived from `CAMPAIGN_SECRET || BETTER_AUTH_SECRET` (documented in `.env.example`), with
+a constant-time compare, in the shape of `src/server/modules/webhooks/secret.ts`.
+
+Two details are load-bearing. **The separator is a tilde, not a dot**: `src/proxy.ts` excludes any
+path ending in `.<word>` from the storefront rewrite, so a dotted token made the URL look like a
+static file and the page 404'd — a unit test pins that the token contains no dot. And **the token
+never expires**, because an unsubscribe link has to work for as long as the email exists; it is a
+bearer capability like the order-status token before it, which is the trade every marketing platform
+makes since requiring a login to unsubscribe is worse. It reads nothing and reaches exactly one
+write. Rotating the secret invalidates every live link, which is why `.env.example` says to pin it.
+
+The page resolves the storefront with `allowLocked: true`, the escape the password page itself takes:
+a store that has closed its storefront must still honour an unsubscribe, and the page renders nothing
+of the catalogue. A token that does not verify, one minted for another store, and one naming a
+customer who is gone are all the same 404, so a guess never reveals whether it named somebody.
+
+**It does not act on page load.** Mail scanners, corporate link rewriters and clients that prefetch
+follow every URL in an email; a GET that flipped consent would quietly unsubscribe people who never
+clicked. So the page asks, and the answer is a Server Action carrying only the token — no session, no
+customer id from the browser. `List-Unsubscribe-Post` is deliberately **not** sent for the same
+reason: one-click promises an endpoint that unsubscribes without asking, and this page asks.
+Confirming calls `updateMarketingConsent()`, which locks the customer row, writes the
+`email_marketing_consent` entry naming the campaign and emits `customers/update`. Resubscribe walks
+the same path back as `SUBSCRIBED` / `SINGLE_OPT_IN`.
+
+One more landmine, next to the tilde: **the actions file holds no higher-order helper.** A "use
+server" module compiles every function in it through the server-actions transform, and a non-exported
+helper that took the apply function as a callback made Turbopack panic outright ("Panic in async
+function", a 500 on the page and nothing else). The shared helper takes the claim and returns a
+boolean instead; each action does its own write.
+
+The action spends **two** rate windows, not one, both under the `campaign:` namespace rather than the
+shared `anon:` one. A token that does not verify is the guessing case and spends a tight window (20 a
+minute) shared across the deployment; a token that verifies belongs to a real reader and spends a
+generous one (120 a minute) keyed to *that store*, the way `review-actions.ts` keys its own. One
+window could not do both jobs: off Vercel, `anonKeyFromHeaders` hashes every caller to "unknown"
+(nothing in front is trusted to rewrite forwarding headers), so a single tight global bucket meant one
+busy store's readers could spend the whole deployment's allowance and a customer clicking Unsubscribe
+would be told to come back in a minute. That is the one page that has to work.
+
+### Admin
+
+Marketing › Campaigns is gated on `customers:read` to view and `customers:write` to change. A
+campaign's audience, its recipient list and its unsubscribes are all customer data, so someone who
+cannot open the Customers screen should not be able to mail everyone on it. The editor reuses the
+Pages `RichTextEditor` (sanitised by the same `sanitizeRichText` on save), the discounts
+`ResourcePicker` in the single-select mode groundwork added — with campaign-owned search actions
+under `customers:write`, because the picker's own actions are gated on `discounts:write` and
+`products:read` — and the `EmailPreview` panel lifted out of the notification editor, so both editors
+render the same sandboxed-iframe preview of the real template with sample data.
+
+Send now and Schedule refuse a dirty form rather than silently sending what was last saved, and both
+refuse with the reason spelled out when the subject or body is empty, the audience reaches nobody,
+the saved segment no longer compiles, or the featured product or collection is no longer published. A
+store behind its password page gets a warning, not a refusal: testing a closed store is a real thing
+to want.
+
+Three details the review corrected, each one a promise the screen was making and not keeping:
+
+- **The preview and the test send show what would be stored.** Both are handed an unsaved draft,
+  while the body that reaches a customer has been through `sanitizeRichText()` on the way into the
+  database — so without sanitising on those two paths as well, a merchant previewed (and mailed
+  themselves) markup the campaign would never carry, and a test email left the system with raw
+  `<script>` and `<iframe>` in it. Same function as the write path, so "the preview is the email"
+  holds by construction.
+- **The Schedule dialog means the zone it names.** It says times are in the store's zone, and
+  `new Date("2026-03-10T09:00")` reads them in the *browser's*: a merchant in London scheduling a New
+  York store's campaign for 09:00 sent it at 04:00 their time, while the confirmation banner —
+  rendered in the store's zone — read back a time nobody typed. `zonedInputToIso` /
+  `isoToZonedInput` in `src/lib/dates.ts` do the conversion (two passes, so summer time is the zone's
+  own), and the banner now names the zone it is written in. The discounts form makes the opposite
+  promise ("times are in your time zone") and is right to parse it the other way.
+- **"Cancel schedule" is not a cancellation.** It was `cancelCampaign()`, which is terminal: a
+  merchant who only wanted a different date was left with a campaign that could never be sent, only
+  deleted. It is now `unscheduleCampaign()` — SCHEDULED back to DRAFT, `scheduledAt` cleared, its own
+  `campaign_unscheduled` event — and Cancel sending on the report is still the terminal one.
+
+The report's numbers are counted, not derived from the rows it shows: PENDING deliveries sort to the
+end of the log (they have no `sentAt`), so a campaign with more recipients than the log's 500 would
+have reported "0 still queued" in the middle of sending. The log says when it is showing only its
+first page.
+
+**Nothing is cached.** No `"use cache"` read anywhere under `src/app/(platform)` depends on a
+campaign and the storefront never reads one, so no campaign write invalidates a tag. Said here
+because the convention is explicit enough that silence would look like an oversight.
+
+### Known gaps, in the words of what they are
+
+- **Checkout does not write consent the way the other three surfaces do.** The admin's consent
+  control, the customer's account page and this unsubscribe page all go through
+  `updateMarketingConsent()` and all appear on the customer's timeline. Checkout still writes
+  `emailMarketingState: "SUBSCRIBED"` inline in `findOrCreateCustomer` (`orders/core.ts`) with no
+  Event and no `customers/update`. Out of this area's scope by the wave's reconcile decision; the fix
+  is a single call site, and the sentence "all four agree" is not yet true.
+- **`updateCustomerProfile()` was not refactored onto the shared helper.** The design asked for it;
+  as written it deadlocks, because the profile write already holds the customer row inside its own
+  `db.$transaction` while `updateMarketingConsent` opens a second one and takes `SELECT … FOR UPDATE`
+  on the same row. Doing it properly means either splitting the profile save into two transactions
+  (costing it its atomicity) or giving `updateMarketingConsent` an optional `tx`. Deferred, on
+  purpose, rather than attempted at the end of a wave. The account page therefore still writes the
+  Event without the webhook.
+- **The test-send budget is doubled.** The campaign test send counts `CampaignDelivery` rows with
+  `test = true`; the notification editor counts `NotificationDelivery` rows by subject prefix. Same
+  limit (`TEST_SENDS_PER_MINUTE`, 3 a minute per address), two counters, so a merchant switching
+  between the two screens gets six a minute. Accepted and written down rather than papered over with
+  a count across two tables. A second, header-keyed window under the `campaign:` namespace sits above
+  it as an anti-abuse brake; never the shared `anon:` key, which `/api/storefront/search` spends at
+  600 a minute.
+- **`campaign_*` events link to a screen their reader may not be able to open.** STORE subjects are
+  gated on `settings` (`activity-subjects.ts`), while the campaign screens are gated on `customers`,
+  so a settings-only member gets a link that redirects and a customers-only member never sees their
+  own campaign events in the activity log. Recorded in groundwork and repeated here; fixing it wants
+  either a subject type of its own or the `marketing` permission statement below.
+- **A crash between the claim and the transport loses that one email.** The delivery row is written
+  SENT before `sendEmail()` is called (rule 2 above), so a process that dies in that window leaves a
+  row saying SENT for a customer who received nothing, and no retry will notice. It is the price of
+  never duplicating a whole in-flight batch, and it costs one recipient in a window measured in
+  milliseconds rather than the batch of twenty a stale-recovery used to re-mail.
+- **A campaign abandoned after partial delivery cannot be resumed.** `canSendCampaign` allows DRAFT
+  and SCHEDULED only, so a campaign that lands CANCELLED halfway — a segment deleted mid-send, or a
+  batch that burned the job's last attempt — has no way forward but a new campaign, whose delivery
+  rows live under a different `campaignId`, so the `@@unique([campaignId, customerId])` does not help
+  and everyone already reached gets a second copy. `canDeleteCampaign` also allows CANCELLED, so the
+  delivery log — the only record of who was mailed — can be deleted with it. A resume would be a
+  status transition plus reusing the same campaign row; it is not a schema change, just not built.
+- **Campaigns widen what `customers:write` can read.** The block picker's two searches are
+  campaign-owned and gated on `customers:write` (the picker's own actions want `discounts:write` and
+  `products:read`, which a campaigns member has no reason to hold), and they return every product and
+  collection of the store — title, image and published state, unpublished ones included. Before this
+  a member holding only `customers:write` could not list the catalogue at all. The searches stay
+  unfiltered because a merchant choosing a block should see that the thing they picked is not
+  published; `assertSendable` refuses it at send time either way.
+- **Anyone who can edit customers can mail all of them.** A dedicated `marketing` statement in
+  `src/server/permissions.ts` would be more precise, but adding a statement leaves every existing
+  custom `OrganizationRole` row without it, so it is deferred — a door that gets heavier to move
+  through, not one that is closed.
+- **Deliverability is untouched and untested.** Campaigns leave through the same `sendEmail()` and
+  the same `EMAIL_FROM` as order confirmations, so a spam complaint against a campaign damages the
+  reputation transactional mail depends on; the two should eventually be separate senders. There is
+  no bounce or complaint feedback, so a dead address is a FAILED row and is mailed again by the next
+  campaign. Locally everything lands in `.data/mail`, so no volume behaviour is exercised at all
+  before production.
+- **`Customer` is unique on `(storeId, email)` as stored, not case-folded**, so two rows differing
+  only in case would each be materialised and each get a copy. Rare and pre-existing; a campaign is
+  the first feature that would make it visible to a customer.
+- **Email clients strip most CSS.** The preview is the real template with sample data, not a
+  client-accurate rendering: a body that looks right in the iframe can render badly in Outlook, and
+  nothing here can warn about it.
+
+### What it is verified by
+
+`tests/unit/marketing/campaign.test.ts` (the status machine, every schema refusal, the schedule
+window, and that a value carrying markup is escaped on its way into the HTML body but not into the
+subject), `tests/unit/marketing/unsubscribe-token.test.ts` (round trip, flipped byte, truncated
+signature, another secret, no dot in the token, still valid a year on),
+`tests/unit/marketing/render.test.ts` (the injected body, the block with its formatted price, the
+footer, and the plain-text pass over injected HTML), `tests/unit/marketing/schedule-time.test.ts`
+(a `datetime-local` value read in a named zone rather than the test process's own, summer time, the
+two hours a year that are missing or doubled, and the round trip the dialog reopens on),
+`tests/integration/campaigns.test.ts` against real Postgres (audience resolution, a 25-recipient send
+across two batches, a batch replayed *mid-send* and one replayed when finished, **two overlapping
+runs of one batch producing exactly one email per address** — the case that fails in twenty lines
+without the claim, a late unsubscribe coming out SKIPPED, cancel mid-send, a segment deleted mid-send
+and a batch burning the job's last attempt both ending terminally, a scheduled campaign edited into
+an empty body being refused rather than mailed, unscheduling back to DRAFT and scheduling again, the
+preview and test send carrying the sanitised body, the three-a-minute test budget, cross-store
+unsubscribe targets, tenancy on every read and write), and `tests/e2e/marketing-campaigns.spec.ts` on
+a store of its own — write a campaign with a product block, preview it, test it, send it, drain
+`/api/cron/jobs`, assert exactly the two subscribed addresses got it with the product and a working
+unsubscribe link and the third got none, follow one link, watch the consent flip in the database and
+on the customer's timeline, and see the next campaign reach only the remaining subscriber; plus a
+scheduled campaign that sends nothing before its time, comes back off the schedule as a draft, is
+scheduled again and actually goes out on the drain after its moment passes. That spec reads the
+store's own `ianaTimezone` out of the database and types the wall clock of *that* zone into the
+dialog, then checks the instant stored is the one meant — so it would fail on the zone bug rather
+than passing by accident on a machine whose browser zone happens to match the store's.
+
+Two assertions the review asked for are not here. Nothing pins that `sendTestCampaignAction` mails
+`session.user.email` and never an address from the client — `sendCampaignTest(storeId, campaignId,
+draft, to)` takes the address freely and the rule lives in that one action, which has no session to
+stand up in an integration test; the e2e asserting the test email arrives at the signed-in owner's
+address is the whole of the cover. And no test exercises the two picker searches against a member
+holding `customers:write` without `products:read`, which is the permission widening in the gaps
+above.
