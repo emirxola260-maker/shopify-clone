@@ -85,7 +85,7 @@ test("analytics: browsing and buying show up, and the dashboard agrees with the 
 
   // ── the dashboard ──
   const zoneOf = `(select "ianaTimezone" from "Store" where id = '${store}')`;
-  const from = `date_trunc('day', now() at time zone ${zoneOf}) at time zone ${zoneOf}`;
+  const from = `((date_trunc('day', now() at time zone ${zoneOf}) at time zone ${zoneOf}) at time zone 'UTC')`;
   const ordersQuery = `select count(*) from "Order" o where o."storeId" = '${store}' and o.test = false and o."processedAt" >= ${from}`;
   const sessionsQuery = `select count(distinct "sessionId") from "StorefrontEvent" where "storeId" = '${store}' and "sessionId" is not null and "occurredAt" >= ${from}`;
   const ordersBefore = Number(sql(ordersQuery));
@@ -101,7 +101,9 @@ test("analytics: browsing and buying show up, and the dashboard agrees with the 
 
   // what the page shows for today, against the same figures from SQL
   const zone = `(select "ianaTimezone" from "Store" where id = '${store}')`;
-  const dayStart = `date_trunc('day', now() at time zone ${zone}) at time zone ${zone}`;
+  // The columns hold UTC without a zone, so the day start has to be naive UTC as well: a timestamptz
+  // would be read through the database session's own zone (Europe/Istanbul here), three hours off.
+  const dayStart = `((date_trunc('day', now() at time zone ${zone}) at time zone ${zone}) at time zone 'UTC')`;
   const shown = await metricCard("Total sales").locator("p.text-2xl").innerText();
   // total sales = what today's orders were charged, minus what today's refunds gave back
   const expected = sql(`
