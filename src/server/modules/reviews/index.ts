@@ -142,9 +142,8 @@ export async function submitReview(storeId: string, productId: string, raw: unkn
           action: "review_submitted",
           message: `${input.authorName} left a ${input.rating}-star review of "${product.title}", waiting to be approved`,
           // nobody on the staff did this: the online store did. attributeToApp/appTitle is where the
-          // schema keeps that, and listActivity now reads both into ActivityRow.actor; the Staff
-          // column still renders userName, so the row looks like the system until
-          // activity-log-attribution lands (Appendix S, known gaps).
+          // schema keeps that, listActivity reads both into ActivityRow.actor, and the log's
+          // "Made by" column prints this title with an App tag beside it.
           attributeToApp: true,
           appTitle: "Online Store",
         },

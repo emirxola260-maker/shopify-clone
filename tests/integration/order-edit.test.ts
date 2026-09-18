@@ -5,7 +5,9 @@ import { saveProduct } from "@/server/modules/products";
 import { placeOrder, type PlaceOrderInput, type PlaceOrderLine } from "@/server/modules/orders/place";
 import { cancelOrder, createFulfillment, createRefund, markAsPaid, setOrdersArchived } from "@/server/modules/orders/operations";
 import { createReturn } from "@/server/modules/orders/returns";
-import { editOrder, getOrderEditState, previewOrderEdit } from "@/server/modules/orders/edit";
+import { editOrder, findUnfinishedEdit, getOrderEditState, previewOrderEdit } from "@/server/modules/orders/edit";
+import { getOrderDetail } from "@/server/modules/orders/queries";
+import { buildOrderView, loadOrderExtras } from "@/app/(platform)/store/[handle]/orders/[id]/_components/order-view";
 import { createSubscription, deleteSubscription } from "@/server/modules/webhooks";
 import { renderNotificationPreview } from "@/server/modules/notifications";
 import { NOTIFICATIONS, SENDABLE_KINDS, kindFromSlug, notificationSlug } from "@/server/modules/notifications/catalog";
@@ -601,6 +603,227 @@ describe("an edit that is interrupted between its transactions", () => {
     expect((await db.event.findFirstOrThrow({ where: { subjectId: orderId, action: "edited" } })).message).toBe(
       "Order edited: added 1 × Resume Mug ($9.00 owed); removed 1 × Resume Tee ($25.00 refunded)",
     );
+  });
+});
+
+// ───────────── finding a half-saved edit again ─────────────
+
+/**
+ * The invariant this section holds: an interrupted edit can always be found again from the order
+ * page and then finished or written off, and finishing it never puts a second copy of its items on
+ * the order. The id that makes that possible lived in the edit screen's memory alone, so everything
+ * here is about the order page handing it back.
+ */
+describe("an interrupted edit, found again from the order page", () => {
+  /** The admin order page's view model, built exactly as the page builds it. */
+  async function orderView(orderId: string) {
+    const detail = await getOrderDetail(ctx.store.id, orderId);
+    if (!detail) throw new Error(`no order ${orderId}`);
+    const extras = await loadOrderExtras(ctx.store.id, detail.order);
+    return buildOrderView(detail, {
+      handle: "demo",
+      timeZone: "UTC",
+      imageFor: extras.imageFor,
+      customerOrdinal: extras.customerOrdinal,
+      draftOrder: extras.draftOrder,
+      disputes: extras.disputes,
+      unfinishedEdit: extras.unfinishedEdit,
+    });
+  }
+
+  /**
+   * An edit whose additions committed and whose refund was then refused — the state the merchant is
+   * left in when the tab holding the submission id is gone. Returns that id.
+   */
+  async function interrupt(orderId: string, additions: { variantId: string; quantity: number }[], removals: { lineItemId: string; quantity: number }[]) {
+    const id = crypto.randomUUID();
+    refundHook.before = async () => {
+      throw new UserError("The refund was declined.");
+    };
+    expect(await userError(editOrder(ctx.store.id, orderId, { id, additions, removals }, null))).toContain("already on this order");
+    return id;
+  }
+
+  const moneyOf = async (orderId: string) => {
+    const o = await orderRow(orderId);
+    return {
+      totalPrice: o.totalPrice,
+      currentTotalPrice: o.currentTotalPrice,
+      totalReceived: o.totalReceived,
+      totalRefunded: o.totalRefunded,
+      totalOutstanding: o.totalOutstanding,
+      financialStatus: o.financialStatus,
+    };
+  };
+
+  it("is listed for the order with the id that can finish it, and drops off once it is applied", async () => {
+    const { orderId, lineId } = await sold("Found Tee", 2);
+    const mug = await makeVariant("Found Mug", { price: 1100 });
+    expect(await findUnfinishedEdit(ctx.store.id, orderId)).toBeNull();
+
+    const id = await interrupt(orderId, [{ variantId: mug.id, quantity: 1 }], [{ lineItemId: lineId, quantity: 1 }]);
+
+    // the row `editOrder` wrote first and never stamped: this is what "an edit that died between
+    // the transactions" looks like from outside, and it is the only trace of the id
+    expect(await findUnfinishedEdit(ctx.store.id, orderId)).toMatchObject({ id, additions: [{ name: "Found Mug", quantity: 1 }], addedTotal: 1100, refunded: false });
+    // …and the page says so, with the link that hands the id back to the edit screen
+    expect((await orderView(orderId)).unfinishedEdit).toMatchObject({
+      id,
+      additions: [{ name: "Found Mug", quantity: 1 }],
+      addedTotal: 1100,
+      refunded: false,
+      resumeHref: `/store/demo/orders/${orderId}/edit?edit=${id}`,
+    });
+    // another store's order page never sees it
+    expect(await findUnfinishedEdit(other.store.id, orderId)).toBeNull();
+
+    // an order the edit screen refuses to open is not offered the way back into it
+    await setOrdersArchived(ctx.store.id, [orderId], true, null);
+    expect((await orderView(orderId)).unfinishedEdit).toBeNull();
+    await setOrdersArchived(ctx.store.id, [orderId], false, null);
+    expect((await orderView(orderId)).unfinishedEdit).not.toBeNull();
+
+    // finishing it is what clears the banner — nothing else does
+    await editOrder(ctx.store.id, orderId, { id, additions: [], removals: [{ lineItemId: lineId, quantity: 1 }] }, null);
+    expect(await findUnfinishedEdit(ctx.store.id, orderId)).toBeNull();
+    expect((await orderView(orderId)).unfinishedEdit).toBeNull();
+  });
+
+  it("finishes only the half that is missing, so the items it added are never written twice", async () => {
+    const { orderId, lineId, total } = await sold("Twice Tee", 2);
+    const mug = await makeVariant("Twice Mug", { price: 1300, available: 6 });
+    const beforeMug = await level(mug);
+
+    const id = await interrupt(orderId, [{ variantId: mug.id, quantity: 1 }], [{ lineItemId: lineId, quantity: 1 }]);
+    const found = await findUnfinishedEdit(ctx.store.id, orderId);
+
+    // the id comes back from the page, and the screen's first preview uses it: the plan prices the
+    // removal half only, because the mug is already on the order and inside its totals
+    const resumed = await previewOrderEdit(ctx.store.id, orderId, { additions: [], removals: [{ lineItemId: lineId, quantity: 1 }] }, found!.id);
+    expect(resumed.resuming).toMatchObject({ added: { subtotal: 1300, total: 1300 }, refunded: false });
+    expect(resumed.added.total).toBe(0);
+    expect(resumed.amountToRefund).toBe(2500);
+
+    const finished = await editOrder(ctx.store.id, orderId, { id: found!.id, additions: [], removals: [{ lineItemId: lineId, quantity: 1 }] }, null);
+    expect(finished.orderEditId).toBe(id);
+    // the duplication this whole feature prevents: one edit, one copy of the mug, one refund
+    expect(await db.orderEdit.count({ where: { orderId } })).toBe(1);
+    const added = (await lineRows(orderId)).filter((l) => l.orderEditId === id);
+    expect(added).toHaveLength(1);
+    expect(added[0]).toMatchObject({ quantity: 1, currentQuantity: 1, originalUnitPrice: 1300 });
+    expect(await db.refund.count({ where: { orderId } })).toBe(1);
+    // …and one timeline entry, describing both halves although this attempt planned only one
+    expect((await actions(orderId)).filter((a) => a === "edited")).toHaveLength(1);
+    expect((await db.event.findFirstOrThrow({ where: { subjectId: orderId, action: "edited" } })).message).toBe(
+      "Order edited: added 1 × Twice Mug ($13.00 owed); removed 1 × Twice Tee ($25.00 refunded)",
+    );
+    // the mug's stock was committed once, by the attempt that died
+    expect((await level(mug)).available).toBe(beforeMug.available - 1);
+    const order = await orderRow(orderId);
+    expect(order.totalPrice).toBe(total + 1300);
+    expect(order.totalOutstanding).toBe(1300);
+  });
+
+  it("refuses a resume the order has moved on from, naming what can no longer join it", async () => {
+    const { orderId, lineId } = await sold("Stale Tee", 2);
+    const mug = await makeVariant("Stale Mug", { price: 900 });
+    const cap = await makeVariant("Stale Cap", { price: 400, available: 4 });
+    const capBefore = await level(cap);
+
+    const id = await interrupt(orderId, [{ variantId: mug.id, quantity: 1 }], [{ lineItemId: lineId, quantity: 1 }]);
+
+    // resumed from the banner, the screen may add nothing: the added half is written and closed
+    const withCap = { additions: [{ variantId: cap.id, quantity: 1 }], removals: [{ lineItemId: lineId, quantity: 1 }] };
+    const plan = await previewOrderEdit(ctx.store.id, orderId, withCap, id);
+    expect(plan.errors.map((e) => e.code)).toEqual(["RESUME_ADDITIONS_LOCKED"]);
+    expect(plan.errors[0].message).toContain("Stale Cap");
+    expect(await userError(editOrder(ctx.store.id, orderId, { id, ...withCap }, null))).toContain("Stale Cap");
+    // nothing moved, and the way back into the edit is still on the page
+    expect((await level(cap)).available).toBe(capBefore.available);
+    expect((await lineRows(orderId)).filter((l) => l.variantId === cap.id)).toHaveLength(0);
+    expect((await orderView(orderId)).unfinishedEdit).toMatchObject({ id });
+
+    // an id the order has finished with is not a resume at all: the screen must not adopt it, or a
+    // save would replay an applied edit and report a write that never happened
+    await editOrder(ctx.store.id, orderId, { id, additions: [], removals: [] }, null);
+    expect(await findUnfinishedEdit(ctx.store.id, orderId)).toBeNull();
+    expect((await previewOrderEdit(ctx.store.id, orderId, { additions: [], removals: [] }, id)).resuming).toBeUndefined();
+  });
+
+  it("writes off an edit the merchant decides not to finish, moving neither money nor stock", async () => {
+    const { orderId, lineId } = await sold("Written Tee", 2);
+    const mug = await makeVariant("Written Mug", { price: 1000 });
+
+    const id = await interrupt(orderId, [{ variantId: mug.id, quantity: 1 }], [{ lineItemId: lineId, quantity: 1 }]);
+    const moneyBefore = await moneyOf(orderId);
+    const mugBefore = await level(mug);
+    const teeLine = await db.lineItem.findUniqueOrThrow({ where: { id: lineId } });
+
+    // "finish it as it stands": no removals, so no refund is planned and none is written
+    const done = await editOrder(ctx.store.id, orderId, { id, additions: [], removals: [] }, null);
+    expect(done).toMatchObject({ orderEditId: id, refundId: null, amountRefunded: 0, removed: { subtotal: 0, tax: 0, total: 0 } });
+    expect((await db.orderEdit.findUniqueOrThrow({ where: { id } })).appliedAt).not.toBeNull();
+
+    // every figure and every unit exactly where the interrupted attempt left them
+    expect(await moneyOf(orderId)).toEqual(moneyBefore);
+    expect(await db.refund.count({ where: { orderId } })).toBe(0);
+    const mugAfter = await level(mug);
+    expect([mugAfter.available, mugAfter.committed]).toEqual([mugBefore.available, mugBefore.committed]);
+    expect(await db.lineItem.findUniqueOrThrow({ where: { id: lineId } })).toMatchObject({
+      currentQuantity: teeLine.currentQuantity,
+      refundedQuantity: teeLine.refundedQuantity,
+    });
+    // and the edit is recorded for what it actually did, so the page stops asking about it
+    expect((await actions(orderId)).filter((a) => a === "edited")).toHaveLength(1);
+    expect((await db.event.findFirstOrThrow({ where: { subjectId: orderId, action: "edited" } })).message).toBe("Order edited: added 1 × Written Mug ($10.00 owed)");
+    expect((await orderView(orderId)).unfinishedEdit).toBeNull();
+  });
+
+  /**
+   * The same "finish it as it stands" on the other shape of interrupted edit: one that only ever
+   * meant to take units off, whose refund was refused before anything was written. Both halves are
+   * then empty, and the timeline entry has to be a sentence — it used to end at the colon ("Order
+   * edited: "), which is the one line of this feature a merchant actually reads afterwards.
+   */
+  it("writes a readable entry when the edit it finished added and removed nothing", async () => {
+    const { orderId, lineId } = await sold("Nothing Tee", 2);
+    const id = crypto.randomUUID();
+    refundHook.before = async () => {
+      throw new UserError("The refund was declined.");
+    };
+    expect(await userError(editOrder(ctx.store.id, orderId, { id, additions: [], removals: [{ lineItemId: lineId, quantity: 1 }] }, null))).toContain("The refund was declined.");
+
+    // nothing was added, so the banner says exactly that and offers the same two ways out
+    const found = await findUnfinishedEdit(ctx.store.id, orderId);
+    expect(found).toMatchObject({ id, additions: [], addedTotal: 0, additionsRemovedSince: false, refunded: false });
+
+    await editOrder(ctx.store.id, orderId, { id, additions: [], removals: [] }, null);
+    expect((await db.event.findFirstOrThrow({ where: { subjectId: orderId, action: "edited" } })).message).toBe("Order edited: nothing was added or removed");
+    expect(await db.refund.count({ where: { orderId } })).toBe(0);
+    expect((await orderView(orderId)).unfinishedEdit).toBeNull();
+  });
+
+  /**
+   * The banner's claim is about the order as it stands, and an unapplied edit can be outlived by a
+   * later one: nothing stops a second edit removing the line the first one added. Reading the
+   * quantity the first transaction wrote, the banner went on saying the item was on the order and
+   * that the customer owed for it, both untrue.
+   */
+  it("stops claiming the items it added once a later edit takes them back off", async () => {
+    const { orderId, lineId } = await sold("Ghost Tee", 2);
+    const mug = await makeVariant("Ghost Mug", { price: 1300, available: 6 });
+
+    const id = await interrupt(orderId, [{ variantId: mug.id, quantity: 1 }], [{ lineItemId: lineId, quantity: 1 }]);
+    expect(await findUnfinishedEdit(ctx.store.id, orderId)).toMatchObject({ additions: [{ name: "Ghost Mug", quantity: 1 }], addedTotal: 1300, additionsRemovedSince: false });
+
+    // a second edit takes the mug the first one added straight back off
+    const addedLine = (await lineRows(orderId)).find((l) => l.orderEditId === id)!;
+    await edit(orderId, { additions: [], removals: [{ lineItemId: addedLine.id, quantity: 1 }] });
+    expect((await db.lineItem.findUniqueOrThrow({ where: { id: addedLine.id } })).currentQuantity).toBe(0);
+
+    const found = await findUnfinishedEdit(ctx.store.id, orderId);
+    expect(found).toMatchObject({ id, additions: [], addedTotal: 0, additionsRemovedSince: true, refunded: false });
+    expect((await orderView(orderId)).unfinishedEdit).toMatchObject({ id, additions: [], addedTotal: 0, additionsRemovedSince: true });
   });
 });
 

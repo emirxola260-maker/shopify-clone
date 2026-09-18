@@ -9,9 +9,9 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
  * suite pins both halves of that: an app lands in `attributeToApp`/`appTitle` with no user id, and
  * the staff calls the admin has always made write exactly the row they wrote before.
  *
- * The Admin API routes themselves still pass `token.userId`; changing them is the later
- * activity-log-attribution item, and tests/integration/api-tokens.test.ts still asserts today's
- * behaviour there.
+ * The Admin API routes now pass `{ kind: "app", title: "<token name> (Admin API)" }` rather than
+ * the token's creator; tests/integration/api-tokens.test.ts drives that end to end over the route
+ * handlers. What is pinned here is the layer underneath, plus the reads the log does on top.
  */
 
 import { db } from "@/server/db";
@@ -19,7 +19,7 @@ import { savePage } from "@/server/modules/content";
 import { saveProduct, setProductsStatus } from "@/server/modules/products";
 import { createCustomer, updateCustomer } from "@/server/modules/customers";
 import { setInventoryAvailable } from "@/server/modules/inventory";
-import { listActivity } from "@/server/modules/staff/activity";
+import { listActivity, listActivityApps } from "@/server/modules/staff/activity";
 import type { ProductInput, VariantInput } from "@/lib/schemas/product";
 import { createTestStore } from "../support/fixtures";
 
@@ -233,5 +233,30 @@ describe("the activity log's actor", () => {
     const { rows } = await listActivity(storeId(), { subjectType: "PRODUCT", userId: "system", page: 1 });
     expect(rows.map((r) => r.subjectId)).toContain(byApp.id);
     expect(rows.every((r) => r.userId === null)).toBe(true);
+  });
+
+  it("narrows to one app by title, which the 'system' bucket cannot do", async () => {
+    const other = { kind: "app", title: "Other App (Admin API)" } as const;
+    const mine = await saveProduct(storeId(), null, product("Mine alone"), APP);
+    const theirs = await saveProduct(storeId(), null, product("Theirs alone"), other);
+    const staffWrite = await saveProduct(storeId(), null, product("Staff alone"), staff.id);
+
+    const { rows } = await listActivity(storeId(), { subjectType: "PRODUCT", appTitle: APP.title, page: 1 });
+    const subjects = rows.map((r) => r.subjectId);
+    expect(subjects).toContain(mine.id);
+    expect(subjects).not.toContain(theirs.id);
+    expect(subjects).not.toContain(staffWrite.id);
+    expect(rows.every((r) => r.actor?.kind === "app" && r.actor.title === APP.title)).toBe(true);
+  });
+
+  it("offers every app that has written, and only apps, for that filter", async () => {
+    await saveProduct(storeId(), null, product("Listed app write"), APP);
+    await saveProduct(storeId(), null, product("Listed staff write"), staff.id);
+
+    const apps = await listActivityApps(storeId());
+    expect(apps).toContain(APP.title);
+    expect(apps).not.toContain(staff.name);
+    // sorted, and each title appears once however many rows carry it
+    expect(apps).toEqual([...new Set(apps)].sort((a, b) => a.localeCompare(b)));
   });
 });

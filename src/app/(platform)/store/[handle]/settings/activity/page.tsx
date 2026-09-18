@@ -1,6 +1,7 @@
 import { requireStoreOrRedirect } from "@/server/session";
 import { getMemberPermissions, listActivity, listActivityPeople } from "@/server/modules/staff";
-import { isActivitySubject, parseDay, subjectLabel, subjectPath, subjectResource, zonedDayBoundary } from "@/server/modules/staff/activity-subjects";
+import { listActivityApps } from "@/server/modules/staff/activity";
+import { isActivitySubject, parseDay, parseWhoFilter, subjectLabel, subjectPath, subjectResource, zonedDayBoundary } from "@/server/modules/staff/activity-subjects";
 import { can } from "@/server/modules/staff/roles";
 import { AdminPage } from "@/components/admin/page";
 import { suspended } from "@/components/suspended";
@@ -17,22 +18,28 @@ export default suspended(async function ActivityPage({ params, searchParams }: P
 
   const type = str("type")?.toUpperCase();
   const subjectType = isActivitySubject(type) ? type : undefined;
-  const user = str("user")?.trim() || undefined;
+  // One select holds both halves of "who": a staff user id, the "system" bucket, or `app:<title>`
+  // for one app. Parsed by the module that also builds the option values, so the two sides cannot
+  // drift — and so the parsing is testable without a request.
+  const who = str("user")?.trim() || undefined;
+  const { userId: user, appTitle } = parseWhoFilter(who);
   let from = parseDay(str("from"));
   let to = parseDay(str("to"));
   // a reversed range means the same days
   if (from && to && from > to) [from, to] = [to, from];
   const tz = store.ianaTimezone;
 
-  const [result, people, permissions] = await Promise.all([
+  const [result, people, apps, permissions] = await Promise.all([
     listActivity(store.id, {
       subjectType,
       userId: user,
+      appTitle,
       from: zonedDayBoundary(from, tz) ?? undefined,
       to: zonedDayBoundary(to, tz, true) ?? undefined,
       page: Number(str("page") ?? 1) || 1,
     }),
     listActivityPeople(store.id),
+    listActivityApps(store.id),
     getMemberPermissions(handle),
   ]);
 
@@ -46,7 +53,9 @@ export default suspended(async function ActivityPage({ params, searchParams }: P
     href: can(permissions, subjectResource(e.subjectType), "read") ? `/store/${handle}${subjectPath(e.subjectType, e.subjectId, e.action)}` : null,
     when: listDateLabel(e.createdAt, now, tz),
     whenTitle: longDateLabel(e.createdAt, tz),
-    person: e.userName,
+    // `actor`, not `userName`: an app's write carries no user id, so reading the name alone left the
+    // Staff cell blank and a token's write looked exactly like a checkout's
+    actor: e.actor && (e.actor.kind === "app" ? { kind: "app" as const, name: e.actor.title } : { kind: "user" as const, name: e.actor.name }),
   }));
 
   return (
@@ -56,8 +65,9 @@ export default suspended(async function ActivityPage({ params, searchParams }: P
         total={result.total}
         page={result.page}
         pageSize={result.pageSize}
-        filters={{ type: subjectType ?? null, user: user ?? null, from, to }}
+        filters={{ type: subjectType ?? null, user: who ?? null, from, to }}
         people={people}
+        apps={apps}
       />
     </AdminPage>
   );

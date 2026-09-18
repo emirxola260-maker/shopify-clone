@@ -295,6 +295,63 @@ async function resumeAnchor(client: Client, storeId: string, orderId: string, ed
   };
 }
 
+/** An edit the order is carrying that no save ever finished, as the order page describes it. */
+export type UnfinishedOrderEdit = {
+  id: string;
+  startedAt: Date;
+  /** the units its first transaction put on the order that are *still* on it */
+  additions: { name: string; quantity: number }[];
+  /** what those units add to what the customer owes, now */
+  addedTotal: number;
+  /** a later edit or refund has taken some or all of what it added back off */
+  additionsRemovedSince: boolean;
+  /** the removal half committed too, so finishing only records the edit */
+  refunded: boolean;
+};
+
+/**
+ * The edit this order was left in the middle of, if there is one.
+ *
+ * `editOrder` creates the `OrderEdit` row in its first transaction and only stamps `appliedAt` in
+ * its third, so an unapplied row *is* an attempt that died between them: its added items are on the
+ * order and inside every total, while the units it was going to take off are still there. Nothing
+ * else writes such a row and nothing but a finished save clears it.
+ *
+ * The id was the only thing keeping that edit resumable and it lived in the edit screen's memory,
+ * so it died with the tab. Handing it back is what stops the merchant starting a second edit that
+ * adds the same items a second time.
+ *
+ * Newest first: only one edit can be resumed at a time, and the newest is the one whose draft the
+ * merchant still remembers.
+ */
+export async function findUnfinishedEdit(storeId: string, orderId: string): Promise<UnfinishedOrderEdit | null> {
+  const row = await db.orderEdit.findFirst({ where: { storeId, orderId, appliedAt: null }, orderBy: { createdAt: "desc" }, select: { id: true, createdAt: true } });
+  if (!row) return null;
+  // the same anchor the preview and the save read, so the three never disagree about which half is written
+  const anchor = await resumeAnchor(db, storeId, orderId, row.id);
+  if (!anchor) return null;
+
+  // What the banner claims has to be true *now*, and an unapplied edit can be outlived by a later
+  // one: nothing stops a second edit removing and refunding the line the first one added, and the
+  // edit screen's notice about it is advice, not a lock. The anchor reads `quantity` — what the
+  // first transaction wrote — because the preview and the save want exactly that; the banner wants
+  // what is still on the order, which is `currentQuantity`, and the money still owed for it.
+  const lines = await db.lineItem.findMany({
+    where: { orderId, orderEditId: row.id },
+    select: { name: true, quantity: true, currentQuantity: true, discountedTotal: true, taxLines: { select: { price: true } } },
+    orderBy: { createdAt: "asc" },
+  });
+  const additionsRemovedSince = lines.some((l) => l.currentQuantity < l.quantity);
+  const additions = lines.filter((l) => l.currentQuantity > 0).map((l) => ({ name: l.name, quantity: l.currentQuantity }));
+  // Intact, the frozen column is the number the edit itself wrote and the one to print. Once units
+  // have gone, it is an overstatement, so what is left is measured off the rows a unit at a time.
+  const addedTotal = additionsRemovedSince
+    ? sum(lines.map((l) => (l.quantity > 0 ? Math.round(((l.discountedTotal + sum(l.taxLines.map((t) => t.price))) * l.currentQuantity) / l.quantity) : 0)))
+    : anchor.added.total;
+
+  return { id: row.id, startedAt: row.createdAt, additions, addedTotal, additionsRemovedSince, refunded: anchor.refunded };
+}
+
 // ───────────────────────── reading ─────────────────────────
 
 /**
@@ -618,6 +675,11 @@ function editMessage(added: readonly { name: string; quantity: number }[], remov
   const parts: string[] = [];
   if (added.length) parts.push(`added ${units(added)} (${formatMoney(result.added.total, currency)} owed)`);
   if (removed.length) parts.push(`removed ${units(removed)}${result.amountRefunded > 0 ? ` (${formatMoney(result.amountRefunded, currency)} refunded)` : ""}`);
+  // Both halves can be empty, and the banner invites exactly that: an edit that only ever meant to
+  // take items off, whose refund was refused, is finished "as it stands" to clear the banner. It is
+  // a real entry — the edit is closed and the merchant did it — so it says so instead of trailing
+  // off after the colon.
+  if (!parts.length) return "Order edited: nothing was added or removed";
   return `Order edited: ${parts.join("; ")}`;
 }
 

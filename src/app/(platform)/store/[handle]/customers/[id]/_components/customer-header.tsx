@@ -131,13 +131,15 @@ export function CustomerHeader({
                     was placed with and that order&rsquo;s own timeline, because those are your records of the sale; and the rating and text of their reviews.
                   </p>
                   {/*
-                    Said plainly rather than promised away: marketing and checkout-recovery mail have no
-                    address left to reach, but every order mailer writes to the order's own email, which
-                    stays with the order.
+                    Three different mechanisms, one promise. Marketing and checkout-recovery mail have no
+                    address left to reach; order mail still has one — `Order.email` is kept as the record
+                    of the sale — and is stopped in `prepare()` instead, which answers SUPPRESSED for a
+                    redacted customer (src/server/modules/notifications/index.tsx). So the sentence can be
+                    the simple one, and is.
                   */}
                   <p>
-                    Afterwards no marketing email and no abandoned-checkout reminder can reach them, and their marketing status reads “Redacted”. Email about an order they already placed —
-                    shipping, refunds, cancellations — still goes to the address that order was placed with. This can&rsquo;t be undone.
+                    Afterwards no email from your store can reach them — marketing, abandoned-checkout reminders and email about the orders they already placed all stop — and their marketing
+                    status reads “Redacted”. The address each order was placed with stays on the order as your record of the sale; nothing writes to it again. This can&rsquo;t be undone.
                   </p>
                 </div>
               </AlertDialogDescription>

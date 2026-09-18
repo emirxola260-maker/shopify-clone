@@ -94,6 +94,36 @@ const STORE_ACTION_PATHS: readonly [prefix: string, path: string][] = [
   ["redirect", "/online-store/redirects"],
 ];
 
+/**
+ * How one app is named in the log's `user` parameter.
+ *
+ * It lives here, beside the subject vocabulary, because both halves of the filter need it: the
+ * select builds `app:<title>` and the page parses it back. It cannot live in the select's own
+ * module — that file is `"use client"`, and a server component importing a value across that
+ * boundary gets a client reference rather than this string, so `who.startsWith(APP_FILTER_PREFIX)`
+ * was quietly false for every request and picking an app showed an empty table.
+ */
+export const APP_FILTER_PREFIX = "app:";
+
+/** Which half of "who" a `?user=` value names: one staff member, or one app by title. */
+export type WhoFilter = { userId?: string; appTitle?: string };
+
+/**
+ * Read the log's `user` parameter.
+ *
+ * One select holds both halves of "who" — a staff user id, the "system" bucket, or `app:<title>` —
+ * because they answer the same question and are mutually exclusive: an event carries a user or an
+ * app, never both. An empty title (`?user=app:`) names no app and is treated as no filter at all,
+ * rather than as a search for an app called "".
+ */
+export function parseWhoFilter(value: string | undefined | null): WhoFilter {
+  const who = value?.trim();
+  if (!who) return {};
+  if (!who.startsWith(APP_FILTER_PREFIX)) return { userId: who };
+  const appTitle = who.slice(APP_FILTER_PREFIX.length);
+  return appTitle ? { appTitle } : {};
+}
+
 const DAY_MS = 86_400_000;
 
 /** Offset of `timeZone` from UTC at `instant`, in ms. */

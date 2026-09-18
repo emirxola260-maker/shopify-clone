@@ -6,7 +6,7 @@ import { useId, useTransition } from "react";
 import { ChevronLeft, ChevronRight, History } from "lucide-react";
 import type { EventSubjectType } from "@/generated/prisma/client";
 import { Button } from "@/components/ui/button";
-import { ACTIVITY_SUBJECTS } from "@/server/modules/staff/activity-subjects";
+import { ACTIVITY_SUBJECTS, APP_FILTER_PREFIX } from "@/server/modules/staff/activity-subjects";
 import { cn } from "@/lib/utils";
 
 export type ActivityEntry = {
@@ -18,14 +18,36 @@ export type ActivityEntry = {
   /** Pre-formatted on the server in the store's time zone. */
   when: string;
   whenTitle: string;
-  person: string | null;
+  /**
+   * Who made the change: a staff member, an app, or nobody at all. Flattened from the server's
+   * discriminated actor because this file is a client component and can't import a "server-only"
+   * module. `kind` is what the row is tagged by — an app's title is a name like any other, and
+   * without the tag "Warehouse sync" reads as a colleague.
+   */
+  actor: { kind: "user" | "app"; name: string } | null;
 };
 
 type Filters = { type: EventSubjectType | null; user: string | null; from: string | null; to: string | null };
 
 const CONTROL_CLASS = "h-8 rounded-lg border border-[var(--p-border-strong)] bg-white px-2 text-[13px]";
 
-export function ActivityLog({ entries, total, page, pageSize, filters, people }: { entries: ActivityEntry[]; total: number; page: number; pageSize: number; filters: Filters; people: { id: string; name: string }[] }) {
+export function ActivityLog({
+  entries,
+  total,
+  page,
+  pageSize,
+  filters,
+  people,
+  apps,
+}: {
+  entries: ActivityEntry[];
+  total: number;
+  page: number;
+  pageSize: number;
+  filters: Filters;
+  people: { id: string; name: string }[];
+  apps: string[];
+}) {
   const router = useRouter();
   const pathname = usePathname();
   const uid = useId();
@@ -58,15 +80,28 @@ export function ActivityLog({ entries, total, page, pageSize, filters, people }:
           </select>
         </label>
         <label className="grid gap-1 text-xs text-[var(--p-text-subdued)]" htmlFor={`${uid}-user`}>
-          Staff
+          Made by
           <select id={`${uid}-user`} className={CONTROL_CLASS} value={filters.user ?? ""} onChange={(e) => navigate({ user: e.target.value || null })}>
             <option value="">Anyone</option>
             <option value="system">Customers and apps</option>
-            {people.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.name}
-              </option>
-            ))}
+            {people.length > 0 && (
+              <optgroup label="Staff">
+                {people.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name}
+                  </option>
+                ))}
+              </optgroup>
+            )}
+            {apps.length > 0 && (
+              <optgroup label="Apps">
+                {apps.map((title) => (
+                  <option key={title} value={`${APP_FILTER_PREFIX}${title}`}>
+                    {title}
+                  </option>
+                ))}
+              </optgroup>
+            )}
           </select>
         </label>
         <label className="grid gap-1 text-xs text-[var(--p-text-subdued)]" htmlFor={`${uid}-from`}>
@@ -100,7 +135,7 @@ export function ActivityLog({ entries, total, page, pageSize, filters, people }:
                 <th className="whitespace-nowrap px-4 py-2 font-medium">Date</th>
                 <th className="px-2 py-2 font-medium">Activity</th>
                 <th className="whitespace-nowrap px-2 py-2 font-medium">Type</th>
-                <th className="whitespace-nowrap px-2 py-2 pr-4 font-medium">Staff</th>
+                <th className="whitespace-nowrap px-2 py-2 pr-4 font-medium">Made by</th>
               </tr>
             </thead>
             <tbody>
@@ -119,7 +154,21 @@ export function ActivityLog({ entries, total, page, pageSize, filters, people }:
                     )}
                   </td>
                   <td className="whitespace-nowrap px-2 py-2 text-[var(--p-text-subdued)]">{e.type}</td>
-                  <td className="whitespace-nowrap px-2 py-2 pr-4">{e.person ?? <span className="text-[var(--p-text-subdued)]">—</span>}</td>
+                  <td className="whitespace-nowrap px-2 py-2 pr-4">
+                    {e.actor ? (
+                      <span className="inline-flex items-center gap-1.5">
+                        {e.actor.name}
+                        {e.actor.kind === "app" && (
+                          <span className="rounded border border-[var(--p-border)] px-1 text-[10px] font-medium uppercase tracking-wide text-[var(--p-text-subdued)]">App</span>
+                        )}
+                      </span>
+                    ) : (
+                      // nobody: a checkout, a scheduled job, an incoming webhook
+                      <span className="text-[var(--p-text-subdued)]" title="No staff member or app — a customer, a scheduled job or an incoming webhook">
+                        —
+                      </span>
+                    )}
+                  </td>
                 </tr>
               ))}
             </tbody>

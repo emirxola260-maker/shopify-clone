@@ -31,6 +31,8 @@ export type SummaryInput = {
   appliesOncePerCustomer: boolean;
   destinationSelectionType: "ALL" | "COUNTRIES";
   countries: string[];
+  /** the named countries *and* the store's rest-of-world zone (only ever true for selected countries) */
+  includeRestOfWorld: boolean;
   maximumShippingPrice: number | null;
   combinesWithProductDiscounts: boolean;
   combinesWithOrderDiscounts: boolean;
@@ -90,15 +92,18 @@ function valueLines(d: SummaryInput, currency: string): string[] {
       return lines;
     }
     case "FREE_SHIPPING": {
-      const lines = [
+      const where =
         d.destinationSelectionType === "ALL"
-          ? "Free shipping to all countries"
+          ? "all countries"
           : d.countries.length === 1
-            ? `Free shipping to ${countryName(d.countries[0])}`
+            ? countryName(d.countries[0])
             : d.countries.length
-              ? `Free shipping to ${plural(d.countries.length, "country", "countries")}`
-              : "Free shipping to selected countries",
-      ];
+              ? plural(d.countries.length, "country", "countries")
+              : "selected countries";
+      // A discount that also covers the rest of the world reaches destinations this line does not
+      // name, so the line has to say so — otherwise the only place in the whole admin that mentions
+      // it is the checkbox itself, and the summary quietly understates what the merchant just made.
+      const lines = [`Free shipping to ${where}${d.destinationSelectionType === "COUNTRIES" && d.includeRestOfWorld ? " and the rest of the world" : ""}`];
       // rates over the cap are excluded, so a rate equal to it still ships free
       if (d.maximumShippingPrice != null) lines.push(`Applies to shipping rates up to ${money(d.maximumShippingPrice)}`);
       return lines;

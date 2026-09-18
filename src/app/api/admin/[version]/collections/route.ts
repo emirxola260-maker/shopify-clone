@@ -2,6 +2,7 @@ import { listCollections, saveCollection } from "@/server/modules/collections";
 import { collectionInputSchema } from "@/lib/schemas/collection";
 import { kickJobs } from "@/server/jobs/kick";
 import { authenticateAdmin } from "@/server/api/auth";
+import { apiActor } from "@/server/api/actor";
 import { apiOk, assertApiVersion, pageInfo, readEnum, readPage, readQuery, readRawJson, withApiRoute } from "@/server/api/http";
 import { adminCollectionListItem } from "@/server/api/serialize";
 
@@ -24,7 +25,7 @@ export const POST = withApiRoute(async (request: Request, ctx: Ctx) => {
   assertApiVersion(version);
   const { store, token, rateHeaders } = await authenticateAdmin(request, { resource: "products", action: "write" });
   const input = collectionInputSchema.parse(await readRawJson(request));
-  const collection = await saveCollection(store.id, null, input, token.userId);
+  const collection = await saveCollection(store.id, null, input, apiActor(token));
   kickJobs();
   return apiOk(
     { id: collection.id, handle: collection.handle },

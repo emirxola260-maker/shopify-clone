@@ -113,6 +113,11 @@ export function NotificationEditor({ handle, slug, info, initial, canWrite }: { 
     const next = `${form.subject.slice(0, start)}${token}${form.subject.slice(end)}`.slice(0, SUBJECT_MAX);
     set("subject", next);
     requestAnimationFrame(() => {
+      // only when the focus is still where the click left it: on a slow frame this runs after the
+      // person has already moved to another field, and pulling the caret back here would send what
+      // they type next into the subject
+      const active = document.activeElement;
+      if (active && active !== document.body && active !== el && !(active instanceof HTMLButtonElement)) return;
       el.focus();
       const at = Math.min(start + token.length, next.length);
       el.setSelectionRange(at, at);

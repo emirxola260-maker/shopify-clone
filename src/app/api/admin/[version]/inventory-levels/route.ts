@@ -2,6 +2,7 @@ import * as z from "zod";
 import { listInventoryRows, listLocations, setInventoryAvailable } from "@/server/modules/inventory";
 import { kickJobs } from "@/server/jobs/kick";
 import { authenticateAdmin } from "@/server/api/auth";
+import { apiActor } from "@/server/api/actor";
 import { ApiError, apiOk, assertApiVersion, pageInfo, readPage, readQuery, readRawJson, withApiRoute } from "@/server/api/http";
 import { adminInventoryLevel } from "@/server/api/serialize";
 
@@ -42,7 +43,7 @@ export const POST = withApiRoute(async (request: Request, ctx: Ctx) => {
   assertApiVersion((await ctx.params).version);
   const { store, token, rateHeaders } = await authenticateAdmin(request, { resource: "products", action: "write" });
   const input = setLevelSchema.parse(await readRawJson(request));
-  await setInventoryAvailable(store.id, { ...input, userId: token.userId });
+  await setInventoryAvailable(store.id, { ...input, actor: apiActor(token) });
   kickJobs();
   return apiOk({ inventoryItemId: input.inventoryItemId, locationId: input.locationId, available: input.available }, { headers: rateHeaders });
 });

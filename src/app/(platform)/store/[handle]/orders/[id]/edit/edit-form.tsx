@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useMemo, useRef, useState, useTransition } from "react";
 import { AlertCircle, ImageIcon, Plus, Trash2 } from "lucide-react";
@@ -61,7 +62,19 @@ function toQuantity(raw: string) {
   return Number.isFinite(n) && n > 0 ? n : 0;
 }
 
-export function OrderEditForm({ handle, data }: { handle: string; data: OrderEditPageData }) {
+export function OrderEditForm({
+  handle,
+  data,
+  resumeEditId = null,
+  unfinishedHref = null,
+}: {
+  handle: string;
+  data: OrderEditPageData;
+  /** an edit id the order page handed back, so this screen finishes that edit instead of starting one */
+  resumeEditId?: string | null;
+  /** …or, when this screen was opened without it, where that unfinished edit can still be picked up */
+  unfinishedHref?: string | null;
+}) {
   const router = useRouter();
   const money = (amount: number) => formatMoney(amount, data.currency);
   const [draft, setDraft] = useState<Draft>(() => emptyDraft(data));
@@ -71,9 +84,11 @@ export function OrderEditForm({ handle, data }: { handle: string; data: OrderEdi
   const [confirming, setConfirming] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [submitting, startSubmit] = useTransition();
-  // kept until an edit actually applies, so every retry — after a lost response or a refusal that
-  // may have committed half of it — is the same edit rather than a second one
-  const submitKey = useRef<string | null>(null);
+  // Kept until an edit actually applies, so every retry — after a lost response or a refusal that
+  // may have committed half of it — is the same edit rather than a second one. `resumeEditId` is
+  // that id coming back from somewhere else: the order page's banner for an edit whose screen is
+  // long gone. Adopting it is the difference between finishing that edit and adding its items again.
+  const submitKey = useRef<string | null>(resumeEditId);
   const requestSeq = useRef(0);
 
   const request = useMemo(() => previewRequest({ removals: draft.removals, added: draft.added }), [draft.removals, draft.added]);
@@ -114,8 +129,13 @@ export function OrderEditForm({ handle, data }: { handle: string; data: OrderEdi
   const resuming = pending ? null : (plan.resuming ?? null);
   /** Where the added half's figures come from: the anchor on a resume, this plan otherwise. */
   const added: { additions: readonly { variantId: string; name: string; quantity: number; subtotal: number }[]; added: { subtotal: number; tax: number; total: number } } = resuming ?? plan;
-  const changed = request.additions.length > 0 || request.removals.length > 0;
+  // A resumed edit is always saveable, with nothing chosen as well as with something: its added half
+  // is on the order and unrecorded, so "finish it as it stands" — write no more, stamp it applied,
+  // describe it on the timeline — is a real outcome, and the only one that clears the banner when
+  // the merchant has decided not to take anything off after all.
+  const changed = request.additions.length > 0 || request.removals.length > 0 || Boolean(resuming);
   const canSubmit = !pending && !submitting && !preview.error && engineErrors.length === 0 && changed;
+  const finishing = Boolean(resuming) && request.removals.length === 0;
   const editable = data.lines.filter((l) => l.quantity > 0);
 
   const update = (patch: Partial<Draft> | ((d: Draft) => Partial<Draft>)) => {
@@ -198,6 +218,18 @@ export function OrderEditForm({ handle, data }: { handle: string; data: OrderEdi
                   <li key={`${i}:${m}`}>{m}</li>
                 ))}
               </ul>
+            </div>
+          )}
+
+          {/* A new edit started while an old one is unfinished: the way to a second copy of the same
+              items. The order page says so too, but this screen is one menu item away from it. */}
+          {!resuming && unfinishedHref && (
+            <div role="status" aria-label="Unfinished edit" className="flex flex-wrap items-center gap-2 rounded-xl bg-[var(--p-warning-bg)] px-4 py-3 text-[13px] text-[#4f4700]">
+              <AlertCircle className="size-4 shrink-0" aria-hidden />
+              <p className="min-w-0 flex-1">An earlier edit of this order was never finished, and the items it added are already on the order. Finish that one rather than adding them again.</p>
+              <Button asChild variant="outline" size="sm" className="shrink-0">
+                <Link href={unfinishedHref}>Resume the edit</Link>
+              </Button>
             </div>
           )}
 
@@ -381,6 +413,8 @@ export function OrderEditForm({ handle, data }: { handle: string; data: OrderEdi
                 plan.removals.length
                   ? `${plan.removals.map((r) => `${r.quantity} × ${r.name}`).join(", ")} will come off the order${plan.amountToRefund > 0 ? ` and ${money(plan.amountToRefund)} will go back to ${data.gatewayName ?? "the original payment"}` : ""}. Tracked items go back into stock.`
                   : null,
+                // finishing it as it stands: no money moves and no stock moves, the edit is simply recorded
+                finishing && !resuming?.refunded ? "Nothing will come off the order, and the edit will be recorded as it stands." : null,
                 resuming?.refunded ? "The refund is already recorded; saving finishes the edit." : null,
               ]
                 .filter(Boolean)

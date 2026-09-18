@@ -1,4 +1,5 @@
 import { Link, Section, Text } from "react-email";
+import type { DeliveryUpdateKind } from "@/server/modules/notifications/catalog";
 import { AddressBlock, Cta, DeliveryBlock, EmailLayout, Intro, LineItems, Paragraph, ProductBlock, ProductGrid, Title, Totals, money, type EmailOrder, type EmailProductCard } from "./components";
 
 /** Every template takes the store's optional intro message (Settings › Notifications), shown above its own content. */
@@ -48,6 +49,73 @@ export function ShippingConfirmationEmail({ order, tracking, items, intro }: { o
       <Cta href={tracking?.url || order.statusUrl}>{tracking?.url ? "Track your shipment" : "View your order"}</Cta>
       <LineItems lines={items} currency={order.currency} />
       <AddressBlock title="Shipping address" lines={order.shippingAddress} />
+    </EmailLayout>
+  );
+}
+
+/**
+ * Every step after "it shipped": in transit, out for delivery, delivered, picked up.
+ *
+ * One template rather than four, because the four differ only in three sentences. They share the
+ * order, the items that moved and the tracking block ShippingConfirmationEmail renders above — and
+ * that sharing is the point: a merchant who edits their intro message once sees the same layout
+ * behind all four, and a change to the parcel-tracking markup cannot drift between them.
+ * `PICKED_UP` is the one with no carrier and a counter instead, so it takes the location.
+ */
+const DELIVERY_UPDATE: Record<DeliveryUpdateKind, { preview: (name: string) => string; title: string; body: (name: string) => string }> = {
+  SHIPPING_UPDATE: {
+    preview: (name) => `An update on order ${name}`,
+    title: "Your order is on its way",
+    body: (name) => `The shipment from order ${name} is in transit.`,
+  },
+  OUT_FOR_DELIVERY: {
+    preview: (name) => `Order ${name} is out for delivery`,
+    title: "Your order is out for delivery",
+    body: (name) => `The shipment from order ${name} is with the courier for delivery.`,
+  },
+  DELIVERED: {
+    preview: (name) => `Order ${name} was delivered`,
+    title: "Your order has been delivered",
+    body: (name) => `The shipment from order ${name} has been delivered. We hope you like it.`,
+  },
+  PICKED_UP: {
+    preview: (name) => `Order ${name} was picked up`,
+    title: "Thanks for collecting your order",
+    body: (name) => `Order ${name} was collected. There's nothing left to wait for.`,
+  },
+};
+
+export function DeliveryUpdateEmail({
+  order,
+  kind,
+  items,
+  tracking,
+  location,
+  intro,
+}: {
+  order: EmailOrder;
+  kind: DeliveryUpdateKind;
+  items: EmailOrder["lines"];
+  tracking: { company: string | null; number: string | null; url: string | null } | null;
+  location: { name: string; address: string[] } | null;
+} & WithIntro) {
+  const copy = DELIVERY_UPDATE[kind];
+  // a parcel that has arrived needs no tracking link: the order page is the useful destination
+  const trackable = kind !== "DELIVERED" && kind !== "PICKED_UP" ? tracking : null;
+  return (
+    <EmailLayout preview={copy.preview(order.orderName)} storeName={order.storeName} storeUrl={order.storeUrl}>
+      <Intro text={intro} />
+      <Title>{copy.title}</Title>
+      <Paragraph>{copy.body(order.orderName)}</Paragraph>
+      {trackable?.number && (
+        <Paragraph>
+          {trackable.company ? `${trackable.company} tracking number: ` : "Tracking number: "}
+          {trackable.number}
+        </Paragraph>
+      )}
+      <Cta href={trackable?.url || order.statusUrl}>{trackable?.url ? "Track your shipment" : "View your order"}</Cta>
+      <LineItems lines={items} currency={order.currency} />
+      {location ? <AddressBlock title={location.name} lines={location.address} /> : <AddressBlock title="Shipping address" lines={order.shippingAddress} />}
     </EmailLayout>
   );
 }
@@ -204,6 +272,55 @@ export function GiftCardCreatedEmail({
       <Text style={{ fontSize: "24px", fontWeight: 700, letterSpacing: "3px", margin: "16px 0", fontFamily: "monospace" }}>{code}</Text>
       {expiresOn ? <Paragraph>This gift card expires on {expiresOn}.</Paragraph> : <Paragraph>This gift card doesn&apos;t expire.</Paragraph>}
       <Cta href={storeUrl}>Visit the store</Cta>
+    </EmailLayout>
+  );
+}
+
+/**
+ * The first thing a new storefront account hears from the store.
+ *
+ * Deliberately thin: it says the account exists, where to find it, and how signing in works — this
+ * store has no passwords, so a customer who is not told to expect a code is a customer who assumes
+ * they forgot one. Nothing is sold here; the merchant's own intro message is where an offer belongs.
+ */
+export function CustomerWelcomeEmail({ storeName, storeUrl, accountUrl, firstName, intro }: { storeName: string; storeUrl: string; accountUrl: string; firstName: string | null } & WithIntro) {
+  return (
+    <EmailLayout preview={`Your ${storeName} account is ready`} storeName={storeName} storeUrl={storeUrl}>
+      <Intro text={intro} />
+      <Title>{firstName ? `Welcome, ${firstName}` : `Welcome to ${storeName}`}</Title>
+      <Paragraph>Your account is ready. It keeps your order history and your saved addresses in one place, so checking out next time takes a moment.</Paragraph>
+      <Paragraph>There&apos;s no password to remember: enter your email address and we&apos;ll send you a one-time code to sign in with.</Paragraph>
+      <Cta href={accountUrl}>View your account</Cta>
+    </EmailLayout>
+  );
+}
+
+/**
+ * A card declined at checkout, to the people who get the new-order notifications.
+ *
+ * Staff-facing, like StaffNewOrderEmail, and written as a prompt rather than an alarm: a decline is
+ * usually the buyer's bank, and the checkout is still there to be paid. What it carries is what a
+ * follow-up needs — who, how much, and the link to the abandoned checkout in the admin.
+ */
+export function StaffPaymentFailedEmail({
+  storeName,
+  storeUrl,
+  adminUrl,
+  customerEmail,
+  total,
+  currency,
+  items,
+  intro,
+}: WithIntro & { storeName: string; storeUrl: string; adminUrl: string; customerEmail: string | null; total: number; currency: string; items: EmailOrder["lines"] }) {
+  return (
+    <EmailLayout preview={`A card payment of ${money(total, currency)} failed at checkout`} storeName={storeName} storeUrl={storeUrl}>
+      <Intro text={intro} />
+      <Title>A payment failed at checkout</Title>
+      <Paragraph>
+        {customerEmail ?? "A customer"} tried to pay {money(total, currency)} and their card was declined. The checkout is still open, so they can pay with another card — or you can reach out.
+      </Paragraph>
+      <Cta href={adminUrl}>Open the checkout in admin</Cta>
+      {items.length > 0 && <LineItems lines={items} currency={currency} />}
     </EmailLayout>
   );
 }

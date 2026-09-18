@@ -3,6 +3,7 @@ import { customerUpdateSchema } from "@/lib/customers/schemas";
 import { idParamSchema } from "@/lib/schemas/api-tokens";
 import { kickJobs } from "@/server/jobs/kick";
 import { authenticateAdmin } from "@/server/api/auth";
+import { apiActor } from "@/server/api/actor";
 import { ApiError, apiOk, assertApiVersion, readRawJson, withApiRoute } from "@/server/api/http";
 import { adminCustomer } from "@/server/api/serialize";
 
@@ -31,7 +32,7 @@ export const PATCH = withApiRoute(async (request: Request, ctx: Ctx) => {
   const patch = customerUpdateSchema.parse(await readRawJson(request));
   const existing = await getCustomerProfile(store.id, customerId);
   if (!existing) throw new ApiError("not_found", "Customer not found");
-  const { changed } = await updateCustomer(store.id, customerId, patch, token.userId);
+  const { changed } = await updateCustomer(store.id, customerId, patch, apiActor(token));
   kickJobs();
   return apiOk({ id: customerId, changed }, { headers: rateHeaders });
 });

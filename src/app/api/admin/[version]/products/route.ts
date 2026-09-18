@@ -2,6 +2,7 @@ import { listProducts, saveProduct, type ProductListQuery } from "@/server/modul
 import { productInputSchema } from "@/lib/schemas/product";
 import { kickJobs } from "@/server/jobs/kick";
 import { authenticateAdmin } from "@/server/api/auth";
+import { apiActor } from "@/server/api/actor";
 import { apiOk, assertApiVersion, pageInfo, readEnum, readPage, readQuery, readRawJson, withApiRoute } from "@/server/api/http";
 import { adminProductListItem } from "@/server/api/serialize";
 
@@ -34,7 +35,7 @@ export const POST = withApiRoute(async (request: Request, ctx: RouteContext<"/ap
   assertApiVersion(version);
   const { store, token, rateHeaders } = await authenticateAdmin(request, { resource: "products", action: "write" });
   const input = productInputSchema.parse(await readRawJson(request));
-  const product = await saveProduct(store.id, null, input, token.userId);
+  const product = await saveProduct(store.id, null, input, apiActor(token));
   kickJobs();
   return apiOk(
     { id: product.id, handle: product.handle },

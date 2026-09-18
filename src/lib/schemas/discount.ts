@@ -51,6 +51,8 @@ export const discountInputSchema = z
     appliesOncePerCustomer: z.boolean().default(false),
     destinationSelectionType: z.enum(["ALL", "COUNTRIES"]).default("ALL"),
     destinationCountryCodes: z.array(z.string().trim().length(2).toUpperCase()).max(250).default([]),
+    /** Also ship free to every country only the store's rest-of-world zone covers. */
+    includeRestOfWorld: z.boolean().default(false),
     maximumShippingPrice: z.number().int().min(0).nullable().default(null),
     startsAt: z.coerce.date(),
     endsAt: z.coerce.date().nullable().default(null),
@@ -78,6 +80,11 @@ export const discountInputSchema = z
     if (v.minimumRequirementType === "QUANTITY" && !v.minimumQuantity) ctx.addIssue({ code: "custom", path: ["minimumQuantity"], message: "Enter a minimum quantity" });
     if (v.customerSelectionType === "CUSTOMERS" && v.customerIds.length === 0) ctx.addIssue({ code: "custom", path: ["customerIds"], message: "Select customers" });
     if (v.destinationSelectionType === "COUNTRIES" && v.destinationCountryCodes.length === 0) ctx.addIssue({ code: "custom", path: ["destinationCountryCodes"], message: "Select countries" });
+    // "the rest of the world" only means something for free shipping to a list of countries: with
+    // ALL countries there is no rest, and the other kinds never look at the destination. The form
+    // hides the checkbox there, so a payload that still carries it is normalised rather than
+    // rejected — the same shape saveDiscount stores.
+    if (v.kind !== "FREE_SHIPPING" || v.destinationSelectionType !== "COUNTRIES") v.includeRestOfWorld = false;
     if (v.endsAt && v.endsAt <= v.startsAt) ctx.addIssue({ code: "custom", path: ["endsAt"], message: "End date must be after the start date" });
   });
 

@@ -13,13 +13,10 @@ import "server-only";
  *
  * Neither actor column on Event is a foreign key, so an app's row simply leaves `userId` null.
  *
- * Still to do, and deliberately not done here (the activity-log-attribution item owns it): the
- * Admin API routes under src/app/api/admin/[version] still pass `token.userId` into those services,
- * so an app's writes are still recorded as a person until they pass `{ kind: "app", title }` built
- * from the token they already resolved (src/server/api/auth.ts returns its `name`). Three
- * assertions in tests/integration/api-tokens.test.ts pin today's behaviour and have to move with
- * them, and the activity log's Staff column (settings/activity/activity-log.tsx) still renders
- * `userName`, so an app row shows an em dash there until that item reads `actor` instead.
+ * Both halves are now wired up. The Admin API routes under src/app/api/admin/[version] pass
+ * `apiActor(token)` (src/server/api/actor.ts), which names the token rather than the person who
+ * created it, and the activity log reads `ActivityRow.actor` instead of `userName`, so an app's
+ * write is named in the "Made by" column instead of showing an em dash.
  */
 export type StaffOrAppActor = { kind: "user"; id: string; name: string } | { kind: "app"; title: string };
 

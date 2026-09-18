@@ -8,6 +8,7 @@ import { disputeNeedsAttention, disputeOutcome, disputeReasonLabel, disputeStage
 import { getStripe } from "@/server/payments/stripe";
 import { releaseCartReservations } from "@/server/modules/inventory/reservations";
 import { releaseCartGiftCardHolds } from "@/server/modules/gift-cards";
+import { enqueueEmailOnce } from "@/server/modules/notifications/enqueue";
 import { afterOrderPlaced, placeOrder } from "@/server/modules/orders/place";
 import { logOrderEvent } from "@/server/modules/orders/core";
 import { recomputeOrder, settleRefundTotal } from "@/server/modules/orders/operations";
@@ -391,7 +392,17 @@ export async function handleStripeEvent(event: Stripe.Event): Promise<WebhookOut
       if (!cart || cart.order || cart.stripePaymentIntentId !== pi.id) return { status: "IGNORED" };
       // the intent returns to requires_payment_method and can still be paid with another card: the stock
       // hold stays until it expires, the checkout changes or the intent is cancelled
-      await db.cart.update({ where: { id: cart.id }, data: { stripePaymentIntentStatus: pi.status } });
+      await db.$transaction(async (tx) => {
+        await tx.cart.update({ where: { id: cart.id }, data: { stripePaymentIntentStatus: pi.status } });
+        // Tell the staff, once per decline. Keyed on the Stripe *event* rather than on the intent or
+        // the cart: a buyer whose first card is declined usually retries on the same intent (it goes
+        // back to requires_payment_method and `startPayment` reuses it), so an intent key would
+        // report the first decline and silently swallow every one after it. `enqueueEmailOnce`
+        // rather than a plain uniqueKey because this handler is re-entered by design: Stripe
+        // redelivers after a 500, and `runStripeEventMaintenance` replays an event that failed —
+        // both carry the same event id, and neither is news.
+        await enqueueEmailOnce(tx, { kind: "STAFF_PAYMENT_FAILED", cartId: cart.id }, { storeId: cart.storeId, uniqueKey: `staff-payment-failed:${event.id}` });
+      });
       return { status: "PROCESSED", storeId: cart.storeId };
     }
     case "payment_intent.canceled": {

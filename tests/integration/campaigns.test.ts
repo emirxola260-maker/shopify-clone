@@ -31,6 +31,7 @@ import {
   type CampaignContent,
 } from "@/server/modules/campaigns";
 import { saveProduct } from "@/server/modules/products";
+import { listActivity } from "@/server/modules/staff/activity";
 import { campaignBlockView, campaignStore } from "@/server/modules/campaigns/render";
 import type { ProductInput, VariantInput } from "@/lib/schemas/product";
 import { createTestStore } from "../support/fixtures";
@@ -308,6 +309,10 @@ describe("sending", () => {
       const done = await db.event.findFirst({ where: { storeId: mine.store.id, action: "campaign_sent" } });
       expect(done?.attributeToApp).toBe(true);
       expect(done?.appTitle).toBe("Campaigns");
+      // and that is what the activity log shows: the sender names itself, where a row with no user
+      // id used to arrive there as nobody at all
+      const logged = await listActivity(mine.store.id, { page: 1 });
+      expect(logged.rows.find((r) => r.action === "campaign_sent")?.actor).toEqual({ kind: "app", title: "Campaigns" });
     } finally {
       await mine.cleanup();
     }

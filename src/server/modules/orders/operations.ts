@@ -24,6 +24,8 @@ import {
 } from "@/lib/commerce/order-status";
 import { distributeRefundAcrossTransactions, suggestRefund, type RefundRequest } from "@/lib/commerce/refunds";
 import { refundedFulfilledUnits, restockableFulfilledUnits, type ReturnState } from "@/lib/commerce/returns";
+import { DELIVERY_EVENT_NOTIFICATION, type DeliveryEventStatus } from "@/server/modules/notifications/catalog";
+import { enqueueEmailOnce } from "@/server/modules/notifications/enqueue";
 import { emitWebhook } from "@/server/modules/webhooks/emit";
 import { kickWebhooks } from "@/server/modules/webhooks/kick";
 import { orderPayload, refundPayload, fulfillmentPayload, returnPayload } from "@/server/modules/webhooks/payloads";
@@ -413,15 +415,46 @@ export async function updateTracking(storeId: string, fulfillmentId: string, tra
   return done(storeId, f.orderId);
 }
 
-/** Record delivery progress (in transit, delivered, picked up …). */
-export async function addFulfillmentEvent(storeId: string, fulfillmentId: string, status: "IN_TRANSIT" | "OUT_FOR_DELIVERY" | "DELIVERED" | "PICKED_UP" | "ATTEMPTED_DELIVERY" | "FAILURE", userId: string | null) {
+/**
+ * Record delivery progress (in transit, delivered, picked up …).
+ *
+ * `notify` is the merchant's choice, made in the status dialog on the order page, and it is the
+ * only thing it decides: the event, the display status and the timeline entry are written either
+ * way, because they are the store's record of the shipment and not a message to anybody. The email
+ * is armed inside the same transaction as the event that justifies it — `createFulfillment` above
+ * does the same at :341 — so a queue that drains between the two can never mail about a status the
+ * database does not hold.
+ *
+ * A double click sends one email; marking the *same* status again later sends another, because it
+ * is a second piece of news (a parcel back at the depot is "in transit" twice). The two are told
+ * apart by the status guard on the `Fulfillment` update, not by the email's key.
+ *
+ * Two of the six statuses have no notification at all (see DELIVERY_EVENT_NOTIFICATION), so
+ * `notify: true` for an attempted or failed delivery records the status and sends nothing.
+ */
+export async function addFulfillmentEvent(storeId: string, fulfillmentId: string, status: DeliveryEventStatus, notify: boolean, userId: string | null) {
   const f = await db.fulfillment.findFirst({ where: { id: fulfillmentId, storeId } });
   if (!f) throw new UserError("Fulfillment not found");
+  const kind = DELIVERY_EVENT_NOTIFICATION[status];
   await db.$transaction(async (tx) => {
-    await tx.fulfillmentEvent.create({ data: { storeId, fulfillmentId, status } });
-    await tx.fulfillment.update({ where: { id: fulfillmentId }, data: { displayStatus: status, deliveredAt: status === "DELIVERED" || status === "PICKED_UP" ? new Date() : undefined } });
+    const event = await tx.fulfillmentEvent.create({ data: { storeId, fulfillmentId, status }, select: { id: true } });
+    // The guard is what decides whether an email is owed, so it is on the write rather than on the
+    // key: a status the fulfillment is already in claims nothing, which is the double click, while a
+    // genuine change claims the row and earns its mail. (A parcel that went out for delivery and
+    // came back to the depot is marked "in transit" a second time, and the customer has to be told
+    // a second time.) A concurrent double click races here, on the row, not on `Job.uniqueKey`:
+    // Postgres re-checks the condition after the first commit, so the loser claims nothing.
+    const claimed = await tx.fulfillment.updateMany({
+      where: { id: fulfillmentId, storeId, displayStatus: { not: status } },
+      data: { displayStatus: status, deliveredAt: status === "DELIVERED" || status === "PICKED_UP" ? new Date() : undefined },
+    });
     await logOrderEvent(tx, storeId, f.orderId, "fulfillment_event", `${f.name} marked as ${status.toLowerCase().replace(/_/g, " ")}`, { userId });
     await emitOrderUpdated(tx, storeId, f.orderId);
+    if (notify && kind && claimed.count > 0) {
+      // keyed on the event row this transaction just wrote, so a redelivery of *this* send is
+      // dropped while a later change of status arms a fresh one
+      await enqueueEmailOnce(tx, { kind, orderId: f.orderId, fulfillmentId }, { storeId, uniqueKey: `delivery-update:${event.id}` });
+    }
   });
   return done(storeId, f.orderId);
 }

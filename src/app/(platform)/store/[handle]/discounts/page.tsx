@@ -82,6 +82,7 @@ export default suspended(async function DiscountsPage({ params, searchParams }: 
           appliesOncePerCustomer: d.appliesOncePerCustomer,
           destinationSelectionType: d.destinationSelectionType,
           countries: d.destinationCountryCodes,
+          includeRestOfWorld: d.includeRestOfWorld,
           maximumShippingPrice: d.maximumShippingPrice,
           combinesWithProductDiscounts: d.combinesWithProductDiscounts,
           combinesWithOrderDiscounts: d.combinesWithOrderDiscounts,

@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 /**
  * The job queue's clock. Every DateTime column holds UTC without a zone; the raw SQL that claims
@@ -9,8 +9,10 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { db } from "@/server/db";
-import { STALE_MS, enqueue, registerJobHandler, runJobs } from "@/server/jobs";
+import { STALE_MS, enqueue, listStoreJobs, queueHealth, registerJobHandler, retryJob, runJobs } from "@/server/jobs";
 import { claimAndEnqueue, type ClaimAndEnqueueInput } from "@/server/jobs/scan";
+import { UserError } from "@/lib/action";
+import { GET as healthGET } from "@/app/api/health/route";
 import { createTestStore } from "../support/fixtures";
 
 let ctx: Awaited<ReturnType<typeof createTestStore>>;
@@ -187,5 +189,181 @@ describe("the stale window against the cron cadence", () => {
     expect(STALE_MS).toBeLessThan(intervalMs);
     // not merely less: a window that only just fits gives a killed run no margin at all
     expect(STALE_MS).toBeLessThanOrEqual(intervalMs / 2);
+  });
+});
+
+/**
+ * The health probe, which exists so that "is it up?" stops meaning "run the housekeeping".
+ * docs/DEPLOY.md's only post-deploy check used to be a GET of /api/cron/jobs, and that route
+ * releases expired reservations, retries webhooks, starts due campaigns and drains the queue — a
+ * monitor pointed at it would have been doing real work on every ping. So the first thing asserted
+ * here is a negative: the probe enqueues nothing and runs nothing.
+ */
+describe("the health probe", () => {
+  const SECRET = "health-probe-test-secret";
+  let realSecret: string | undefined;
+
+  beforeAll(() => {
+    realSecret = process.env.CRON_SECRET;
+    process.env.CRON_SECRET = SECRET;
+  });
+
+  afterAll(() => {
+    if (realSecret === undefined) delete process.env.CRON_SECRET;
+    else process.env.CRON_SECRET = realSecret;
+  });
+
+  const call = (token?: string) =>
+    healthGET(new Request("https://shopcraft.test/api/health", { headers: token === undefined ? {} : { authorization: `Bearer ${token}` } }));
+
+  it("answers ok, and tells an anonymous caller nothing else about the store", async () => {
+    const response = await call();
+    expect(response.status).toBe(200);
+    expect(response.headers.get("cache-control")).toContain("no-store");
+    expect(await response.json()).toEqual({ ok: true });
+  });
+
+  it("gives the queue's counters to a caller holding CRON_SECRET", async () => {
+    const response = await call(SECRET);
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as Record<string, unknown>;
+    expect(body.ok).toBe(true);
+    expect(body.db).toBe("up");
+    expect(typeof body.pendingJobs).toBe("number");
+    expect(typeof body.failedJobs24h).toBe("number");
+    // null when nothing is waiting, a non-negative lateness in milliseconds when something is
+    expect(body.oldestPendingAgeMs === null || typeof body.oldestPendingAgeMs === "number").toBe(true);
+  });
+
+  it("treats a wrong secret as an anonymous caller rather than refusing", async () => {
+    const response = await call("not-the-secret");
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ ok: true });
+  });
+
+  it("runs no job and enqueues nothing, unlike the cron route", async () => {
+    const tag = `health-${Date.now().toString(36)}`;
+    // due a second ago and top priority: any drain at all would take this one first
+    await enqueue(db, "EXPORT_CSV", { tag }, { storeId: storeId(), priority: 1, runAt: new Date(Date.now() - 1000), uniqueKey: tag });
+    const before = await db.job.count();
+
+    await call(SECRET);
+    await call();
+
+    expect(await db.job.count()).toBe(before);
+    const mine = await db.job.findUniqueOrThrow({ where: { uniqueKey: tag } });
+    expect(mine.status).toBe("PENDING");
+    expect(mine.attempts).toBe(0);
+    expect(ran).not.toContain(tag);
+    // and the counters saw it
+    const counted = (await (await call(SECRET)).json()) as { pendingJobs: number; oldestPendingAgeMs: number };
+    expect(counted.pendingJobs).toBeGreaterThan(0);
+    expect(counted.oldestPendingAgeMs).toBeGreaterThanOrEqual(0);
+
+    await db.job.delete({ where: { id: mine.id } });
+  });
+
+  it("answers 503 when the database cannot be reached, which is the whole point of the probe", async () => {
+    const down = vi.spyOn(db, "$queryRaw").mockRejectedValueOnce(new Error("connection refused"));
+    try {
+      const response = await call();
+      expect(response.status).toBe(503);
+      expect(await response.json()).toEqual({ ok: false });
+    } finally {
+      down.mockRestore();
+    }
+
+    // a trusted caller is told what went wrong, because they are the one who can fix it
+    const alsoDown = vi.spyOn(db, "$queryRaw").mockRejectedValueOnce(new Error("connection refused"));
+    try {
+      const response = await call(SECRET);
+      expect(response.status).toBe(503);
+      expect(await response.json()).toMatchObject({ ok: false, db: "down", error: expect.stringContaining("connection refused") });
+    } finally {
+      alsoDown.mockRestore();
+    }
+  });
+
+  it("reads the queue through the same function the probe uses", async () => {
+    const health = await queueHealth();
+    expect(health.db).toBe("up");
+    expect(Number.isInteger(health.pendingJobs)).toBe(true);
+    expect(Number.isInteger(health.failedJobs24h)).toBe(true);
+  });
+});
+
+/**
+ * Settings › Jobs. Until this list existed, a SEND_EMAIL job that used up its eight attempts was
+ * written to console.error on a server nobody reads and shown in no screen at all: the merchant's
+ * only symptom was mail that never arrived.
+ */
+describe("the queue a merchant can see", () => {
+  const FAILING = "Handler blew up on purpose";
+
+  /** A job of this store that fails once and is out of attempts, plus the row it left behind. */
+  async function failOneJob(tag: string) {
+    registerJobHandler("EXPORT_CSV", async (job) => {
+      if (job.payload.tag === tag) throw new Error(FAILING);
+      ran.push(String(job.payload.tag));
+    });
+    await enqueue(db, "EXPORT_CSV", { tag }, { storeId: storeId(), priority: 1, uniqueKey: tag, maxAttempts: 1 });
+    await runJobs({ maxJobs: 5, budgetMs: 10_000 });
+    return db.job.findUniqueOrThrow({ where: { uniqueKey: tag } });
+  }
+
+  it("shows a job that used up its attempts, with the handler's own message", async () => {
+    const tag = `failed-${Date.now().toString(36)}`;
+    const row = await failOneJob(tag);
+    expect(row.status).toBe("FAILED");
+
+    const { rows, counts } = await listStoreJobs(storeId(), {});
+    const listed = rows.find((r) => r.id === row.id);
+    expect(listed).toMatchObject({ type: "EXPORT_CSV", status: "FAILED", attempts: 1, maxAttempts: 1 });
+    expect(listed?.lastError).toContain(FAILING);
+    expect(counts.failed).toBeGreaterThan(0);
+
+    await db.job.delete({ where: { id: row.id } });
+  });
+
+  it("shows this store's jobs and nobody else's, and never the platform's own", async () => {
+    const other = await createTestStore("Someone else's queue");
+    try {
+      const mine = await enqueue(db, "EXPORT_CSV", { tag: "mine" }, { storeId: storeId(), runAt: new Date(Date.now() + 3600_000), uniqueKey: `scope-mine-${Date.now().toString(36)}` });
+      const theirs = await enqueue(db, "EXPORT_CSV", { tag: "theirs" }, { storeId: other.store.id, runAt: new Date(Date.now() + 3600_000), uniqueKey: `scope-theirs-${Date.now().toString(36)}` });
+      // storeId null is a platform-level job (see the comment on listStoreJobs): no store's staff owns it
+      const platform = await enqueue(db, "EXPORT_CSV", { tag: "platform" }, { storeId: null, runAt: new Date(Date.now() + 3600_000), uniqueKey: `scope-platform-${Date.now().toString(36)}` });
+
+      const ids = (await listStoreJobs(storeId(), {})).rows.map((r) => r.id);
+      expect(ids).toContain(mine.id);
+      expect(ids).not.toContain(theirs.id);
+      expect(ids).not.toContain(platform.id);
+
+      await db.job.deleteMany({ where: { id: { in: [mine.id, theirs.id, platform.id] } } });
+    } finally {
+      await other.cleanup();
+    }
+  });
+
+  it("re-arms a failed job, and refuses one that belongs to another store", async () => {
+    const other = await createTestStore("Not my job");
+    try {
+      const tag = `retry-${Date.now().toString(36)}`;
+      const row = await failOneJob(tag);
+      expect(row.status).toBe("FAILED");
+
+      // another store's staff cannot reach it: same id, wrong store
+      await expect(retryJob(other.store.id, row.id)).rejects.toThrow(UserError);
+      expect((await db.job.findUniqueOrThrow({ where: { id: row.id } })).status).toBe("FAILED");
+
+      await retryJob(storeId(), row.id);
+      const rearmed = await db.job.findUniqueOrThrow({ where: { id: row.id } });
+      expect(rearmed).toMatchObject({ status: "PENDING", attempts: 0, lastError: null, finishedAt: null, lockedBy: null });
+      // and a job that is not FAILED is not something to retry
+      await expect(retryJob(storeId(), row.id)).rejects.toThrow(UserError);
+
+      await db.job.delete({ where: { id: row.id } });
+    } finally {
+      await other.cleanup();
+    }
   });
 });

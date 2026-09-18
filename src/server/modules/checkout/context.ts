@@ -121,6 +121,7 @@ export function toDiscountDefinition(d: DiscountRow): DiscountDefinition {
     maximumShippingPrice: d.maximumShippingPrice,
     destinationSelectionType: d.destinationSelectionType,
     destinationCountryCodes: d.destinationCountryCodes,
+    includeRestOfWorld: d.includeRestOfWorld,
     items: d.items.map((i) => ({ role: i.role, productId: i.productId, variantId: i.variantId, collectionId: i.collectionId })),
     customerIds: d.customers.map((c) => c.customerId),
   };

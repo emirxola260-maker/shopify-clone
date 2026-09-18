@@ -1,7 +1,8 @@
 import "server-only";
 import { randomUUID } from "node:crypto";
-import type { Prisma } from "@/generated/prisma/client";
+import type { JobStatus, Prisma } from "@/generated/prisma/client";
 import { db } from "@/server/db";
+import { UserError } from "@/lib/action";
 
 // Mirrors the Postgres `JobType` enum: a new job type needs an enum-value migration *and* a line here.
 export type JobType =
@@ -142,4 +143,103 @@ export async function runJobs({ maxJobs = 50, budgetMs = 20_000 } = {}) {
     }
   }
   return { processed, failed };
+}
+
+// ───────────── reading the queue ─────────────
+
+/**
+ * What the health probe reports about the queue, for the whole deployment rather than one store.
+ *
+ * `oldestPendingAgeMs` is how long the oldest *due* job has been waiting — null when nothing is due.
+ * That is the number that says the drain has stopped: a backlog of jobs scheduled for tomorrow is
+ * not a problem, one job three hours late is. The arithmetic happens in Postgres against
+ * `(now() at time zone 'UTC')`, because `Job.runAt` is `timestamp without time zone` holding UTC and
+ * this server's clock and the database's are not the same clock.
+ */
+export type QueueHealth = { db: "up"; pendingJobs: number; oldestPendingAgeMs: number | null; failedJobs24h: number };
+
+export async function queueHealth(): Promise<QueueHealth> {
+  const [row] = await db.$queryRaw<{ pending: bigint; oldestDueAgeMs: number | null; failed24h: bigint }[]>`
+    SELECT
+      count(*) FILTER (WHERE "status" = 'PENDING') AS "pending",
+      EXTRACT(EPOCH FROM ((now() at time zone 'UTC') - min("runAt") FILTER (WHERE "status" = 'PENDING' AND "runAt" <= (now() at time zone 'UTC')))) * 1000 AS "oldestDueAgeMs",
+      count(*) FILTER (WHERE "status" = 'FAILED' AND "finishedAt" >= (now() at time zone 'UTC') - interval '24 hours') AS "failed24h"
+    FROM "Job"`;
+  return {
+    db: "up",
+    pendingJobs: Number(row?.pending ?? 0),
+    // EXTRACT yields a numeric, which the driver hands back as a number or a string depending on
+    // its scale; Number() takes both, and null stays null because nothing was due
+    oldestPendingAgeMs: row?.oldestDueAgeMs == null ? null : Math.max(0, Math.round(Number(row.oldestDueAgeMs))),
+    failedJobs24h: Number(row?.failed24h ?? 0),
+  };
+}
+
+/** One row of Settings › Jobs. Dates are raw; the page formats them in the store's time zone. */
+export type StoreJobRow = {
+  id: string;
+  type: JobType;
+  status: JobStatus;
+  attempts: number;
+  maxAttempts: number;
+  runAt: Date;
+  finishedAt: Date | null;
+  lastError: string | null;
+  createdAt: Date;
+};
+
+export const STORE_JOBS_PAGE_SIZE = 100;
+
+/**
+ * The jobs of one store, newest first, for Settings › Jobs.
+ *
+ * **`Job.storeId` is nullable and this list shows only rows that carry this store's id.** A job with
+ * no store is platform-level work (a rate-window sweep, a cleanup that belongs to the deployment
+ * rather than to any merchant); showing it to a store's staff would tell them about machinery they
+ * neither own nor can act on, and the retry below would let one store's staff re-arm it. The
+ * deployment's own view of those rows is the health probe, which counts every job of every store.
+ *
+ * With no status filter the list shows the jobs that have not finished — PENDING, RUNNING and
+ * FAILED. A SUCCEEDED job is history, and history is what the retention sweep deletes; asking for
+ * one explicitly still works.
+ */
+export async function listStoreJobs(storeId: string, filters: { status?: JobStatus; type?: JobType }): Promise<{ rows: StoreJobRow[]; counts: { pending: number; failed: number } }> {
+  const where: Prisma.JobWhereInput = {
+    storeId,
+    ...(filters.type ? { type: filters.type } : {}),
+    ...(filters.status ? { status: filters.status } : { status: { in: ["PENDING", "RUNNING", "FAILED"] } }),
+  };
+  const [rows, pending, failed] = await Promise.all([
+    db.job.findMany({
+      where,
+      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+      take: STORE_JOBS_PAGE_SIZE,
+      select: { id: true, type: true, status: true, attempts: true, maxAttempts: true, runAt: true, finishedAt: true, lastError: true, createdAt: true },
+    }),
+    db.job.count({ where: { storeId, status: "PENDING" } }),
+    db.job.count({ where: { storeId, status: "FAILED" } }),
+  ]);
+  return { rows: rows as StoreJobRow[], counts: { pending, failed } };
+}
+
+/**
+ * Put a failed job back in the queue: a fresh attempt budget, due now, its last error cleared.
+ *
+ * The write is a status- and store-guarded `updateMany` rather than an `update` on the id, so the
+ * worst a wrong id can do is change nothing. Two things it deliberately cannot touch: a job of
+ * another store (the `storeId` in the where clause is this store's, and a platform job's is null,
+ * which matches nothing), and a job that is not FAILED — re-arming a PENDING one would reset the
+ * backoff that is keeping it from hammering whatever it failed against.
+ */
+export async function retryJob(storeId: string, jobId: string): Promise<{ id: string; type: JobType }> {
+  const job = await db.job.findFirst({ where: { id: jobId, storeId }, select: { id: true, type: true, status: true } });
+  if (!job) throw new UserError("Job not found");
+  if (job.status !== "FAILED") throw new UserError("Only a job that has given up can be retried");
+  const { count } = await db.job.updateMany({
+    where: { id: jobId, storeId, status: "FAILED" },
+    data: { status: "PENDING", attempts: 0, runAt: new Date(), lastError: null, finishedAt: null, lockedAt: null, lockedBy: null },
+  });
+  // the drain took it back between the read and the write: nothing to do, and nothing to apologise for
+  if (count === 0) throw new UserError("That job is already running again");
+  return { id: job.id, type: job.type as JobType };
 }

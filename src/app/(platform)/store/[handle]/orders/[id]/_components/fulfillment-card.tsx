@@ -32,6 +32,11 @@ export function FulfillmentCard({ handle, fulfillment: f, currency, canWrite, ha
   const { pending, run } = useOrderAction();
   const [trackingOpen, setTrackingOpen] = useState(false);
   const [cancelOpen, setCancelOpen] = useState(false);
+  /**
+   * Recording a delivery status now offers to tell the customer, so the choice has to be made
+   * somewhere: the menu item opens the dialog below instead of firing straight away.
+   */
+  const [marking, setMarking] = useState<DeliveryEventStatus | null>(null);
   const href = f.tracking ? trackingHref(f.tracking) : null;
   const heading = f.isPickup ? (f.displayStatus === "PICKED_UP" ? "Picked up" : "Ready for pickup") : "Fulfilled";
   const delivered = f.displayStatus === "DELIVERED" || f.displayStatus === "PICKED_UP";
@@ -40,12 +45,10 @@ export function FulfillmentCard({ handle, fulfillment: f, currency, canWrite, ha
     () => () => {
       setTrackingOpen(false);
       setCancelOpen(false);
+      setMarking(null);
     },
     [],
   );
-
-  const mark = (status: DeliveryEventStatus) =>
-    run(() => addFulfillmentEventAction(handle, f.id, status), { success: `${f.name} marked as ${DELIVERY_STATUS_LABELS[status].toLowerCase()}` });
 
   return (
     <section className="p-card" aria-label={`${heading} ${f.name}`}>
@@ -69,11 +72,11 @@ export function FulfillmentCard({ handle, fulfillment: f, currency, canWrite, ha
                 {!f.isPickup && <DropdownMenuItem onClick={() => setTrackingOpen(true)}>{f.tracking ? "Edit tracking" : "Add tracking"}</DropdownMenuItem>}
                 {!f.isPickup &&
                   SHIPPING_EVENTS.filter((e) => e.status !== f.displayStatus && !delivered).map((e) => (
-                    <DropdownMenuItem key={e.status} onClick={() => mark(e.status)}>
+                    <DropdownMenuItem key={e.status} onClick={() => setMarking(e.status)}>
                       {e.label}
                     </DropdownMenuItem>
                   ))}
-                {f.isPickup && f.displayStatus !== "PICKED_UP" && <DropdownMenuItem onClick={() => mark("PICKED_UP")}>Mark as picked up</DropdownMenuItem>}
+                {f.isPickup && f.displayStatus !== "PICKED_UP" && <DropdownMenuItem onClick={() => setMarking("PICKED_UP")}>Mark as picked up</DropdownMenuItem>}
                 <DropdownMenuSeparator />
                 <DropdownMenuItem variant="destructive" onClick={() => setCancelOpen(true)}>
                   Cancel fulfillment
@@ -140,6 +143,8 @@ export function FulfillmentCard({ handle, fulfillment: f, currency, canWrite, ha
 
       {trackingOpen && <TrackingDialog handle={handle} fulfillment={f} hasEmail={hasEmail} onClose={() => setTrackingOpen(false)} />}
 
+      {marking && <DeliveryStatusDialog handle={handle} fulfillment={f} status={marking} hasEmail={hasEmail} onClose={() => setMarking(null)} />}
+
       <AlertDialog open={cancelOpen} onOpenChange={(o) => !pending && setCancelOpen(o)}>
         <AlertDialogContent>
           <AlertDialogHeader>
@@ -162,6 +167,72 @@ export function FulfillmentCard({ handle, fulfillment: f, currency, canWrite, ha
         </AlertDialogContent>
       </AlertDialog>
     </section>
+  );
+}
+
+/**
+ * Record one delivery status, and decide whether the customer hears about it.
+ *
+ * All four statuses the menu offers have an email of their own, so the checkbox is always there;
+ * an order with no email address disables it and says why, exactly as the tracking dialog does.
+ */
+function DeliveryStatusDialog({
+  handle,
+  fulfillment: f,
+  status,
+  hasEmail,
+  onClose,
+}: {
+  handle: string;
+  fulfillment: FulfillmentView;
+  status: DeliveryEventStatus;
+  hasEmail: boolean;
+  onClose: () => void;
+}) {
+  const [notify, setNotify] = useState(true);
+  const { pending, run } = useOrderAction();
+  const uid = useId();
+  const label = DELIVERY_STATUS_LABELS[status].toLowerCase();
+
+  const save = () =>
+    run(() => addFulfillmentEventAction(handle, f.id, { status, notify: hasEmail && notify }), {
+      success: `${f.name} marked as ${label}`,
+      onSuccess: onClose,
+    });
+
+  return (
+    <Dialog open onOpenChange={(o) => !o && !pending && onClose()}>
+      <DialogContent className="sm:max-w-md">
+        <DialogHeader>
+          <DialogTitle>Mark {f.name} as {label}?</DialogTitle>
+          <DialogDescription>This is recorded on the order either way. The delivery status shown to you and to the customer becomes “{DELIVERY_STATUS_LABELS[status]}”.</DialogDescription>
+        </DialogHeader>
+        <form
+          className="space-y-4"
+          onSubmit={(e) => {
+            e.preventDefault();
+            save();
+          }}
+        >
+          <CheckRow
+            id={`${uid}-notify`}
+            label={`Send a “${DELIVERY_STATUS_LABELS[status]}” email to the customer`}
+            checked={hasEmail && notify}
+            disabled={!hasEmail || pending}
+            onChange={setNotify}
+            help={hasEmail ? undefined : "This order has no email address"}
+          />
+          <DialogFooter>
+            <Button type="button" variant="outline" disabled={pending} onClick={onClose}>
+              Cancel
+            </Button>
+            <Button type="submit" disabled={pending}>
+              {pending ? "Saving…" : `Mark as ${label}`}
+            </Button>
+          </DialogFooter>
+        </form>
+      </DialogContent>
+    </Dialog>
   );
 }
 

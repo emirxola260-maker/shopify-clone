@@ -287,12 +287,25 @@ export async function adjustGiftCardBalance(storeId: string, id: string, input: 
 export async function resendGiftCard(storeId: string, id: string, to: string | null, userId: string | null) {
   const card = await db.giftCard.findFirst({
     where: { id, storeId },
-    select: { id: true, enabled: true, deactivatedAt: true, codeEncrypted: true, recipientEmail: true, customer: { select: { email: true } }, order: { select: { email: true } } },
+    select: {
+      id: true,
+      enabled: true,
+      deactivatedAt: true,
+      codeEncrypted: true,
+      recipientEmail: true,
+      customer: { select: { email: true } },
+      order: { select: { email: true, customer: { select: { emailMarketingState: true } } } },
+    },
   });
   if (!card) throw new UserError("Gift card not found");
   if (!card.enabled || card.deactivatedAt) throw new UserError("Reactivate the gift card before sending it");
   if (!decryptGiftCardCode(card.codeEncrypted)) throw new UserError("This gift card's code can't be recovered, so it can't be sent again. Issue a new gift card instead.");
-  const target = to ?? card.recipientEmail ?? card.customer?.email ?? card.order?.email ?? null;
+  // `Order.email` survives a redaction because it is the record of the sale, which makes it the one
+  // address an erased customer must never be written to again. Falling through to it here would be
+  // the store mailing someone who asked never to hear from it: the resend asks for an address
+  // instead, and the send path suppresses it too if one is typed.
+  const orderEmail = card.order?.customer?.emailMarketingState === "REDACTED" ? null : card.order?.email;
+  const target = to ?? card.recipientEmail ?? card.customer?.email ?? orderEmail ?? null;
   if (!target) throw new GiftCardFieldError("to", "Enter an email to send the gift card to");
   await db.$transaction(async (tx) => {
     // one pending send per address: a double click doesn't send twice, a later resend sends again

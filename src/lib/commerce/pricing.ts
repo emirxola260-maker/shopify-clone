@@ -36,7 +36,7 @@
  */
 import { canCombine, evaluateDiscounts, type DiscountCartLine, type DiscountDefinition, type DiscountEvaluation, type EnteredDiscountCode } from "./discounts";
 import { canSupplyAll, indexStock, routeLines, type InventoryPolicy, type RoutedGroup, type RoutingLocation, type StockLevel, type StockMap } from "./routing";
-import { resolveDeliveryOptions, revalidateDeliveryOption, type DeliveryOption, type DeliveryProfileInput, type PickupAddress, type ShippableLineInput } from "./shipping";
+import { destinationIsRestOfWorld, resolveDeliveryOptions, revalidateDeliveryOption, type DeliveryOption, type DeliveryProfileInput, type PickupAddress, type ShippableLineInput } from "./shipping";
 import { computeTax, pickTaxAddress, type ComputedTaxLine, type TaxAddress, type TaxOverrideInput, type TaxRateInput } from "./tax";
 
 /** A cart line with everything the engines need. */
@@ -167,7 +167,16 @@ function discountLines(lines: readonly PricingLine[]): DiscountCartLine[] {
   return lines.map((l) => ({ id: l.id, productId: l.productId, variantId: l.variantId, collectionIds: l.collectionIds, quantity: l.quantity, unitPrice: l.unitPrice, isGiftCard: l.isGiftCard }));
 }
 
-function runDiscounts(input: PricingInput, automatic: readonly DiscountDefinition[], selectedShippingPrice: number | null, shippingCountryCode: string | null) {
+/**
+ * Where the order ships, as the discount engine needs to see it: the country, and whether that
+ * country is one only the store's rest-of-world zone covers (which is what a "…and the rest of the
+ * world" free-shipping discount asks about). Both are decided once for the whole pricing run.
+ */
+type DiscountDestination = { countryCode: string | null; isRestOfWorld: boolean };
+
+const NO_DESTINATION: DiscountDestination = { countryCode: null, isRestOfWorld: false };
+
+function runDiscounts(input: PricingInput, automatic: readonly DiscountDefinition[], selectedShippingPrice: number | null, destination: DiscountDestination) {
   return evaluateDiscounts({
     lines: discountLines(input.lines),
     codes: input.codes,
@@ -177,7 +186,8 @@ function runDiscounts(input: PricingInput, automatic: readonly DiscountDefinitio
       customerId: input.customerId,
       email: input.email,
       usedDiscountIds: input.usedDiscountIds,
-      shippingCountryCode,
+      shippingCountryCode: destination.countryCode,
+      shippingCountryIsRestOfWorld: destination.isRestOfWorld,
       selectedShippingPrice,
     },
   });
@@ -209,9 +219,9 @@ function shippingPassAutomatic(input: PricingInput, pass1: DiscountEvaluation, s
  * cannot change line results by construction; should a future engine change break that, pass 1 is kept (no shipping
  * discount) rather than pairing shipping priced for one cart with line totals of another.
  */
-function shippingPass(input: PricingInput, pass1: DiscountEvaluation, selectedShippingPrice: number | null, shippingCountryCode: string | null): DiscountEvaluation {
+function shippingPass(input: PricingInput, pass1: DiscountEvaluation, selectedShippingPrice: number | null, destination: DiscountDestination): DiscountEvaluation {
   for (const strict of [false, true]) {
-    const pass2 = runDiscounts(input, shippingPassAutomatic(input, pass1, strict), selectedShippingPrice, shippingCountryCode);
+    const pass2 = runDiscounts(input, shippingPassAutomatic(input, pass1, strict), selectedShippingPrice, destination);
     if (sameLineResults(pass1, pass2)) return pass2;
   }
   return pass1;
@@ -327,16 +337,20 @@ function shipRoutingFor(input: PricingInput, stock: StockMap, pass1: DiscountEva
 
 export function priceCart(input: PricingInput): PricingResult {
   const stock = indexStock(input.stock);
-  // the same destination for both passes, so a destination-restricted code gets the same verdict in each
-  const shippingCountryCode = input.deliveryMode === "SHIP" ? (input.shippingAddress?.countryCode ?? null) : null;
+  // the same destination for both passes, so a destination-restricted code gets the same verdict in each.
+  // "Rest of world" is whatever the delivery engine means by it — the address matched the store's
+  // catch-all zone rather than one that names its country — so it is read off the same zones that
+  // price the rates, not re-derived from a country list.
+  const shipTo = input.deliveryMode === "SHIP" && input.shippingAddress ? { countryCode: input.shippingAddress.countryCode, provinceCode: input.shippingAddress.provinceCode } : null;
+  const destination: DiscountDestination = shipTo ? { countryCode: shipTo.countryCode, isRestOfWorld: destinationIsRestOfWorld(input.profiles, shipTo) } : NO_DESTINATION;
 
   // pass 1: PRODUCT + ORDER discounts decide the cart; delivery options are priced on them
-  const pass1 = runDiscounts(input, input.automatic, null, shippingCountryCode);
+  const pass1 = runDiscounts(input, input.automatic, null, destination);
   const { routing: shipRouting, delivery } = shipRoutingFor(input, stock, pass1);
   const selected = delivery.selected;
 
   // pass 2: the selected price for SHIPPING-class discounts, with the pass-1 PRODUCT/ORDER results kept as they are
-  const evaluation = shippingPass(input, pass1, selected && selected.type !== "NONE" ? selected.price : null, shippingCountryCode);
+  const evaluation = shippingPass(input, pass1, selected && selected.type !== "NONE" ? selected.price : null, destination);
 
   // fulfillment groups follow the chosen pickup location, and so does what counts as out of stock
   const routing =

@@ -135,6 +135,7 @@ function disc(overrides: Partial<DiscountDefinition> & { id: string }): Discount
     maximumShippingPrice: null,
     destinationSelectionType: "ALL",
     destinationCountryCodes: [],
+    includeRestOfWorld: false,
     items: [],
     customerIds: [],
     ...overrides,

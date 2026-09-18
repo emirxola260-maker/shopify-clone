@@ -118,16 +118,20 @@ export async function updateTrackingAction(handle: string, fulfillmentId: string
   });
 }
 
-const deliveryStatusSchema = z.enum(["IN_TRANSIT", "OUT_FOR_DELIVERY", "DELIVERED", "PICKED_UP", "ATTEMPTED_DELIVERY", "FAILURE"]);
+const deliveryEventSchema = z.object({
+  status: z.enum(["IN_TRANSIT", "OUT_FOR_DELIVERY", "DELIVERED", "PICKED_UP", "ATTEMPTED_DELIVERY", "FAILURE"]),
+  /** whether to tell the customer; the dialog only offers it when the order has an email address */
+  notify: z.boolean().default(false),
+});
 
-export async function addFulfillmentEventAction(handle: string, fulfillmentId: string, status: unknown): Promise<ActionResult<string>> {
+export async function addFulfillmentEventAction(handle: string, fulfillmentId: string, raw: unknown): Promise<ActionResult<string>> {
   const id = idSchema.safeParse(fulfillmentId);
   if (!id.success) return fail("Fulfillment not found");
-  const parsed = deliveryStatusSchema.safeParse(status);
+  const parsed = deliveryEventSchema.safeParse(raw);
   if (!parsed.success) return fail("Choose a delivery status");
   return orderAction(async () => {
     const { store, session } = await requireStore(handle, { orders: ["write"] });
-    return addFulfillmentEvent(store.id, id.data, parsed.data, session.user.id);
+    return addFulfillmentEvent(store.id, id.data, parsed.data.status, parsed.data.notify, session.user.id);
   });
 }
 

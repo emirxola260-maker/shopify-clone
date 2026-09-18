@@ -21,7 +21,13 @@ export type ApiActor = {
   name: string;
   storeId: string;
   kind: AccessTokenKind;
-  /** Writes are attributed to the person who created the token (see Appendix N). */
+  /**
+   * Who created the token (`AccessToken.createdByUserId`), which is what the token screens show.
+   *
+   * It is **not** who a write through this API is attributed to: that is the app itself, named by
+   * the token (src/server/api/actor.ts). Crediting the creator signed a name to writes they knew
+   * nothing about, and a token can outlive them.
+   */
   userId: string | null;
   scopes: string[];
 };

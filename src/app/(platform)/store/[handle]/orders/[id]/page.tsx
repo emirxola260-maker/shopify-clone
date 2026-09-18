@@ -12,6 +12,7 @@ import { FulfillmentOrderCard } from "./_components/fulfillment-order-card";
 import { FulfillmentCard } from "./_components/fulfillment-card";
 import { ReturnCard } from "./_components/return-card";
 import { CancelledBanner, RemovedCard } from "./_components/removed-card";
+import { UnfinishedEditBanner } from "./_components/unfinished-edit-banner";
 import { PaymentCard } from "./_components/payment-card";
 import { Timeline } from "./_components/timeline";
 import { NotesCard } from "./_components/notes-card";
@@ -36,6 +37,7 @@ export default suspended(async function OrderPage({ params }: PageProps<"/store/
     customerOrdinal: extras.customerOrdinal,
     draftOrder: extras.draftOrder,
     disputes: extras.disputes,
+    unfinishedEdit: extras.unfinishedEdit,
   });
   const { header, payment, currency } = view;
 
@@ -51,6 +53,8 @@ export default suspended(async function OrderPage({ params }: PageProps<"/store/
       <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_320px] lg:grid-rows-[auto_1fr]">
         <div className="min-w-0 space-y-4 lg:col-start-1">
           {header.cancelled && <CancelledBanner cancelledLabel={header.cancelledLabel} reason={header.cancelReasonLabel} note={header.cancellationNote} />}
+          {/* only staff who may edit can act on it, and only they are told about it */}
+          {view.unfinishedEdit && access.canWrite && <UnfinishedEditBanner edit={view.unfinishedEdit} currency={currency} />}
           {view.fulfillmentOrders.map((fo) => (
             <FulfillmentOrderCard key={fo.id} handle={handle} orderId={header.id} fo={fo} currency={currency} canWrite={access.canWrite} cancelled={header.cancelled} />
           ))}

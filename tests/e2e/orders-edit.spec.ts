@@ -16,7 +16,13 @@ import { createOrder, id, sql } from "../support/order-spec";
  * added one committed), fulfilledQuantity never moves, and a second submit carrying the same edit
  * id — what the screen sends when the first answer is lost — changes nothing at all.
  *
- * Uses the seeded demo store and its seed owner account (local test fixture), and cancels the order
+ * The second test is the other end of the same mechanism: an edit whose second transaction never
+ * ran. Its id is the only thing that can finish it instead of starting a second edit that adds the
+ * same items again, and that id lived in the edit screen alone — so the order page has to hand it
+ * back. It walks that: the banner, the Resume link, the screen adopting the id, and one save that
+ * finishes the one edit.
+ *
+ * Uses the seeded demo store and its seed owner account (local test fixture), and cancels the orders
  * it placed afterwards, so the store's stock and order list are left as they were found.
  */
 
@@ -119,6 +125,31 @@ function edits(orderId: string): EditRow[] {
 }
 
 const refundCount = (orderId: string) => sql<number>(`SELECT count(*) FROM "Refund" WHERE "orderId" = ${id(orderId)}`);
+
+/** Test-only write: run one statement through psql (DATABASE_URL in .env.local). */
+function psql(statement: string) {
+  const url = process.env.DATABASE_URL ?? "";
+  if (!url) throw new Error("DATABASE_URL in .env.local is needed to stage this state");
+  execFileSync("psql", [url, "-X", "-q", "-v", "ON_ERROR_STOP=1", "-c", statement], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+}
+
+/**
+ * Turn the edit the screen just saved back into an edit that was never finished: the `OrderEdit`
+ * row written but `appliedAt` never stamped, its added items already on the order, and no timeline
+ * entry saying it happened. That is exactly what `editOrder` leaves behind when its first
+ * transaction commits and its second is refused.
+ *
+ * Staged rather than provoked, because provoking it needs a shipment to land inside the window
+ * between two transactions of one request, which nothing driving a browser can time. That the
+ * service really leaves this state, and really finishes it without writing the added items twice,
+ * is proved against the real interruption hook in tests/integration/order-edit.test.ts. What this
+ * spec owns is the way back in: without it the id is gone and the merchant adds the items again.
+ */
+function stageInterruptedEdit(orderId: string, editId: string) {
+  psql(`
+    UPDATE "OrderEdit" SET "appliedAt" = NULL WHERE id = ${id(editId)};
+    DELETE FROM "Event" WHERE "subjectType" = 'ORDER' AND "subjectId" = ${id(orderId)} AND action = 'edited';`);
+}
 
 async function login(page: Page) {
   await page.goto(`${APP_URL}/login`);
@@ -275,4 +306,109 @@ test("edit: add a catalogue item and take one unit off; money, stock and a repla
   const paid = money(order.orderId);
   expect(paid.totalReceived - beforePaid.totalReceived).toBe(added);
   expect({ outstanding: paid.totalOutstanding, refunded: paid.totalRefunded }).toEqual({ outstanding: 0, refunded: removed });
+});
+
+/**
+ * The other half of the same story: an edit whose second transaction never ran.
+ *
+ * Its id is what finishes it instead of starting a second edit that adds the same items again, and
+ * that id lived in the edit screen's memory alone — so once the tab is gone the only way back to it
+ * is the order page. This walks that way back: the banner, the Resume link that carries the id, the
+ * screen adopting it, and a save that finishes the one edit rather than writing a second.
+ */
+test("an unfinished edit is found again from the order page, and finishing it adds nothing twice", async ({ page }) => {
+  test.setTimeout(240_000);
+  const order = createOrder({ payment: "paid", lines: 1, quantity: 2, email: BUYER });
+  const facts = orderFacts(order.orderId);
+  expect(facts.lines).toHaveLength(1);
+  const [line] = facts.lines;
+  const extra = addableProduct(order.orderId);
+  const m = (amount: number) => formatMoney(amount, facts.currency);
+  const added = extra.price;
+  const removed = Math.round(line.discountedTotal / 2);
+
+  const orderPath = `/store/demo/orders/${order.orderId}`;
+  const onOrderPage = new RegExp(`${orderPath}$`);
+
+  const teeBefore = stock(order.orderId, line.inventoryItemId, line.locationId);
+  const extraBefore = stock(order.orderId, extra.inventoryItemId, line.locationId);
+
+  await login(page);
+
+  // ── an edit that adds one catalogue item, saved through the screen ──
+  await page.goto(`${APP_URL}${orderPath}/edit`);
+  await expect(page.getByRole("heading", { level: 1, name: "Edit items" })).toBeVisible({ timeout: 60_000 });
+  await page.getByRole("button", { name: "Add items", exact: true }).filter({ visible: true }).click();
+  await expect(page.getByRole("dialog").getByRole("heading", { name: "Select products" })).toBeVisible();
+  await page.getByRole("textbox", { name: "Search products", exact: true }).fill(extra.title);
+  await page.getByRole("dialog").getByRole("checkbox", { name: extra.title, exact: true }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "Add", exact: true }).click();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await expect(summary(page, "Added")).toHaveText(m(added));
+  const save = page.getByRole("button", { name: "Save changes", exact: true }).filter({ visible: true });
+  await save.click();
+  await page.getByRole("alertdialog").getByRole("button", { name: "Save changes", exact: true }).click();
+  await expect(page).toHaveURL(onOrderPage);
+  await expect(visibleText(page, "Order updated", true)).toBeVisible(); // toast
+
+  // ── …and the second transaction that never ran ──
+  const [saved] = edits(order.orderId);
+  expect(saved).toMatchObject({ applied: true, addedTotal: added, addedLines: 1 });
+  stageInterruptedEdit(order.orderId, saved.id);
+
+  // ── the order page is where the lost id comes back from ──
+  await page.reload();
+  const banner = page.getByRole("status", { name: "Unfinished edit" }).filter({ visible: true });
+  await expect(banner).toBeVisible({ timeout: 60_000 });
+  await expect(banner).toContainText(`1 × ${extra.title} is already on this order`);
+
+  // and the edit screen reached the other way — More actions, a bookmark — says the same rather
+  // than quietly letting a new edit add those items a second time
+  await page.goto(`${APP_URL}${orderPath}/edit`);
+  const onEdit = page.getByRole("status", { name: "Unfinished edit" }).filter({ visible: true });
+  await expect(onEdit).toContainText("An earlier edit of this order was never finished", { timeout: 60_000 });
+  await page.goBack();
+  await expect(banner).toBeVisible();
+  await banner.getByRole("link", { name: "Resume the edit", exact: true }).click();
+
+  // the screen adopts that id rather than minting a new one, and prices only the missing half
+  await expect(page).toHaveURL(new RegExp(`${orderPath}/edit\\?edit=${saved.id}$`));
+  await expect(page.getByRole("heading", { level: 1, name: "Edit items" })).toBeVisible({ timeout: 60_000 });
+  await expect(visibleText(page, `${extra.title} is already on this order`)).toBeVisible();
+  await expect(summary(page, "Added \\(already saved\\)")).toHaveText(m(added));
+  // the money the saved half left owed is named as already added, never as something this save adds
+  await expect(visibleText(page, `${m(added)} of that was added by the saved half of this edit.`)).toBeVisible();
+
+  // ── finish it: take the unit off that the interrupted attempt never got to ──
+  const removeQuantity = page.getByRole("spinbutton", { name: `Quantity to remove for ${line.name}`, exact: true }).filter({ visible: true });
+  await removeQuantity.fill("1");
+  await expect(summary(page, "Refunded to the customer")).toHaveText(m(removed));
+  await page.getByRole("button", { name: "Save changes", exact: true }).filter({ visible: true }).click();
+  await expect(page.getByRole("alertdialog")).toBeVisible();
+  await expect(page.getByRole("alertdialog")).toContainText(`1 × ${extra.title} is already on this order and nothing more will be added`);
+  await page.getByRole("alertdialog").getByRole("button", { name: "Save changes", exact: true }).click();
+  await expect(page).toHaveURL(onOrderPage);
+  await expect(visibleText(page, "Order updated", true)).toBeVisible();
+
+  // ── one edit, one copy of the added line, one refund, one timeline entry ──
+  const after = edits(order.orderId);
+  expect(after).toHaveLength(1);
+  expect(after[0]).toMatchObject({ id: saved.id, applied: true, addedTotal: added, removedTotal: removed, addedLines: 1, refundTotal: removed, editEvents: 1 });
+  expect(after[0].refundId).toBe(saved.id);
+  expect(refundCount(order.orderId)).toBe(1);
+
+  const lines = orderFacts(order.orderId).lines;
+  expect(lines.filter((l) => l.name === extra.title)).toHaveLength(1); // the duplication this prevents
+  expect(lines.map((l) => l.quantity)).toEqual([line.quantity - 1, 1]);
+  expect(lines.map((l) => l.fulfilledQuantity)).toEqual([0, 0]);
+
+  // the banner is gone, and the timeline describes the whole edit although one save wrote each half
+  await page.reload();
+  await expect(page.getByRole("heading", { level: 1, name: order.name })).toBeVisible({ timeout: 60_000 });
+  await expect(page.getByRole("status", { name: "Unfinished edit" })).toHaveCount(0);
+  await expect(visibleText(page, `Order edited: added 1 × ${extra.title} (${m(added)} owed); removed 1 × ${line.name} (${m(removed)} refunded)`)).toBeVisible();
+
+  // ── stock moved once: the added unit committed off the shelf, the removed one back on it ──
+  expect(moved(extraBefore, stock(order.orderId, extra.inventoryItemId, line.locationId))).toEqual({ ledger: -1, level: -1 });
+  expect(moved(teeBefore, stock(order.orderId, line.inventoryItemId, line.locationId))).toEqual({ ledger: 1, level: 1 });
 });

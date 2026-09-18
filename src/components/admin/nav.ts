@@ -122,4 +122,7 @@ export const settingsSections: SettingsSection[] = [
   { label: "Languages", href: "/languages", resource: "settings" },
   { label: "Policies", href: "/policies", resource: "settings" },
   { label: "Store activity log", href: "/activity", resource: "settings" },
+  // beside the activity log, because the two answer neighbouring questions: what happened, and what
+  // is still trying to happen
+  { label: "Jobs", href: "/jobs", resource: "settings" },
 ];

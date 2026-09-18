@@ -11,6 +11,7 @@ import {
   type DiscountEvaluation,
   type EnteredDiscountCode,
 } from "@/lib/commerce/discounts";
+import { destinationIsRestOfWorld } from "@/lib/commerce/shipping";
 
 const NOW = new Date("2026-06-15T12:00:00.000Z");
 
@@ -47,6 +48,7 @@ function disc(overrides: Partial<DiscountDefinition> & { id: string }): Discount
     maximumShippingPrice: null,
     destinationSelectionType: "ALL",
     destinationCountryCodes: [],
+    includeRestOfWorld: false,
     items: [],
     customerIds: [],
     ...overrides,
@@ -1146,6 +1148,41 @@ describe("review: free shipping", () => {
     const d = freeShip({ id: "s", destinationSelectionType: "COUNTRIES", destinationCountryCodes: ["US"], includeRestOfWorld: true });
     expect(run({ lines: cart, codes: [code("S", d)], context: { shippingCountryCode: "DE" } }).rejected[0].reason).toBe("DESTINATION");
     expect(run({ lines: cart, codes: [code("S", d)], context: { shippingCountryCode: "DE", shippingCountryIsRestOfWorld: false } }).rejected[0].reason).toBe("DESTINATION");
+  });
+
+  // "free shipping to Britain, and overseas too" — the flag is read off the store's own zones, so
+  // "rest of the world" here means exactly what the delivery engine means by it
+  it("covers a rest-of-world country but not one the store has a zone for", () => {
+    const profiles = [
+      {
+        id: "p-general",
+        isDefault: true,
+        locationGroups: [
+          {
+            id: "g-general",
+            locationIds: ["L1"],
+            zones: [
+              { id: "z-us", position: 0, countries: [{ countryCode: "US", restOfWorld: false, provinceCodes: [] }], methodDefinitions: [] },
+              { id: "z-gb", position: 1, countries: [{ countryCode: "GB", restOfWorld: false, provinceCodes: [] }], methodDefinitions: [] },
+              { id: "z-row", position: 2, countries: [{ countryCode: null, restOfWorld: true, provinceCodes: [] }], methodDefinitions: [] },
+            ],
+          },
+        ],
+      },
+    ];
+    const at = (countryCode: string) => ({
+      shippingCountryCode: countryCode,
+      shippingCountryIsRestOfWorld: destinationIsRestOfWorld(profiles, { countryCode, provinceCode: null }),
+      selectedShippingPrice: 1200,
+    });
+    const overseas = freeShip({ id: "s", destinationSelectionType: "COUNTRIES", destinationCountryCodes: ["GB"], includeRestOfWorld: true });
+    const gbOnly = freeShip({ ...overseas, includeRestOfWorld: false });
+
+    expect(run({ lines: cart, codes: [code("S", overseas)], context: at("GB") }).totals.shippingDiscount).toBe(1200);
+    expect(run({ lines: cart, codes: [code("S", overseas)], context: at("JP") }).totals.shippingDiscount).toBe(1200);
+    expect(run({ lines: cart, codes: [code("S", overseas)], context: at("US") }).rejected[0].reason).toBe("DESTINATION");
+    expect(run({ lines: cart, codes: [code("S", gbOnly)], context: at("JP") }).rejected[0].reason).toBe("DESTINATION");
+    expect(run({ lines: cart, codes: [code("S", gbOnly)], context: at("GB") }).totals.shippingDiscount).toBe(1200);
   });
 
   it("an automatic free shipping that the entered code does not combine with is dropped", () => {

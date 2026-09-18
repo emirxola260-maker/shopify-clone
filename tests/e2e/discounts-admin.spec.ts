@@ -310,11 +310,13 @@ test("free shipping and buy X get Y: create, schedule, customer eligibility, del
     await countries.getByText(name, { exact: true }).click();
   }
   await countries.getByRole("button", { name: "Done" }).click();
+  // …and everywhere the store's rest-of-world zone reaches, which is the only control that says so
+  await page.getByRole("checkbox", { name: "Include the rest of the world" }).check();
   await page.getByRole("checkbox", { name: "Exclude shipping rates over a certain amount" }).check();
   await page.getByRole("textbox", { name: "Maximum shipping rate" }).fill("20");
   await page.getByRole("checkbox", { name: "Limit number of times this discount can be used in total" }).check();
   await page.getByRole("spinbutton", { name: "Total usage limit" }).fill("100");
-  await expect(summary(page)).toContainText("Free shipping to 2 countries");
+  await expect(summary(page)).toContainText("Free shipping to 2 countries and the rest of the world");
   await expect(summary(page)).toContainText("Applies to shipping rates up to $20.00");
   await expect(summary(page)).toContainText("Limit of 100 uses");
   await saveButton(page).click();
@@ -326,6 +328,10 @@ test("free shipping and buy X get Y: create, schedule, customer eligibility, del
   await expect(page.getByRole("radio", { name: "Selected countries" })).toBeChecked();
   await expect(page.getByRole("button", { name: "Remove Canada" })).toBeVisible();
   await expect(page.getByRole("button", { name: "Remove Mexico" })).toBeVisible();
+  // the checkbox is the only way a merchant can set this, so the round trip through the payload and
+  // the column is asserted here or nowhere
+  await expect(page.getByRole("checkbox", { name: "Include the rest of the world" })).toBeChecked();
+  await expect(summary(page)).toContainText("Free shipping to 2 countries and the rest of the world");
   await expect(page.getByRole("textbox", { name: "Maximum shipping rate" })).toHaveValue("20.00");
   await expect(page.getByRole("spinbutton", { name: "Total usage limit" })).toHaveValue("100");
   await expect(summary(page)).toContainText("0 used of 100");

@@ -436,10 +436,10 @@ export async function deleteCustomer(storeId: string, customerId: string): Promi
 
 /** Everything the person keeps a claim on, once a redaction request has been honoured. */
 export const REDACTION_REMOVES =
-  "their name, email, phone, note, saved addresses, custom fields, customer timeline and abandoned checkouts, the address kept in past campaign sends, and their name and email on any review they left";
+  "their name, email, phone, note, saved addresses, custom fields, customer timeline and abandoned checkouts, the address kept in past campaign sends, their name and email on any review they left, and every email this store would have sent them — marketing, checkout reminders and mail about the orders they already placed";
 /** Everything the store keeps, because the store is required to. */
 export const REDACTION_KEEPS =
-  "their orders — including the name, address and email address each order was placed with, and that order's own timeline — and the rating and text of their reviews";
+  "their orders — including the name, address and email address each order was placed with, which is kept as the record of the sale and never written to again, and that order's own timeline — and the rating and text of their reviews";
 
 /**
  * Honour a deletion request from someone the store must keep a record of.
@@ -467,12 +467,13 @@ export const REDACTION_KEEPS =
  * makes the person unreachable *as a customer*: the campaign audience is
  * `{ emailMarketingState: "SUBSCRIBED", email: { not: null } }` ANDed last and unconditionally
  * (src/server/modules/campaigns/audience.ts), and the abandoned-checkout mailer has no cart of theirs
- * left with an address on it. Mail **about an existing order** is a different matter and still goes
- * out: every transactional order mailer addresses `Order.email` (notifications/index.tsx), which this
- * deliberately keeps, so fulfilling or refunding one of their orders still emails the address that
- * order was placed with. Suppressing that would mean either editing the order's own record or a guard
- * in `prepare()`, and it belongs with the notifications item that owns that file. The confirmation
- * dialog says exactly this rather than promising silence it cannot deliver.
+ * left with an address on it. Mail **about an existing order** had to be stopped somewhere else:
+ * every transactional order mailer addresses `Order.email`, which this deliberately keeps, so
+ * emptying the customer row could never silence it. The guard is in `prepare()` instead
+ * (`REASON_CUSTOMER_REDACTED`, src/server/modules/notifications/index.tsx) — it reads the order's
+ * customer and answers SUPPRESSED for every customer-facing kind, leaving the staff's own mail about
+ * the same order alone. So the dialog's promise is the whole one: no email from the store reaches
+ * them again, by any route.
  *
  * Nothing here writes `EmailSuppression`: that list is for addresses that bounced, and a redacted
  * customer has no address to put on it. The unique indexes tolerate the nulls — Postgres treats NULLs

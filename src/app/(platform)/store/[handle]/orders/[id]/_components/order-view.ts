@@ -5,6 +5,7 @@ import { formatAddressLines } from "@/server/modules/orders/core";
 import { disputeNeedsAttention, disputeOutcome, disputeReasonLabel, disputeStatusLabel, isDisputeInquiry } from "@/lib/commerce/disputes";
 import { outstandingUnits, refundableUnits, returnDeclineReasonLabel, returnReasonLabel } from "@/lib/commerce/returns";
 import { returnableUnits } from "@/server/modules/orders/returns";
+import { findUnfinishedEdit, type UnfinishedOrderEdit } from "@/server/modules/orders/edit";
 import { timelineActorName } from "@/server/modules/staff/actor";
 import { cancelReasonLabel, channelLabel, dateLabel, deliveryMethodLabel, holdReasonLabel, longDateLabel, timeLabel } from "../../_lib/format";
 import { lineItemImages } from "../../_lib/line-images";
@@ -20,6 +21,7 @@ import type {
   SummaryRow,
   TimelineEventView,
   TransactionView,
+  UnfinishedEditView,
 } from "./types";
 
 type Order = OrderDetail["order"];
@@ -52,9 +54,9 @@ const OPEN_FO = new Set(["OPEN", "IN_PROGRESS", "SCHEDULED", "ON_HOLD", "INCOMPL
 /** The `Dispute` columns the payment card reads (see buildOrderView's `disputes` option). */
 export type DisputeRow = { id: string; status: string; amount: number; currencyCode: string; reason: string; evidenceDueBy: Date | null; createdAt: Date };
 
-/** Images, tag suggestions, the customer's order ordinal, the source draft and any chargebacks (small storeId-scoped reads). */
+/** Images, tag suggestions, the customer's order ordinal, the source draft, any chargebacks and an unfinished edit (small storeId-scoped reads). */
 export async function loadOrderExtras(storeId: string, order: Order) {
-  const [images, tagRows, ordinalCount, draftOrder, disputes] = await Promise.all([
+  const [images, tagRows, ordinalCount, draftOrder, disputes, unfinishedEdit] = await Promise.all([
     lineItemImages(storeId, order.lineItems),
     db.$queryRaw<{ tag: string }[]>`SELECT DISTINCT t AS "tag" FROM "Order", unnest("tags") AS t WHERE "storeId" = ${storeId} ORDER BY 1 LIMIT 250`,
     order.customerId ? db.order.count({ where: { storeId, customerId: order.customerId, createdAt: { lte: order.createdAt } } }) : Promise.resolve(0),
@@ -66,9 +68,11 @@ export async function loadOrderExtras(storeId: string, order: Order) {
       select: { id: true, status: true, amount: true, currencyCode: true, reason: true, evidenceDueBy: true, createdAt: true },
       orderBy: { createdAt: "desc" },
     }),
+    // an edit whose second transaction never ran: one indexed lookup, and the rest only when it hits
+    findUnfinishedEdit(storeId, order.id),
   ]);
   const imageFor = (l: Line) => images.get(l.id)?.url ?? null;
-  return { imageFor, tagSuggestions: tagRows.map((r) => r.tag), customerOrdinal: ordinalCount, draftOrder, disputes };
+  return { imageFor, tagSuggestions: tagRows.map((r) => r.tag), customerOrdinal: ordinalCount, draftOrder, disputes, unfinishedEdit };
 }
 
 export function buildOrderView(
@@ -81,6 +85,12 @@ export function buildOrderView(
     draftOrder: { id: string; name: string } | null;
     /** Every chargeback against this order, newest first (loadOrderExtras). */
     disputes: DisputeRow[];
+    /**
+     * The edit this order was left in the middle of (loadOrderExtras), or null. Optional so a
+     * caller that only needs the rest of the page — a test building the view model by hand — is not
+     * forced to read it; the page itself always passes it.
+     */
+    unfinishedEdit?: UnfinishedOrderEdit | null;
   },
 ) {
   const { order } = detail;
@@ -318,6 +328,26 @@ export function buildOrderView(
     hasEmail: Boolean(order.email),
   };
 
+  // ── an edit that was never finished ──
+  // Its added items are already on the order — the first transaction committed them — while the
+  // units it was going to take off are still here. Only its own id can finish it; a fresh edit
+  // would add the same items a second time, which is the whole reason this is on the page. It goes
+  // as soon as the edit applies, and it is not offered on a cancelled or archived order, where the
+  // edit screen refuses to open at all (edit/page.tsx).
+  const unfinished = opts.unfinishedEdit ?? null;
+  const unfinishedEdit: UnfinishedEditView | null =
+    unfinished && !cancelled && !header.archived
+      ? {
+          id: unfinished.id,
+          startedLabel: longDateLabel(unfinished.startedAt, tz),
+          additions: unfinished.additions,
+          addedTotal: unfinished.addedTotal,
+          additionsRemovedSince: unfinished.additionsRemovedSince,
+          refunded: unfinished.refunded,
+          resumeHref: `/store/${opts.handle}/orders/${order.id}/edit?edit=${unfinished.id}`,
+        }
+      : null;
+
   // ── customer + addresses ──
   const c = order.customer;
   const customer: CustomerView | null = c
@@ -347,6 +377,7 @@ export function buildOrderView(
 
   return {
     header,
+    unfinishedEdit,
     fulfillmentOrders,
     fulfillments,
     returns,

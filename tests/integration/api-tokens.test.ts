@@ -15,6 +15,7 @@ import { authenticateToken, hashToken, issueToken, listTokens, revokeToken, rota
 import { builtInPermissions } from "@/server/modules/staff/roles";
 import { consume, resetRateLimitMemory, sweepRateWindows, windowFor } from "@/server/api/rate-limit";
 import { listProducts, saveProduct } from "@/server/modules/products";
+import { listActivity } from "@/server/modules/staff/activity";
 import { setInventoryAvailable } from "@/server/modules/inventory";
 import { saveCollection } from "@/server/modules/collections";
 import { placeOrder, type PlaceOrderInput } from "@/server/modules/orders/place";
@@ -456,9 +457,15 @@ describe("the Admin API", () => {
     const inAdmin = await listProducts(storeA(), { q: `Created by API ${run}` });
     expect(inAdmin.rows.map((r) => r.id)).toContain(created.id);
 
-    // the write is attributed to the person who created the token, not to "system"
+    // An app holding a token is not the person who created it. Appendix N used to say the write was
+    // credited to that person; the actor plumbing replaced that with the app's own name, so a token
+    // that leaks or outlives its creator no longer writes their name into the log.
     const event = await db.event.findFirstOrThrow({ where: { storeId: storeA(), subjectType: "PRODUCT", subjectId: created.id }, orderBy: { createdAt: "asc" } });
-    expect(event.userId).toBe(ownerA.id);
+    expect(event).toMatchObject({ userId: null, attributeToUser: false, attributeToApp: true, appTitle: expect.stringContaining("(Admin API)") });
+
+    // and the activity log names the token rather than leaving the Staff cell blank
+    const { rows } = await listActivity(storeA(), { subjectType: "PRODUCT", page: 1 });
+    expect(rows.find((r) => r.subjectId === created.id)?.actor).toEqual({ kind: "app", title: "Full access (Admin API)" });
   });
 
   it("hands GET's document straight back to PUT", async () => {
@@ -673,9 +680,9 @@ describe("the Admin API", () => {
     const row = await db.order.findUniqueOrThrow({ where: { id: orderId } });
     expect(row.note).toBe("Gift wrap");
     expect(row.tags).toEqual(["vip", "api"]);
-    // the timeline names the person who created the token, as every other API write does
+    // the timeline names the app, as every other API write does
     const event = await db.event.findFirstOrThrow({ where: { storeId: storeA(), subjectType: "ORDER", subjectId: orderId, action: "note" } });
-    expect(event.userId).toBe(ownerA.id);
+    expect(event).toMatchObject({ userId: null, attributeToUser: false, attributeToApp: true, appTitle: "Full access (Admin API)" });
 
     // a PATCH that asks for nothing is the caller's mistake, not a no-op success
     const empty = await read(await orderRoute.PATCH(request(`/api/admin/${V}/orders/${orderId}`, { token: adminToken, method: "PATCH", body: {} }), ctx({ version: V, id: orderId })));

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   combineRateSets,
+  destinationIsRestOfWorld,
   matchZone,
   NONE_HANDLE,
   pickupHandle,
@@ -135,6 +136,57 @@ describe("matchZone", () => {
     const first = zone("z-first", [country("US")], [], 1);
     expect(matchZone([b, a, first], US_CA)?.id).toBe("z-first");
     expect(matchZone([b, a], US_CA)?.id).toBe("z-a");
+  });
+});
+
+// ---------- destinationIsRestOfWorld ----------
+
+describe("destinationIsRestOfWorld", () => {
+  const zRow = zone("z-row", [ROW]);
+  const zUs = zone("z-us", [country("US"), country("CA")]);
+  const zWest = zone("z-west", [country("US", ["CA", "NV"])]);
+  const withZones = (zones: DeliveryZoneInput[], isDefault = true) => [profile("p-general", isDefault, [group("g-general", ["L1"], zones)])];
+
+  it("answers exactly what matchZone answers: the catch-all zone, not a zone that names the country", () => {
+    const profiles = withZones([zRow, zUs, zWest]);
+    for (const d of [{ countryCode: "JP", provinceCode: null }, { countryCode: "DE", provinceCode: "BE" }]) {
+      expect(matchZone([zRow, zUs, zWest], d)?.id).toBe("z-row");
+      expect(destinationIsRestOfWorld(profiles, d)).toBe(true);
+    }
+    for (const d of [US_CA, { countryCode: "US", provinceCode: "TX" }, { countryCode: "CA", provinceCode: null }]) {
+      expect(matchZone([zRow, zUs, zWest], d)?.id).not.toBe("z-row");
+      expect(destinationIsRestOfWorld(profiles, d)).toBe(false);
+    }
+  });
+
+  it("is false for a province the merchant deliberately left out, which matches no zone at all", () => {
+    const profiles = withZones([zWest, zRow]);
+    expect(matchZone([zWest, zRow], { countryCode: "US", provinceCode: "HI" })).toBeNull();
+    expect(destinationIsRestOfWorld(profiles, { countryCode: "US", provinceCode: "HI" })).toBe(false);
+    expect(destinationIsRestOfWorld(profiles, { countryCode: "FR", provinceCode: null })).toBe(true);
+  });
+
+  it("is false when the store has no catch-all zone, no default profile, or no usable destination", () => {
+    expect(destinationIsRestOfWorld(withZones([zUs]), { countryCode: "JP", provinceCode: null })).toBe(false);
+    expect(destinationIsRestOfWorld(withZones([zRow], false), { countryCode: "JP", provinceCode: null })).toBe(false);
+    expect(destinationIsRestOfWorld([], { countryCode: "JP", provinceCode: null })).toBe(false);
+    expect(destinationIsRestOfWorld(withZones([zRow]), null)).toBe(false);
+    expect(destinationIsRestOfWorld(withZones([zRow]), { countryCode: "  ", provinceCode: null })).toBe(false);
+  });
+
+  it("compares codes case-insensitively and ignores profiles that are not the default one", () => {
+    expect(destinationIsRestOfWorld(withZones([zRow, zUs]), { countryCode: "us", provinceCode: "ca" })).toBe(false);
+    expect(destinationIsRestOfWorld(withZones([zRow, zUs]), { countryCode: " jp ", provinceCode: null })).toBe(true);
+    const custom = profile("p-custom", false, [group("g-custom", ["L1"], [zone("z-jp", [country("JP")])])]);
+    expect(destinationIsRestOfWorld([...withZones([zRow, zUs]), custom], { countryCode: "JP", provinceCode: null })).toBe(true);
+  });
+
+  it("does not call a destination rest of world when another location group of the profile names it", () => {
+    const profiles = [
+      profile("p-general", true, [group("g-a", ["L1"], [zRow]), group("g-b", ["L2"], [zone("z-jp", [country("JP")])])]),
+    ];
+    expect(destinationIsRestOfWorld(profiles, { countryCode: "JP", provinceCode: null })).toBe(false);
+    expect(destinationIsRestOfWorld(profiles, { countryCode: "DE", provinceCode: null })).toBe(true);
   });
 });
 

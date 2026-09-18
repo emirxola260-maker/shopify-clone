@@ -143,6 +143,31 @@ export type DisputeView = {
   recordedLabel: string;
 };
 
+/**
+ * An edit of this order that no save ever finished, and the way back into it.
+ *
+ * An edit is three transactions under one id. When the second one is refused the first one's items
+ * are already on the order, and only that id can finish the edit instead of starting a new one that
+ * would add them a second time — so when the screen holding it is gone, this is where it comes back
+ * from. Derived from the one `OrderEdit` row with no `appliedAt`; nothing here is stored.
+ */
+export type UnfinishedEditView = {
+  /** OrderEdit.id — the edit screen adopts it through ?edit= */
+  id: string;
+  /** "September 18, 2026": when the attempt that stopped halfway was made */
+  startedLabel: string;
+  /** the units it put on the order that are still on it (empty when it only ever meant to take items off) */
+  additions: { name: string; quantity: number }[];
+  /** what those units add to what the customer owes, now */
+  addedTotal: number;
+  /** a later edit or refund took some or all of what it added back off, so the banner says so */
+  additionsRemovedSince: boolean;
+  /** the removal half went through as well, so finishing only records the edit */
+  refunded: boolean;
+  /** the edit screen, carrying this edit's id */
+  resumeHref: string;
+};
+
 export type PaymentView = {
   currency: string;
   financialStatus: FinancialStatus;

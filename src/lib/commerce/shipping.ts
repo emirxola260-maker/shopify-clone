@@ -229,17 +229,53 @@ export function resolveDeliveryOptions(input: ResolveDeliveryOptionsInput): Deli
 
 /** Pick the zone for a destination: exact country+province > whole country > rest of world. */
 export function matchZone<Z extends MatchableZone>(zones: readonly Z[], destination: DeliveryDestination): Z | null {
+  return matchZoneEntry(zones, destination)?.zone ?? null;
+}
+
+/**
+ * Did the destination land in the store's catch-all zone rather than in one that names it?
+ *
+ * This is the question a "free shipping to these countries, and the rest of the world too" discount
+ * asks, so it is answered by `matchZone` itself rather than re-derived: the flag is true exactly when
+ * the match came from the last branch — no zone names the country and some zone is rest of world.
+ * A country a zone names only for some of its provinces is therefore NOT rest of world for the
+ * others (the merchant said "we don't ship to Hawaii", not "ship to Hawaii at the overseas rate"),
+ * and neither is a destination no zone covers at all.
+ *
+ * Only the default profile is consulted: the destination belongs to the cart, not to one line's
+ * profile, and the general profile is the one every store has. Within it a country a location group
+ * names is named for the whole cart, so a group that matches it by name wins over one that falls
+ * through to rest of world.
+ */
+export function destinationIsRestOfWorld(profiles: readonly DeliveryProfileInput[], destination: DeliveryDestination | null): boolean {
+  const to = normalizeDestination(destination);
+  const profile = defaultProfile(profiles);
+  if (!to || !profile) return false;
+  const matches = profile.locationGroups.map((g) => matchZoneEntry(g.zones, to));
+  if (matches.some((m) => m && !m.restOfWorld)) return false;
+  return matches.some((m) => m?.restOfWorld === true);
+}
+
+/** A matched zone with how it was reached (`restOfWorld`: no zone names the country). */
+interface ZoneMatch<Z extends MatchableZone> {
+  zone: Z;
+  restOfWorld: boolean;
+}
+
+/** matchZone's whole answer: exact country+province > whole country > rest of world. */
+function matchZoneEntry<Z extends MatchableZone>(zones: readonly Z[], destination: DeliveryDestination): ZoneMatch<Z> | null {
   const country = normalizeCode(destination.countryCode);
   const province = normalizeCode(destination.provinceCode);
   if (!country) return null;
   const ordered = [...zones].sort(compareZones);
 
   const exact = province ? ordered.find((z) => z.countries.some((c) => listsProvince(c, country, province))) : undefined;
-  if (exact) return exact;
+  if (exact) return { zone: exact, restOfWorld: false };
   const whole = ordered.find((z) => z.countries.some((c) => isCountry(c, country) && c.provinceCodes.length === 0));
-  if (whole) return whole;
+  if (whole) return { zone: whole, restOfWorld: false };
   if (zones.some((z) => z.countries.some((c) => isCountry(c, country)))) return null;
-  return ordered.find((z) => z.countries.some((c) => c.restOfWorld)) ?? null;
+  const rest = ordered.find((z) => z.countries.some((c) => c.restOfWorld));
+  return rest ? { zone: rest, restOfWorld: true } : null;
 }
 
 /** Combine one rate set per profile/location pair into shipping options (sorted; empty if any set is empty). */
@@ -322,7 +358,12 @@ function ratesForPair(pair: Pair, destination: DeliveryDestination, totals: Cond
 /** The line's profile, falling back to the default profile. */
 function resolveProfile(profiles: readonly DeliveryProfileInput[], id: string | null): DeliveryProfileInput | undefined {
   const own = id === null ? undefined : profiles.find((p) => p.id === id);
-  return own ?? [...profiles].filter((p) => p.isDefault).sort((a, b) => compareText(a.id, b.id))[0];
+  return own ?? defaultProfile(profiles);
+}
+
+/** The general profile (lowest id if a store somehow has two). */
+function defaultProfile(profiles: readonly DeliveryProfileInput[]): DeliveryProfileInput | undefined {
+  return [...profiles].filter((p) => p.isDefault).sort((a, b) => compareText(a.id, b.id))[0];
 }
 
 /** Does a condition hold for the cart subtotal / pair weight? Missing criteria never hold. */

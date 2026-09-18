@@ -7,6 +7,8 @@ import { money, type EmailOrder } from "@/emails/components";
 import {
   AbandonedCheckoutEmail,
   CustomerLoginCodeEmail,
+  CustomerWelcomeEmail,
+  DeliveryUpdateEmail,
   DraftOrderInvoiceEmail,
   GiftCardCreatedEmail,
   OrderCancelledEmail,
@@ -17,6 +19,7 @@ import {
   ShippingConfirmationEmail,
   StaffNewOrderEmail,
   StaffNewReviewEmail,
+  StaffPaymentFailedEmail,
 } from "@/emails/templates";
 import { notificationInfo, type PlaceholderName, type SendableKind } from "./catalog";
 
@@ -60,6 +63,9 @@ export async function sampleNotification(storeId: string, kind: SendableKind): P
   ];
   const subtotal = lines.reduce((s, l) => s + l.total, 0);
   const shipping = 500;
+  /** the two emails about collecting an order in person: a counter, not a courier */
+  const pickupKind = kind === "READY_FOR_PICKUP" || kind === "PICKED_UP";
+  const sampleTracking = { company: SAMPLE.trackingCompany, number: SAMPLE.trackingNumber, url: carrierTrackingUrl(SAMPLE.trackingCompany, SAMPLE.trackingNumber) };
   const order: EmailOrder = {
     storeName: store.name,
     storeUrl: url,
@@ -72,11 +78,11 @@ export async function sampleNotification(storeId: string, kind: SendableKind): P
     discount: 0,
     shipping,
     shippingTitle: "Standard",
-    pickupLocation: kind === "READY_FOR_PICKUP" ? { name: SAMPLE.location.name, address: SAMPLE.location.address } : null,
+    pickupLocation: pickupKind ? { name: SAMPLE.location.name, address: SAMPLE.location.address } : null,
     tax: 0,
     taxesIncluded: store.taxesIncluded,
     total: subtotal + shipping,
-    shippingAddress: kind === "READY_FOR_PICKUP" ? null : [`${SAMPLE.firstName} Lovelace`, "1 Main St", "Springfield IL 62701", "US"],
+    shippingAddress: pickupKind ? null : [`${SAMPLE.firstName} Lovelace`, "1 Main St", "Springfield IL 62701", "US"],
     paymentMethod: "Card",
     paymentInstructions: null,
   };
@@ -124,11 +130,18 @@ export async function sampleNotification(storeId: string, kind: SendableKind): P
     case "READY_FOR_PICKUP":
       return sample((intro) => <ReadyForPickupEmail order={order} location={SAMPLE.location} intro={intro} />);
     case "SHIPPING_CONFIRMATION":
+      return sample((intro) => <ShippingConfirmationEmail order={order} items={lines} tracking={sampleTracking} intro={intro} />);
+    case "SHIPPING_UPDATE":
+    case "OUT_FOR_DELIVERY":
+    case "DELIVERED":
+    case "PICKED_UP":
       return sample((intro) => (
-        <ShippingConfirmationEmail
+        <DeliveryUpdateEmail
           order={order}
+          kind={kind}
           items={lines}
-          tracking={{ company: SAMPLE.trackingCompany, number: SAMPLE.trackingNumber, url: carrierTrackingUrl(SAMPLE.trackingCompany, SAMPLE.trackingNumber) }}
+          tracking={pickupKind ? null : sampleTracking}
+          location={pickupKind ? { name: SAMPLE.location.name, address: SAMPLE.location.address } : null}
           intro={intro}
         />
       ));
@@ -136,6 +149,8 @@ export async function sampleNotification(storeId: string, kind: SendableKind): P
       return sample((intro) => <CustomerLoginCodeEmail storeName={store.name} storeUrl={url} code={SAMPLE.code} minutes={5} intro={intro} />);
     case "ABANDONED_CHECKOUT":
       return sample((intro) => <AbandonedCheckoutEmail storeName={store.name} storeUrl={url} recoverUrl={`${base}/cart`} lines={lines} currency={currency} intro={intro} />);
+    case "CUSTOMER_WELCOME":
+      return sample((intro) => <CustomerWelcomeEmail storeName={store.name} storeUrl={url} accountUrl={`${base}/account`} firstName={SAMPLE.firstName} intro={intro} />);
     case "GIFT_CARD_CREATED":
       return sample((intro) => (
         <GiftCardCreatedEmail storeName={store.name} storeUrl={url} code={SAMPLE.giftCardCode} value={giftCardValue} currency={currency} expiresOn={null} recipientName={SAMPLE.firstName} senderMessage={null} intro={intro} />
@@ -155,6 +170,22 @@ export async function sampleNotification(storeId: string, kind: SendableKind): P
             authorName={`${SAMPLE.firstName} Lovelace`}
             verifiedPurchase
             adminUrl={platformUrl(`/store/${store.organization.slug}/products/reviews`)}
+            intro={intro}
+          />
+        ),
+        staff.length ? staff : [store.email],
+      );
+    case "STAFF_PAYMENT_FAILED":
+      return sample(
+        (intro) => (
+          <StaffPaymentFailedEmail
+            storeName={store.name}
+            storeUrl={url}
+            adminUrl={platformUrl(`/store/${store.organization.slug}/orders/abandoned`)}
+            customerEmail={SAMPLE.email}
+            total={order.total}
+            currency={currency}
+            items={lines}
             intro={intro}
           />
         ),

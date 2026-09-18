@@ -52,6 +52,7 @@ export async function saveDiscount(storeId: string, discountId: string | null, r
     maximumShippingPrice: isShipping ? input.maximumShippingPrice : null,
     destinationSelectionType: isShipping ? input.destinationSelectionType : ("ALL" as const),
     destinationCountryCodes: isShipping && input.destinationSelectionType === "COUNTRIES" ? input.destinationCountryCodes : [],
+    includeRestOfWorld: isShipping && input.destinationSelectionType === "COUNTRIES" ? input.includeRestOfWorld : false,
   } satisfies Prisma.DiscountUncheckedCreateInput | Omit<Prisma.DiscountUncheckedCreateInput, "storeId">;
 
   const saved = await db.$transaction(async (tx) => {
@@ -160,6 +161,7 @@ export async function getDiscountForEdit(storeId: string, discountId: string) {
     appliesOncePerCustomer: d.appliesOncePerCustomer,
     destinationSelectionType: d.destinationSelectionType,
     destinationCountryCodes: d.destinationCountryCodes,
+    includeRestOfWorld: d.includeRestOfWorld,
     maximumShippingPrice: d.maximumShippingPrice,
     startsAt: d.startsAt,
     endsAt: d.endsAt,

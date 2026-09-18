@@ -2,6 +2,7 @@ import { deleteProducts, getProductForEdit, saveProduct } from "@/server/modules
 import { idParamSchema } from "@/lib/schemas/api-tokens";
 import { kickJobs } from "@/server/jobs/kick";
 import { authenticateAdmin } from "@/server/api/auth";
+import { apiActor } from "@/server/api/actor";
 import { ApiError, apiOk, assertApiVersion, readRawJson, withApiRoute } from "@/server/api/http";
 import { parseProductDocument } from "@/server/api/documents";
 import { adminProduct } from "@/server/api/serialize";
@@ -39,7 +40,7 @@ export const PUT = withApiRoute(async (request: Request, ctx: Ctx) => {
   // for them. Dropping `inventory` leaves an existing variant's levels exactly as they are (a
   // brand-new variant still starts at 0); POST /inventory-levels is how stock moves.
   const document = { ...sent, variants: sent.variants.map((variant) => ({ ...variant, inventory: [] })) };
-  const saved = await saveProduct(store.id, productId, document, token.userId);
+  const saved = await saveProduct(store.id, productId, document, apiActor(token));
   kickJobs();
   return apiOk({ id: saved.id, handle: saved.handle }, { headers: rateHeaders });
 });
@@ -48,7 +49,7 @@ export const DELETE = withApiRoute(async (request: Request, ctx: Ctx) => {
   const { version, id } = await ctx.params;
   assertApiVersion(version);
   const { store, token, rateHeaders } = await authenticateAdmin(request, { resource: "products", action: "write" });
-  const deleted = await deleteProducts(store.id, [idParamSchema.parse(id)], token.userId);
+  const deleted = await deleteProducts(store.id, [idParamSchema.parse(id)], apiActor(token));
   if (!deleted) throw new ApiError("not_found", "Product not found");
   kickJobs();
   return apiOk({ id, deleted: true }, { headers: rateHeaders });

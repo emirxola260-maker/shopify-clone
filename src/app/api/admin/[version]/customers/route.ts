@@ -2,6 +2,7 @@ import { createCustomer, listCustomers } from "@/server/modules/customers";
 import { customerCreateSchema } from "@/lib/customers/schemas";
 import { kickJobs } from "@/server/jobs/kick";
 import { authenticateAdmin } from "@/server/api/auth";
+import { apiActor } from "@/server/api/actor";
 import { ApiError, apiOk, assertApiVersion, pageInfo, readPage, readQuery, readRawJson, withApiRoute } from "@/server/api/http";
 import { adminCustomerListItem } from "@/server/api/serialize";
 
@@ -30,7 +31,7 @@ export const POST = withApiRoute(async (request: Request, ctx: Ctx) => {
   assertApiVersion(version);
   const { store, token, rateHeaders } = await authenticateAdmin(request, { resource: "customers", action: "write" });
   const input = customerCreateSchema.parse(await readRawJson(request));
-  const customer = await createCustomer(store.id, input, token.userId);
+  const customer = await createCustomer(store.id, input, apiActor(token));
   kickJobs();
   return apiOk({ id: customer.id }, { status: 201, headers: { ...rateHeaders, Location: `/api/admin/${version}/customers/${customer.id}` } });
 });

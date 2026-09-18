@@ -266,9 +266,17 @@ test("fulfillment card: tracking validation, delivery status, cancel fulfillment
   await expect(dialog).toBeHidden();
   await expect(card.getByRole("link", { name: tracking })).toHaveAttribute("href", `https://www.ups.com/track?tracknum=${tracking}`);
 
-  // delivery status
+  // delivery status: recording it now asks whether the customer should be told, checked by default
+  // on an order that has an email address. Unchecked here, so this spec stays as silent as it was.
   await menu.click();
   await page.getByRole("menuitem", { name: "Mark as delivered" }).click();
+  const deliver = page.getByRole("dialog", { name: `Mark ${fulfillmentName} as delivered?` });
+  const tell = deliver.getByRole("checkbox", { name: /Send a .Delivered. email to the customer/ });
+  await expect(tell).toBeChecked();
+  await tell.click();
+  await expect(tell).not.toBeChecked();
+  await deliver.getByRole("button", { name: "Mark as delivered" }).click();
+  await expect(deliver).toBeHidden();
   await expect(toast(page, `${fulfillmentName} marked as delivered`)).toBeVisible();
   await expect(card.getByText("Delivered", { exact: true })).toBeVisible();
 

@@ -7,6 +7,7 @@ import { registerAllJobHandlers } from "@/server/jobs/handlers";
 import { DEV_MAIL_DIR } from "@/server/email";
 import { UserError } from "@/lib/action";
 import { saveProduct } from "@/server/modules/products";
+import { listActivity } from "@/server/modules/staff/activity";
 import { placeOrder, type PlaceOrderInput, type PlaceOrderLine, type PlaceOrderPayment } from "@/server/modules/orders/place";
 import { cancelOrder } from "@/server/modules/orders/operations";
 import { addCustomerAddress, deleteCustomer, redactCustomer, updateCustomer, updateMarketingConsent } from "@/server/modules/customers";
@@ -233,6 +234,14 @@ describe("submitting a review", () => {
     const [event] = await eventsFor(product.id);
     expect(event).toMatchObject({ action: "review_submitted", attributeToApp: true, appTitle: "Online Store", userId: null, attributeToUser: false });
     expect(event.message).toContain("waiting to be approved");
+
+    // and the activity log reads it as the online store rather than as a blank Staff cell: the row
+    // carries no user id, so before the log knew about app actors it was indistinguishable from a
+    // cron or checkout write
+    const { rows } = await listActivity(storeId(), { subjectType: "PRODUCT", page: 1 });
+    const logged = rows.find((r) => r.subjectId === product.id && r.action === "review_submitted");
+    expect(logged?.actor).toEqual({ kind: "app", title: "Online Store" });
+    expect(logged?.userName).toBeNull();
   });
 
   it("arms the staff notification inside the same transaction as the row", async () => {

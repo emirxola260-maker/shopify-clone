@@ -15,6 +15,8 @@ import { money, type EmailOrder } from "@/emails/components";
 import {
   AbandonedCheckoutEmail,
   CustomerLoginCodeEmail,
+  CustomerWelcomeEmail,
+  DeliveryUpdateEmail,
   DraftOrderInvoiceEmail,
   GiftCardCreatedEmail,
   OrderCancelledEmail,
@@ -25,8 +27,9 @@ import {
   ShippingConfirmationEmail,
   StaffNewOrderEmail,
   StaffNewReviewEmail,
+  StaffPaymentFailedEmail,
 } from "@/emails/templates";
-import { TEST_SENDS_PER_MINUTE, TEST_SUBJECT_PREFIX, notificationInfo, type SendableKind } from "./catalog";
+import { TEST_SENDS_PER_MINUTE, TEST_SUBJECT_PREFIX, notificationInfo, type DeliveryUpdateKind, type SendableKind } from "./catalog";
 import { cleanIntro, cleanSubject, interpolate, type PlaceholderValues } from "./placeholders";
 import { defaultSubject, notificationOverrides, type NotificationOverrides } from "./templates";
 import { sampleNotification } from "./samples";
@@ -50,12 +53,15 @@ export type EmailKind = Exclude<SendableKind, "CUSTOMER_LOGIN_CODE">;
 export type EmailJobPayload =
   | { kind: "ORDER_CONFIRMATION" | "STAFF_NEW_ORDER" | "ORDER_CANCELLED"; orderId: string }
   | { kind: "SHIPPING_CONFIRMATION" | "READY_FOR_PICKUP"; orderId: string; fulfillmentId: string }
+  | { kind: DeliveryUpdateKind; orderId: string; fulfillmentId: string }
   | { kind: "ORDER_REFUND"; orderId: string; refundId: string }
   | { kind: "ORDER_EDITED"; orderId: string; orderEditId: string }
   | { kind: "ABANDONED_CHECKOUT"; cartId: string }
   | { kind: "DRAFT_ORDER_INVOICE"; draftOrderId: string; to: string; subject?: string; message?: string | null }
   | { kind: "GIFT_CARD_CREATED"; giftCardId: string; to?: string | null }
-  | { kind: "STAFF_NEW_REVIEW"; reviewId: string };
+  | { kind: "CUSTOMER_WELCOME"; customerId: string }
+  | { kind: "STAFF_NEW_REVIEW"; reviewId: string }
+  | { kind: "STAFF_PAYMENT_FAILED"; cartId: string };
 
 /** The job a send runs in: its id and how many times it has been claimed in the current run. */
 export type JobRef = { id: string; attempts: number };
@@ -85,6 +91,22 @@ export type DispatchResult = { status: NotificationDeliveryStatus; deliveryId: s
 
 export const REASON_DISABLED = "Turned off in Settings › Notifications";
 export const REASON_NO_RECIPIENT = "No email address to send to";
+/**
+ * The person this email is about asked to be erased, and was.
+ *
+ * `redactCustomer` (src/server/modules/customers/mutations.ts) empties the Customer row but keeps
+ * every order, `Order.email` included — that address is the store's record of the sale and is not
+ * the erasure's to take. Which leaves exactly one hole: every mailer below addresses `Order.email`,
+ * so shipping or refunding one of their old orders would still write to the person who asked never
+ * to be written to again. Nothing about the order changes; the email is the thing that stops, here,
+ * in the one place all of them pass through. Staff mail about the same order is unaffected — it
+ * goes to the store, and the store is still entitled to know what it sold.
+ */
+export const REASON_CUSTOMER_REDACTED = "The customer's personal data was redacted";
+
+/** The skip reason for an email to a customer who has been erased, or null. */
+const redactedSkip = (customer: { emailMarketingState: string } | null | undefined) =>
+  customer?.emailMarketingState === "REDACTED" ? REASON_CUSTOMER_REDACTED : null;
 
 const addressLines = (a: { firstName: string | null; lastName: string | null; company: string | null; address1: string | null; address2: string | null; city: string | null; provinceCode: string | null; zip: string | null; countryCode: string | null; phone: string | null } | null) =>
   a
@@ -117,7 +139,7 @@ async function loadOrder(orderId: string) {
       lineItems: { orderBy: { createdAt: "asc" } },
       shippingLines: { include: { pickupLocation: { select: { name: true, address1: true, address2: true, city: true, provinceCode: true, zip: true, countryCode: true } } } },
       shippingAddress: true,
-      customer: { select: { firstName: true } },
+      customer: { select: { firstName: true, emailMarketingState: true } },
       transactions: { where: { kind: { in: ["SALE", "AUTHORIZATION"] } }, orderBy: { createdAt: "asc" } },
     },
   });
@@ -188,11 +210,12 @@ async function prepare(payload: EmailJobPayload): Promise<Prepared | null> {
       const data = await toEmailOrder(order, ctx);
       const refs = { orderId: order.id, customerId: order.customerId };
       const vars = orderVars(ctx, order, data);
+      const skip = redactedSkip(order.customer);
       if (payload.kind === "ORDER_CONFIRMATION") {
-        return { kind: payload.kind, store: storeRow(ctx.store), to: [order.email], vars, refs, element: (intro) => <OrderConfirmationEmail order={data} intro={intro} /> };
+        return { kind: payload.kind, store: storeRow(ctx.store), to: [order.email], vars, refs, skip, element: (intro) => <OrderConfirmationEmail order={data} intro={intro} /> };
       }
       if (payload.kind === "ORDER_CANCELLED") {
-        return { kind: payload.kind, store: storeRow(ctx.store), to: [order.email], vars, refs, element: (intro) => <OrderCancelledEmail order={data} reason={order.cancelReason} refunded={order.totalRefunded} intro={intro} /> };
+        return { kind: payload.kind, store: storeRow(ctx.store), to: [order.email], vars, refs, skip, element: (intro) => <OrderCancelledEmail order={data} reason={order.cancelReason} refunded={order.totalRefunded} intro={intro} /> };
       }
       const { staffNotificationEmails } = readCheckoutSettings(ctx.store.checkoutSettings);
       return {
@@ -205,7 +228,13 @@ async function prepare(payload: EmailJobPayload): Promise<Prepared | null> {
       };
     }
     case "SHIPPING_CONFIRMATION":
-    case "READY_FOR_PICKUP": {
+    case "READY_FOR_PICKUP":
+    // the four delivery-progress kinds load exactly what a shipping confirmation loads, and differ
+    // only in which sentences the shared template prints
+    case "SHIPPING_UPDATE":
+    case "OUT_FOR_DELIVERY":
+    case "DELIVERED":
+    case "PICKED_UP": {
       const order = await loadOrder(payload.orderId);
       const ctx = await storeContext(order.storeId);
       const fulfillment = await db.fulfillment.findFirstOrThrow({
@@ -214,27 +243,47 @@ async function prepare(payload: EmailJobPayload): Promise<Prepared | null> {
       });
       const data = await toEmailOrder(order, ctx);
       const refs = { orderId: order.id, customerId: order.customerId };
+      const skip = redactedSkip(order.customer);
       const items = fulfillment.lineItems.map((fl) => ({ title: fl.lineItem.title, variantTitle: fl.lineItem.variantTitle, quantity: fl.quantity, total: Math.round((fl.lineItem.discountedTotal / fl.lineItem.quantity) * fl.quantity), imageUrl: data.lines.find((l) => l.title === fl.lineItem.title)?.imageUrl ?? null }));
+      const loc = fulfillment.location;
       if (payload.kind === "READY_FOR_PICKUP") {
-        const loc = fulfillment.location;
         return {
           kind: payload.kind,
           store: storeRow(ctx.store),
           to: [order.email],
           vars: { ...orderVars(ctx, order, data), location_name: loc.name },
           refs,
+          skip,
           element: (intro) => <ReadyForPickupEmail order={data} location={{ name: loc.name, address: locationLines(loc), instructions: loc.localPickupInstructions }} intro={intro} />,
         };
       }
       const t = fulfillment.trackingInfo[0];
       const tracking = t ? { company: t.company, number: t.number, url: t.url ?? carrierTrackingUrl(t.company, t.number) } : null;
+      const shipmentVars = { ...orderVars(ctx, order, data), tracking_company: t?.company ?? "", tracking_number: t?.number ?? "" };
+      if (payload.kind === "SHIPPING_CONFIRMATION") {
+        return {
+          kind: payload.kind,
+          store: storeRow(ctx.store),
+          to: [order.email],
+          vars: shipmentVars,
+          refs,
+          skip,
+          element: (intro) => <ShippingConfirmationEmail order={data} items={items} tracking={tracking} intro={intro} />,
+        };
+      }
+      // whatever is left is one of the four delivery-progress kinds; bound here rather than read
+      // inside the closure below, where a parameter's narrowing does not reach
+      const kind: DeliveryUpdateKind = payload.kind;
+      const pickup = kind === "PICKED_UP";
+      const location = pickup ? { name: loc.name, address: locationLines(loc) } : null;
       return {
-        kind: payload.kind,
+        kind,
         store: storeRow(ctx.store),
         to: [order.email],
-        vars: { ...orderVars(ctx, order, data), tracking_company: t?.company ?? "", tracking_number: t?.number ?? "" },
+        vars: pickup ? { ...orderVars(ctx, order, data), location_name: loc.name } : shipmentVars,
         refs,
-        element: (intro) => <ShippingConfirmationEmail order={data} items={items} tracking={tracking} intro={intro} />,
+        skip,
+        element: (intro) => <DeliveryUpdateEmail order={data} kind={kind} items={items} tracking={tracking} location={location} intro={intro} />,
       };
     }
     case "ORDER_REFUND": {
@@ -250,6 +299,7 @@ async function prepare(payload: EmailJobPayload): Promise<Prepared | null> {
         to: [order.email],
         vars: { ...orderVars(ctx, order, data), refund_amount: money(refund.totalRefunded, order.currencyCode) },
         refs: { orderId: order.id, customerId: order.customerId },
+        skip: redactedSkip(order.customer),
         element: (intro) => <RefundEmail order={data} amount={refund.totalRefunded} items={items} intro={intro} />,
       };
     }
@@ -270,6 +320,7 @@ async function prepare(payload: EmailJobPayload): Promise<Prepared | null> {
         to: [order.email],
         vars: orderVars(ctx, order, data),
         refs: { orderId: order.id, customerId: order.customerId },
+        skip: redactedSkip(order.customer),
         element: (intro) => (
           // what this edit added, not the order's whole balance: an order that was already unpaid
           // would otherwise tell the customer every cent of it is new
@@ -297,7 +348,10 @@ async function prepare(payload: EmailJobPayload): Promise<Prepared | null> {
       };
     }
     case "DRAFT_ORDER_INVOICE": {
-      const draft = await db.draftOrder.findUnique({ where: { id: payload.draftOrderId }, include: { lineItems: { orderBy: { position: "asc" } } } });
+      const draft = await db.draftOrder.findUnique({
+        where: { id: payload.draftOrderId },
+        include: { lineItems: { orderBy: { position: "asc" } }, customer: { select: { emailMarketingState: true } } },
+      });
       // deleted between arming this job and draining it: nothing to invoice, and nothing to retry
       if (!draft) return null;
       const ctx = await storeContext(draft.storeId);
@@ -333,6 +387,9 @@ async function prepare(payload: EmailJobPayload): Promise<Prepared | null> {
         vars: { shop_name: store.name, order_name: draft.name, customer_email: payload.to, total: money(data.total, draft.currencyCode) },
         subject: payload.subject ?? null,
         refs: { customerId: draft.customerId },
+        // an invoice is an order to be, and the erasure covers what is not an order yet as much as
+        // what is: the address staff would send it to is the one that was taken off the customer
+        skip: redactedSkip(draft.customer),
         element: (intro) => <DraftOrderInvoiceEmail order={data} payUrl={`${url.replace(/\/$/, "")}/invoices/${draft.invoiceToken}`} message={payload.message ?? null} intro={intro} />,
         afterSend: (tx) => tx.draftOrder.update({ where: { id: draft.id }, data: { status: draft.status === "COMPLETED" ? "COMPLETED" : "INVOICE_SENT", invoiceSentAt: new Date() } }),
       };
@@ -371,17 +428,35 @@ async function prepare(payload: EmailJobPayload): Promise<Prepared | null> {
       };
     }
     case "GIFT_CARD_CREATED": {
-      const card = await db.giftCard.findUniqueOrThrow({ where: { id: payload.giftCardId }, include: { customer: { select: { email: true, firstName: true } }, order: { select: { email: true } } } });
+      const card = await db.giftCard.findUniqueOrThrow({
+        where: { id: payload.giftCardId },
+        include: { customer: { select: { email: true, firstName: true, emailMarketingState: true } }, order: { select: { email: true, customer: { select: { emailMarketingState: true } } } } },
+      });
       const code = decryptGiftCardCode(card.codeEncrypted);
       const ctx = await storeContext(card.storeId);
       const recipientName = card.recipientPreferredName ?? card.customer?.firstName ?? null;
+      // The one mailer whose recipient is not the customer: a card can be addressed to a third
+      // party, and that person's mail is none of the buyer's erasure's business. So the redaction
+      // check is on the *resolved* address rather than on the buyer — the address only falls through
+      // to `Order.email`, which `redactCustomer` deliberately keeps as the record of the sale, when
+      // nothing else is left, and that is the one address a redacted customer must never be written
+      // to again. A card for someone else still sends; a merchant resending by hand never reaches
+      // that address either (`resendGiftCard` refuses to fall through to it).
+      const to = payload.to || card.recipientEmail || card.customer?.email || card.order?.email;
+      const redactedBuyer = card.customer?.emailMarketingState === "REDACTED" || card.order?.customer?.emailMarketingState === "REDACTED";
       return {
         kind: payload.kind,
         store: storeRow(ctx.store),
-        to: [payload.to || card.recipientEmail || card.customer?.email || card.order?.email],
+        to: [to],
         vars: { shop_name: ctx.store.name, customer_first_name: recipientName ?? "", gift_card_value: money(card.balance, card.currencyCode) },
         refs: { orderId: card.orderId, customerId: card.customerId },
-        skip: !card.enabled ? "The gift card is deactivated" : !code ? "The gift card code can't be read" : null,
+        skip: !card.enabled
+          ? "The gift card is deactivated"
+          : !code
+            ? "The gift card code can't be read"
+            : redactedBuyer && to && to === card.order?.email
+              ? REASON_CUSTOMER_REDACTED
+              : null,
         element: (intro) => (
           <GiftCardCreatedEmail
             storeName={ctx.store.name}
@@ -396,6 +471,60 @@ async function prepare(payload: EmailJobPayload): Promise<Prepared | null> {
           />
         ),
         afterSend: (tx) => tx.giftCard.update({ where: { id: card.id }, data: { notificationSentAt: new Date() } }),
+      };
+    }
+    case "CUSTOMER_WELCOME": {
+      const customer = await db.customer.findUnique({
+        where: { id: payload.customerId },
+        select: { id: true, storeId: true, email: true, firstName: true, emailMarketingState: true },
+      });
+      // staff deleted the account between the sign-in that created it and the queue draining
+      if (!customer) return null;
+      const ctx = await storeContext(customer.storeId);
+      return {
+        kind: payload.kind,
+        store: storeRow(ctx.store),
+        to: [customer.email],
+        vars: { shop_name: ctx.store.name, customer_first_name: customer.firstName ?? "", customer_email: customer.email ?? "" },
+        refs: { customerId: customer.id },
+        // a redacted customer has no email left, so this is belt and braces — but it is the same
+        // sentence in the log either way, and "no address" would read like a bug rather than a rule
+        skip: redactedSkip(customer),
+        element: (intro) => <CustomerWelcomeEmail storeName={ctx.store.name} storeUrl={ctx.url} accountUrl={`${ctx.url.replace(/\/$/, "")}/account`} firstName={customer.firstName} intro={intro} />,
+      };
+    }
+    case "STAFF_PAYMENT_FAILED": {
+      const cart = await db.cart.findUnique({
+        where: { id: payload.cartId },
+        include: { lines: { include: { variant: { include: { product: { select: { title: true } } } } } }, order: { select: { id: true } } },
+      });
+      // the cart was swept (retention) before the queue drained: there is nothing left to follow up
+      if (!cart) return null;
+      const ctx = await storeContext(cart.storeId);
+      const lines = cart.lines.map((l) => ({ title: l.variant.product.title, variantTitle: l.variant.title === "Default Title" ? null : l.variant.title, quantity: l.quantity, total: l.variant.price * l.quantity, imageUrl: null }));
+      const { staffNotificationEmails } = readCheckoutSettings(ctx.store.checkoutSettings);
+      return {
+        kind: payload.kind,
+        store: storeRow(ctx.store),
+        // the same recipients STAFF_NEW_ORDER and STAFF_NEW_REVIEW use, and the same fallback
+        to: staffNotificationEmails.length ? staffNotificationEmails : [ctx.store.email],
+        vars: { shop_name: ctx.store.name, customer_email: cart.email ?? "a customer", total: money(cart.totalAmount, cart.currencyCode) },
+        refs: { cartId: cart.id, customerId: cart.customerId },
+        // the buyer paid with another card while the job waited: the sale happened, so the alert
+        // about it not happening is noise, and the new-order email has already gone out instead
+        skip: cart.order ? "The checkout was paid after the card was declined" : null,
+        element: (intro) => (
+          <StaffPaymentFailedEmail
+            storeName={ctx.store.name}
+            storeUrl={ctx.url}
+            adminUrl={platformUrl(`/store/${ctx.handle}/orders/abandoned/${cart.id}`)}
+            customerEmail={cart.email}
+            total={cart.totalAmount}
+            currency={cart.currencyCode}
+            items={lines}
+            intro={intro}
+          />
+        ),
       };
     }
   }

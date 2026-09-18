@@ -162,10 +162,11 @@ test("a customer with orders can have their personal data redacted, and keeps th
   await expect(confirm).toContainText("Removed:");
   await expect(confirm).toContainText("Kept:");
   await expect(confirm).toContainText("the name, address and email address each order was placed with");
-  // what it promises about mail is what redaction actually does: the order's own address is kept, so
-  // mail about that order still reaches it and the dialog says so rather than promising silence
-  await expect(confirm).toContainText("no marketing email and no abandoned-checkout reminder can reach them");
-  await expect(confirm).toContainText("still goes to the address that order was placed with");
+  // what it promises about mail is what redaction actually does: marketing has no address left to
+  // reach, and order mail — which still has one, on the order — is suppressed when it is prepared
+  await expect(confirm).toContainText("no email from your store can reach them");
+  await expect(confirm).toContainText("email about the orders they already placed all stop");
+  await expect(confirm).toContainText("stays on the order as your record of the sale");
   await expect(confirm).toContainText("This can’t be undone.");
   await confirm.getByRole("button", { name: "Redact personal data" }).click();
   await expect(toast(page, `${name}'s personal data was redacted`)).toBeVisible();

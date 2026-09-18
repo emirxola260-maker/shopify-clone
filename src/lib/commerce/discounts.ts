@@ -110,8 +110,8 @@ export type DiscountDefinition = {
   maximumShippingPrice: number | null;
   destinationSelectionType: DiscountDestinationSelectionType;
   destinationCountryCodes: readonly string[];
-  /** In PLAN.md A.11 but not (yet) in prisma/schema.prisma; defaults to false. */
-  includeRestOfWorld?: boolean;
+  /** `Discount.includeRestOfWorld`: the named countries *and* whatever falls into the store's rest-of-world zone. */
+  includeRestOfWorld: boolean;
   items: readonly DiscountItemRef[];
   /** DiscountCustomer.customerId values (used when customerSelectionType is CUSTOMERS). */
   customerIds: readonly string[];

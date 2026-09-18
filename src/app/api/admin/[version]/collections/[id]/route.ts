@@ -2,6 +2,7 @@ import { deleteCollections, getCollectionForEdit, saveCollection } from "@/serve
 import { idParamSchema } from "@/lib/schemas/api-tokens";
 import { kickJobs } from "@/server/jobs/kick";
 import { authenticateAdmin } from "@/server/api/auth";
+import { apiActor } from "@/server/api/actor";
 import { ApiError, apiOk, assertApiVersion, readRawJson, withApiRoute } from "@/server/api/http";
 import { COLLECTION_DOCUMENT_PRODUCT_LIMIT, parseCollectionDocument } from "@/server/api/documents";
 import { adminCollection } from "@/server/api/serialize";
@@ -39,7 +40,7 @@ export const PUT = withApiRoute(async (request: Request, ctx: Ctx) => {
       { fields: { productIds: [`A collection of more than ${COLLECTION_DOCUMENT_PRODUCT_LIMIT} products can't be replaced through the API`] } },
     );
   }
-  const saved = await saveCollection(store.id, collectionId, document, token.userId);
+  const saved = await saveCollection(store.id, collectionId, document, apiActor(token));
   kickJobs();
   return apiOk({ id: saved.id, handle: saved.handle }, { headers: rateHeaders });
 });
@@ -48,7 +49,7 @@ export const DELETE = withApiRoute(async (request: Request, ctx: Ctx) => {
   const { version, id } = await ctx.params;
   assertApiVersion(version);
   const { store, token, rateHeaders } = await authenticateAdmin(request, { resource: "products", action: "write" });
-  const deleted = await deleteCollections(store.id, [idParamSchema.parse(id)], token.userId);
+  const deleted = await deleteCollections(store.id, [idParamSchema.parse(id)], apiActor(token));
   if (!deleted) throw new ApiError("not_found", "Collection not found");
   kickJobs();
   return apiOk({ id, deleted: true }, { headers: rateHeaders });

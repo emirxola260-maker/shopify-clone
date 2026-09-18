@@ -23,7 +23,7 @@ export const PLACEHOLDERS = {
   order_name: "Order number, like #1001",
   customer_first_name: "Customer's first name (empty when unknown)",
   customer_email: "Customer's email address",
-  total: "Order total, with currency",
+  total: "Order or checkout total, with currency",
   refund_amount: "Amount refunded, with currency",
   tracking_company: "Shipping carrier (empty when not added)",
   tracking_number: "Tracking number (empty when not added)",
@@ -61,6 +61,10 @@ export type NotificationInfo = {
 };
 
 const ORDER_PLACEHOLDERS = ["shop_name", "order_name", "customer_first_name", "customer_email", "total"] as const;
+/** What every email about a shipment can say: the order, plus the carrier and number when there is one. */
+const SHIPMENT_PLACEHOLDERS = ["shop_name", "order_name", "customer_first_name", "customer_email", "tracking_company", "tracking_number"] as const;
+/** What every email about a pickup can say: the order, plus which of the store's locations it is at. */
+const PICKUP_PLACEHOLDERS = ["shop_name", "order_name", "customer_first_name", "customer_email", "location_name"] as const;
 
 export const NOTIFICATIONS: readonly NotificationInfo[] = [
   // ── Order processing ──
@@ -146,19 +150,20 @@ export const NOTIFICATIONS: readonly NotificationInfo[] = [
     audience: "customer",
     control: "toggle",
     defaultSubject: "Order {{order_name}} is ready for pickup",
-    placeholders: ["shop_name", "order_name", "customer_first_name", "customer_email", "location_name"],
+    placeholders: PICKUP_PLACEHOLDERS,
     timelineLabel: "Ready for pickup email",
   },
   {
     kind: "PICKED_UP",
     group: "pickup",
     title: "Order picked up",
-    description: "Not sent yet.",
-    sent: false,
+    description: "Sent when you mark a local pickup order as collected, as the customer's receipt that it changed hands.",
+    sent: true,
     audience: "customer",
     control: "toggle",
-    defaultSubject: "",
-    placeholders: [],
+    defaultSubject: "Thanks for collecting order {{order_name}}",
+    placeholders: PICKUP_PLACEHOLDERS,
+    timelineLabel: "Picked up email",
   },
   // ── Shipping ──
   {
@@ -170,12 +175,45 @@ export const NOTIFICATIONS: readonly NotificationInfo[] = [
     audience: "customer",
     control: "toggle",
     defaultSubject: "A shipment from order {{order_name}} is on the way",
-    placeholders: ["shop_name", "order_name", "customer_first_name", "customer_email", "tracking_company", "tracking_number"],
+    placeholders: SHIPMENT_PLACEHOLDERS,
     timelineLabel: "Shipping confirmation email",
   },
-  { kind: "SHIPPING_UPDATE", group: "shipping", title: "Shipping update", description: "Not sent yet.", sent: false, audience: "customer", control: "toggle", defaultSubject: "", placeholders: [] },
-  { kind: "OUT_FOR_DELIVERY", group: "shipping", title: "Out for delivery", description: "Not sent yet.", sent: false, audience: "customer", control: "toggle", defaultSubject: "", placeholders: [] },
-  { kind: "DELIVERED", group: "shipping", title: "Delivered", description: "Not sent yet.", sent: false, audience: "customer", control: "toggle", defaultSubject: "", placeholders: [] },
+  {
+    kind: "SHIPPING_UPDATE",
+    group: "shipping",
+    title: "Shipping update",
+    description: "Sent when you mark a shipment as in transit, so the customer knows it is moving.",
+    sent: true,
+    audience: "customer",
+    control: "toggle",
+    defaultSubject: "An update on order {{order_name}}",
+    placeholders: SHIPMENT_PLACEHOLDERS,
+    timelineLabel: "Shipping update email",
+  },
+  {
+    kind: "OUT_FOR_DELIVERY",
+    group: "shipping",
+    title: "Out for delivery",
+    description: "Sent when you mark a shipment as out for delivery, the day it should arrive.",
+    sent: true,
+    audience: "customer",
+    control: "toggle",
+    defaultSubject: "Order {{order_name}} is out for delivery",
+    placeholders: SHIPMENT_PLACEHOLDERS,
+    timelineLabel: "Out for delivery email",
+  },
+  {
+    kind: "DELIVERED",
+    group: "shipping",
+    title: "Delivered",
+    description: "Sent when you mark a shipment as delivered, so the customer has a record of when it arrived.",
+    sent: true,
+    audience: "customer",
+    control: "toggle",
+    defaultSubject: "Order {{order_name}} was delivered",
+    placeholders: SHIPMENT_PLACEHOLDERS,
+    timelineLabel: "Delivered email",
+  },
   // ── Customer ──
   {
     kind: "CUSTOMER_LOGIN_CODE",
@@ -213,7 +251,18 @@ export const NOTIFICATIONS: readonly NotificationInfo[] = [
     placeholders: ["shop_name", "customer_first_name", "gift_card_value"],
     timelineLabel: "Gift card email",
   },
-  { kind: "CUSTOMER_WELCOME", group: "customer", title: "Customer account welcome", description: "Not sent yet.", sent: false, audience: "customer", control: "toggle", defaultSubject: "", placeholders: [] },
+  {
+    kind: "CUSTOMER_WELCOME",
+    group: "customer",
+    title: "Customer account welcome",
+    description: "Sent the first time someone signs in to your store and an account is created for them.",
+    sent: true,
+    audience: "customer",
+    control: "toggle",
+    defaultSubject: "Welcome to {{shop_name}}",
+    placeholders: ["shop_name", "customer_first_name", "customer_email"],
+    // no timelineLabel: an account is not an order, so there is no order timeline to write to
+  },
   // ── Staff ──
   {
     kind: "STAFF_NEW_ORDER",
@@ -239,7 +288,18 @@ export const NOTIFICATIONS: readonly NotificationInfo[] = [
     placeholders: ["shop_name", "product_title", "review_rating"],
     // no timelineLabel: a review is not about an order, so there is no order timeline to write to
   },
-  { kind: "STAFF_PAYMENT_FAILED", group: "staff", title: "Payment failed", description: "Not sent yet.", sent: false, audience: "staff", control: "toggle", defaultSubject: "", placeholders: [] },
+  {
+    kind: "STAFF_PAYMENT_FAILED",
+    group: "staff",
+    title: "Payment failed",
+    description: "Sent to the people who receive your new-order notifications when a card is declined at checkout, so a sale that nearly happened doesn't pass unnoticed.",
+    sent: true,
+    audience: "staff",
+    control: "toggle",
+    defaultSubject: "[{{shop_name}}] A card payment failed at checkout",
+    placeholders: ["shop_name", "customer_email", "total"],
+    // no timelineLabel: the checkout never became an order, so there is no order timeline
+  },
 ];
 
 /** Kinds the app sends, which are the only ones that can be customized. */
@@ -250,14 +310,44 @@ export const SENDABLE_KINDS = [
   "ORDER_REFUND",
   "ORDER_EDITED",
   "READY_FOR_PICKUP",
+  "PICKED_UP",
   "SHIPPING_CONFIRMATION",
+  "SHIPPING_UPDATE",
+  "OUT_FOR_DELIVERY",
+  "DELIVERED",
   "CUSTOMER_LOGIN_CODE",
+  "CUSTOMER_WELCOME",
   "ABANDONED_CHECKOUT",
   "GIFT_CARD_CREATED",
   "STAFF_NEW_ORDER",
   "STAFF_NEW_REVIEW",
+  "STAFF_PAYMENT_FAILED",
 ] as const satisfies readonly NotificationKind[];
 export type SendableKind = (typeof SENDABLE_KINDS)[number];
+
+/**
+ * Delivery progress that has an email, and delivery progress that has not.
+ *
+ * `addFulfillmentEvent` accepts six statuses; four of them are what the admin's own status menu
+ * offers and each has a notification of its own. The other two — an attempted delivery and an
+ * outright failure — are recorded on the fulfillment and stay there: the carrier is the one who
+ * knows what went wrong and what happens next, and a mail from the store that could only say "we
+ * don't know either" is worse than silence. Null is therefore a decision, not a gap; the map is
+ * exhaustive over the status union so a seventh status cannot be added without answering this.
+ */
+export const DELIVERY_EVENT_NOTIFICATION = {
+  IN_TRANSIT: "SHIPPING_UPDATE",
+  OUT_FOR_DELIVERY: "OUT_FOR_DELIVERY",
+  DELIVERED: "DELIVERED",
+  PICKED_UP: "PICKED_UP",
+  ATTEMPTED_DELIVERY: null,
+  FAILURE: null,
+} as const satisfies Record<string, SendableKind | null>;
+
+/** A delivery status `addFulfillmentEvent` records. */
+export type DeliveryEventStatus = keyof typeof DELIVERY_EVENT_NOTIFICATION;
+/** The four kinds that share one parameterized template (see DeliveryUpdateEmail). */
+export type DeliveryUpdateKind = NonNullable<(typeof DELIVERY_EVENT_NOTIFICATION)[DeliveryEventStatus]>;
 
 const BY_KIND = new Map(NOTIFICATIONS.map((n) => [n.kind, n]));
 

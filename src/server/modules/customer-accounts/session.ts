@@ -6,6 +6,8 @@ import { auth } from "@/server/auth";
 import { db } from "@/server/db";
 import { classifyHost } from "@/lib/hosts";
 import { getStoreByDomain, getStoreByHandle } from "@/server/modules/stores";
+import { kickJobs } from "@/server/jobs/kick";
+import { enqueueEmailOnce } from "@/server/modules/notifications/enqueue";
 import { syncCheckoutCustomer } from "@/server/modules/checkout";
 
 /**
@@ -109,8 +111,16 @@ const resolveCustomer = cache(async (storeId: string): Promise<CustomerResolutio
       await tx.event.create({
         data: { storeId, subjectType: "CUSTOMER", subjectId: created.id, action: "account_created", message: "Customer created an account on the online store" },
       });
+      // The welcome email, armed in the transaction that creates the account so the two commit
+      // together. This branch is the only one that creates a customer from a sign-in — every later
+      // sign-in finds them by user link or by email above — so "welcomed once" follows from that
+      // and not from the key; the key is what stops two tabs racing here from mailing twice.
+      await enqueueEmailOnce(tx, { kind: "CUSTOMER_WELCOME", customerId: created.id }, { storeId, uniqueKey: `customer-welcome:${created.id}` });
       return created;
     });
+    // a page render is not a queue drain, so ask for one: the welcome should land while they are
+    // still on the store, not at the next cron
+    kickJobs();
     return { status: "SIGNED_IN", customer, created: true, session };
   } catch (e) {
     // a parallel request (another tab, a prefetch) linked or created the customer first

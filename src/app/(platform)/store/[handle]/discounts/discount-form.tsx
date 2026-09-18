@@ -388,6 +388,12 @@ export function DiscountForm(props: {
                           items={form.destinationCountryCodes.map((code) => ({ id: code, title: countryName(code), subtitle: code }))}
                           onRemove={(code) => set("destinationCountryCodes", form.destinationCountryCodes.filter((c) => c !== code))}
                         />
+                        <CheckRow
+                          label="Include the rest of the world"
+                          checked={form.includeRestOfWorld}
+                          onChange={(c) => set("includeRestOfWorld", c)}
+                          help="Also free for countries your shipping zones don't name, if one of your zones covers the rest of the world."
+                        />
                       </div>
                     </RadioOption>
                     {errorFor("destinationCountryCodes") && <p className="text-xs text-[var(--p-critical)]">{errorFor("destinationCountryCodes")}</p>}

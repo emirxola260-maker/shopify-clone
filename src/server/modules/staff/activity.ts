@@ -9,6 +9,12 @@ export type ActivityFilters = {
   subjectType?: EventSubjectType;
   /** A staff user id, or "system" for events without a person (checkout, jobs, webhooks). */
   userId?: string;
+  /**
+   * One app's exact title, for the rows an app wrote. Narrower than `userId: "system"`, which takes
+   * every row with no staff user id — the apps *and* the writes nobody made at all. Set one or the
+   * other: an event has either a user or an app title, never both.
+   */
+  appTitle?: string;
   from?: Date;
   /** Exclusive upper bound. */
   to?: Date;
@@ -37,7 +43,10 @@ export type ActivityRow = {
 export async function listActivity(storeId: string, filters: ActivityFilters): Promise<{ rows: ActivityRow[]; total: number; page: number; pageSize: number }> {
   const where: Prisma.EventWhereInput = { storeId, deletedAt: null };
   if (filters.subjectType) where.subjectType = filters.subjectType;
-  if (filters.userId === "system") where.userId = null;
+  if (filters.appTitle) {
+    where.attributeToApp = true;
+    where.appTitle = filters.appTitle;
+  } else if (filters.userId === "system") where.userId = null;
   else if (filters.userId) where.userId = filters.userId;
   if (filters.from || filters.to) where.createdAt = { ...(filters.from ? { gte: filters.from } : {}), ...(filters.to ? { lt: filters.to } : {}) };
 
@@ -63,6 +72,22 @@ export async function listActivity(storeId: string, filters: ActivityFilters): P
     page,
     pageSize: ACTIVITY_PAGE_SIZE,
   };
+}
+
+/**
+ * Apps for the staff filter: every distinct `appTitle` this store's log holds — the storefront's
+ * own writers ("Online Store", "Campaigns") and one entry per Admin API token that has written
+ * something. Titles, not ids: `Event.appTitle` is the name as it was at the time of the write, so a
+ * renamed or deleted token keeps the name the log shows, and filtering by that name finds exactly
+ * the rows the merchant is looking at.
+ */
+export async function listActivityApps(storeId: string): Promise<string[]> {
+  const rows = await db.event.findMany({
+    where: { storeId, deletedAt: null, attributeToApp: true, appTitle: { not: null } },
+    distinct: ["appTitle"],
+    select: { appTitle: true },
+  });
+  return rows.map((r) => r.appTitle!).sort((a, b) => a.localeCompare(b));
 }
 
 /** People for the staff filter: current staff plus anyone else who appears in the log. */

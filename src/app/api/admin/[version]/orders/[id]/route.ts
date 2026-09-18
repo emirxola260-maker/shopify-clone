@@ -4,6 +4,7 @@ import { updateOrderNote, updateOrderTags } from "@/server/modules/orders/operat
 import { idParamSchema } from "@/lib/schemas/api-tokens";
 import { kickJobs } from "@/server/jobs/kick";
 import { authenticateAdmin } from "@/server/api/auth";
+import { apiActor } from "@/server/api/actor";
 import { ApiError, apiOk, assertApiVersion, readRawJson, withApiRoute } from "@/server/api/http";
 import { adminOrder } from "@/server/api/serialize";
 
@@ -35,8 +36,8 @@ export const PATCH = withApiRoute(async (request: Request, ctx: Ctx) => {
   const patch = orderPatchSchema.parse(await readRawJson(request));
   const detail = await getOrderDetail(store.id, orderId);
   if (!detail) throw new ApiError("not_found", "Order not found");
-  if (patch.note !== undefined) await updateOrderNote(store.id, orderId, patch.note ?? "", token.userId);
-  if (patch.tags !== undefined) await updateOrderTags(store.id, orderId, patch.tags, token.userId);
+  if (patch.note !== undefined) await updateOrderNote(store.id, orderId, patch.note ?? "", apiActor(token));
+  if (patch.tags !== undefined) await updateOrderTags(store.id, orderId, patch.tags, apiActor(token));
   kickJobs();
   const updated = await getOrderDetail(store.id, orderId);
   return apiOk(adminOrder(updated!), { headers: rateHeaders });

@@ -52,6 +52,7 @@ export function blankDiscount(kind: DiscountKind, startsAt: string): DiscountFor
     appliesOncePerCustomer: false,
     destinationSelectionType: "ALL",
     destinationCountryCodes: [],
+    includeRestOfWorld: false,
     maximumShippingPrice: null,
     startsAt,
     endsAt: null,
@@ -137,6 +138,8 @@ export function toPayload(f: FormState): { payload: DiscountFormInput; errors: R
   // shipping
   p.destinationSelectionType = shipping ? f.destinationSelectionType : "ALL";
   p.destinationCountryCodes = shipping && f.destinationSelectionType === "COUNTRIES" ? f.destinationCountryCodes : [];
+  // the checkbox only exists under "Selected countries": everywhere else there is no rest to include
+  p.includeRestOfWorld = shipping && f.destinationSelectionType === "COUNTRIES" ? f.includeRestOfWorld : false;
   p.maximumShippingPrice = shipping && excludeRates ? f.maximumShippingPrice : null;
   if (shipping && excludeRates && f.maximumShippingPrice == null) err("maximumShippingPrice", "Enter a maximum shipping rate");
 
@@ -174,6 +177,7 @@ export function summaryOf(f: FormState): SummaryInput {
     appliesOncePerCustomer: p.appliesOncePerCustomer,
     destinationSelectionType: p.destinationSelectionType,
     countries: p.destinationCountryCodes,
+    includeRestOfWorld: p.includeRestOfWorld,
     maximumShippingPrice: p.maximumShippingPrice,
     combinesWithProductDiscounts: p.combinesWithProductDiscounts,
     combinesWithOrderDiscounts: p.combinesWithOrderDiscounts,
