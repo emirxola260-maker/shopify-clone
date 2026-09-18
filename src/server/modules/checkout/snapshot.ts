@@ -147,6 +147,17 @@ export function problemMessages(ctx: CheckoutContext, pricing: PricingResult): s
 export function assertReadyToPay(ctx: CheckoutContext, pricing: PricingResult) {
   const blocking = problemMessages(ctx, pricing);
   if (blocking.length) throw new UserError(blocking[0]);
+  /**
+   * "Accounts required" is a page-level redirect on the checkout page, and the server actions behind
+   * it need nothing but the cart cookie — so this is the belt behind that redirect, on the one path
+   * both payment routes share. It costs no query: the setting and the customer are already loaded.
+   *
+   * What it asserts is exactly "this cart is linked to a customer", which is not the same as "a
+   * session is live": nothing unlinks the cart when a buyer logs out (endCustomerSession ends the
+   * Better Auth session and leaves cart.customerId alone), so a buyer who signed in once can still
+   * POST this action afterwards. Closing that belongs to whoever owns customer-accounts/session.ts.
+   */
+  if (ctx.store.customerAccounts === "REQUIRED" && !ctx.cart.customer) throw new UserError("Log in to complete this order");
   if (!ctx.cart.email) throw new UserError("Enter your email");
   const requiresShipping = pricing.totals.requiresShipping;
   const pickup = pricing.delivery.selected?.type === "PICK_UP";

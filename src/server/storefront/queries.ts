@@ -182,6 +182,50 @@ export const defaultSortFor = (collectionSortOrder: string) => SORT_FROM_COLLECT
 
 export type ProductFilters = { available?: "1" | "0"; priceMin?: number; priceMax?: number; types?: string[]; vendors?: string[] };
 
+/** How far back a sale still counts as "best selling". A rolling window, so the list keeps moving. */
+export const BEST_SELLING_WINDOW_DAYS = 90;
+
+/**
+ * Units sold per product in the window, for the "best selling" sort — the default a collection is
+ * created with, and what the `all` pseudo-collection uses.
+ *
+ * Uncached and exported on its own, unlike everything around it: `"use cache"` helpers throw
+ * outside a Next request, so a ranking hidden inside one would be unprovable without a browser.
+ * It needs no cache of its own either — getCollectionProducts holds it inside an entry tagged
+ * `tags.products(storeId)`, and committing an order invalidates that tag
+ * (src/server/modules/orders/place.ts), so each sale expires the ranking it changed.
+ *
+ * "Which orders count" is copied, not invented: it is orderScope in
+ * src/server/modules/analytics/queries.ts — this store, `test = false`, processed inside the range —
+ * so the shopper's best-seller list and the admin's Top-products card never disagree about which
+ * orders are sales. Only that clause is shared: the *measure* differs on purpose, net units here
+ * against the card's net sales value, and they read different columns (`currentQuantity` against
+ * `quantity` less RefundLineItem), so a cancelled order leaves this ranking and not that card. The units
+ * are `currentQuantity`, the column refunds, removals and cancellations keep honest, so a refunded
+ * unit stops counting with no second query. A product with no sales is absent from the map; every
+ * reader treats a missing product as zero, which keeps it in the listing and puts it last.
+ */
+export async function bestSellerRank(storeId: string): Promise<Map<string, number>> {
+  const since = new Date(Date.now() - BEST_SELLING_WINDOW_DAYS * 86_400_000);
+  const rows = await db.lineItem.groupBy({
+    by: ["productId"],
+    where: { storeId, productId: { not: null }, order: { test: false, processedAt: { gte: since } } },
+    _sum: { currentQuantity: true },
+  });
+  const rank = new Map<string, number>();
+  for (const r of rows) if (r.productId) rank.set(r.productId, r._sum.currentQuantity ?? 0);
+  return rank;
+}
+
+/** A row of the listing the sort switch orders: a card and its position in the collection. */
+export type ListingRow = { card: Pick<ProductCard, "id" | "createdAt">; position: number };
+
+/** Most units sold first, then the manual position, then newest — the same tie-break as the fallback. */
+export const byBestSelling =
+  (rank: ReadonlyMap<string, number>) =>
+  (a: ListingRow, b: ListingRow) =>
+    (rank.get(b.card.id) ?? 0) - (rank.get(a.card.id) ?? 0) || a.position - b.position || b.card.createdAt.localeCompare(a.card.createdAt);
+
 /**
  * Products of a collection (or the whole catalog when collectionId is null), with
  * storefront filtering, sorting and pagination. Cached per argument set.
@@ -196,10 +240,15 @@ export async function getCollectionProducts(
   cacheTag(tags.products(storeId), tags.collections(storeId));
   if (collectionId) cacheTag(tags.collection(collectionId));
 
-  const rows = await db.product.findMany({
-    where: { storeId, ...visible, ...(collectionId ? { collections: { some: { collectionId } } } : {}) },
-    include: { ...cardInclude, collections: collectionId ? { where: { collectionId }, select: { position: true } } : false },
-  });
+  // the ranking is read by one arm of the sort below, so it is only fetched for that arm — and
+  // fetched alongside the rows, not after them, because the two round trips are independent
+  const [rows, rank] = await Promise.all([
+    db.product.findMany({
+      where: { storeId, ...visible, ...(collectionId ? { collections: { some: { collectionId } } } : {}) },
+      include: { ...cardInclude, collections: collectionId ? { where: { collectionId }, select: { position: true } } : false },
+    }),
+    opts.sort === "best-selling" ? bestSellerRank(storeId) : new Map<string, number>(),
+  ]);
 
   const facets = {
     types: [...new Set(rows.map((r) => r.productType).filter(Boolean))].sort(),
@@ -242,8 +291,11 @@ export async function getCollectionProducts(
     case "manual":
       cards.sort((a, b) => a.position - b.position || a.card.title.localeCompare(b.card.title));
       break;
+    case "best-selling":
+      cards.sort(byBestSelling(rank));
+      break;
     default:
-      // best selling needs order history (Phase 2); fall back to manual position, then newest
+      // an unmapped sort value: fall back to manual position, then newest
       cards.sort((a, b) => a.position - b.position || b.card.createdAt.localeCompare(a.card.createdAt));
   }
 

@@ -5,8 +5,9 @@ import { admin as adminPlugin, emailOTP, organization } from "better-auth/plugin
 import { APIError, createAuthMiddleware } from "better-auth/api";
 import { db } from "@/server/db";
 import { sendEmail } from "@/server/email";
+import { authRateLimitEnabled, authRateLimitStorage } from "@/server/api/rate-limit";
 import { ac, roles } from "@/server/permissions";
-import { classifyHost, storefrontUrl } from "@/lib/hosts";
+import { classifyHost, ROOT_DOMAIN, storefrontUrl } from "@/lib/hosts";
 import { PLATFORM_NAME } from "@/lib/brand";
 import { rolesLabel } from "@/server/modules/staff/roles";
 
@@ -35,8 +36,32 @@ async function storeForRequest(ctx: AuthCtx) {
 /** Email one-time codes are the storefront customer login; the platform (staff) host doesn't take them. */
 const OTP_PATHS = ["/email-otp/", "/sign-in/email-otp", "/forget-password/email-otp"];
 
-const rootDomain = process.env.ROOT_DOMAIN ?? "localhost:3000";
 const isProd = process.env.NODE_ENV === "production";
+
+/** Whether an address may create an account at all; read per request so a test can set it. */
+const signupMode = () => process.env.PLATFORM_SIGNUP_MODE ?? "open";
+
+/**
+ * Does a staff invitation this address could still accept exist? Case-folded, because nothing folds
+ * it on the way in.
+ *
+ * Deliberately *not* Prisma's `mode: "insensitive"`. That compiles to `email ILIKE $1` with the
+ * caller's own address as the **pattern**, so `_` and `%` are wildcards: while any pending
+ * invitation existed, `__________@example.com` matched it and the sign-up went through. An
+ * authorization decision cannot be made by a glob the attacker writes. The fold happens in SQL
+ * instead, `lower()` on both sides — the same rule as the groundwork migration's `lower(email)`
+ * indexes — and `expiresAt` is a naive-UTC column, so it is compared against
+ * `now() at time zone 'UTC'` rather than a bare `now()`.
+ */
+async function pendingInvitationFor(email: string) {
+  const rows = await db.$queryRaw<{ id: string }[]>`
+    SELECT "id" FROM "invitation"
+    WHERE lower("email") = lower(${email.trim()})
+      AND "status" = 'pending'
+      AND "expiresAt" > (now() at time zone 'UTC')
+    LIMIT 1`;
+  return rows.length > 0;
+}
 
 export const auth = betterAuth({
   baseURL: process.env.BETTER_AUTH_URL,
@@ -44,7 +69,7 @@ export const auth = betterAuth({
   database: prismaAdapter(db, { provider: "postgresql" }),
   // the platform, every store subdomain, and the request's own host when it is a store's verified custom domain
   trustedOrigins: async (request) => {
-    const origins = [`http://${rootDomain}`, `https://${rootDomain}`, `http://*.${rootDomain}`, `https://*.${rootDomain}`];
+    const origins = [`http://${ROOT_DOMAIN}`, `https://${ROOT_DOMAIN}`, `http://*.${ROOT_DOMAIN}`, `https://*.${ROOT_DOMAIN}`];
     const kind = classifyHost(request?.headers.get("host") ?? null);
     if (kind.kind === "custom-domain") {
       const domain = await db.domain.findUnique({ where: { host: kind.host }, select: { verificationStatus: true } });
@@ -98,6 +123,16 @@ export const auth = betterAuth({
   },
   advanced: {
     useSecureCookies: isProd,
+    // Which address a request came from decides whose rate-limit window it spends. Left alone,
+    // Better Auth reads X-Forwarded-For and trusts it only when it holds exactly one entry, so
+    // behind a proxy that appends its own hop every caller collapses into one shared `no-trusted-ip`
+    // bucket. Vercel writes x-real-ip with the connecting address — the same assumption
+    // src/server/api/rate-limit.ts already documents — so it is asked for first.
+    ipAddress: { ipAddressHeaders: ["x-real-ip", "x-forwarded-for"] },
+  },
+  rateLimit: {
+    enabled: authRateLimitEnabled(),
+    customStorage: authRateLimitStorage,
   },
   hooks: {
     before: createAuthMiddleware(async (ctx) => {
@@ -107,6 +142,16 @@ export const auth = betterAuth({
       if (ctx.request && ctx.path.startsWith("/organization/")) throw new APIError("FORBIDDEN", { message: "Manage stores and staff from the admin" });
       if (OTP_PATHS.some((p) => ctx.path.startsWith(p)) && !(await storeForRequest(ctx as AuthCtx))) {
         throw new APIError("FORBIDDEN", { message: "Login codes only work on a store's own website" });
+      }
+      // Invite-only is a page that renders prose instead of the form, which the endpoint behind it
+      // never knew about: anyone could POST /api/auth/sign-up/email and get an account (and a
+      // verification email at the platform's expense). It cannot be a blanket block, because an
+      // invited colleague signs up through exactly this endpoint from the invitation page
+      // (accept-invitation/[id]/invitation-actions.tsx), so a pending invitation is the key.
+      if (ctx.request && ctx.path.startsWith("/sign-up") && signupMode() !== "open") {
+        const email = (ctx.body as { email?: unknown } | undefined)?.email;
+        const invited = typeof email === "string" && email.trim() ? await pendingInvitationFor(email) : false;
+        if (!invited) throw new APIError("FORBIDDEN", { message: "Sign-ups are invite only. Ask the platform owner for an invitation." });
       }
     }),
   },

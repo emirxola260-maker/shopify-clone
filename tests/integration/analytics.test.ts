@@ -8,6 +8,21 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 vi.mock("@/server/modules/checkout/maintenance", async (importOriginal) => ({ ...(await importOriginal<object>()), maybeRunCheckoutMaintenance: vi.fn() }));
 
+/**
+ * The beacon route's own two dependencies, for the rate-limit case at the bottom of this file.
+ * `getStoreByHandle` is a "use cache" helper, which throws outside Next; the beacon only wants the
+ * row. The limit is shrunk so the case can exceed it in a second rather than in ten minutes — the
+ * real one is deliberately loose, because every local caller shares one anonymous key.
+ */
+vi.mock("@/server/modules/stores", async (importOriginal) => ({
+  ...(await importOriginal<object>()),
+  getStoreByHandle: async (handle: string) => {
+    const { db: database } = await import("@/server/db");
+    return (await database.organization.findUnique({ where: { slug: handle }, include: { store: true } }))?.store ?? null;
+  },
+}));
+vi.mock("@/server/api/rate-limit", async (importOriginal) => ({ ...(await importOriginal<object>()), EVENTS_LIMIT_PER_MINUTE: 4 }));
+
 import { db } from "@/server/db";
 import { saveProduct } from "@/server/modules/products";
 import { ensureDefaultDeliveryProfile } from "@/server/modules/shipping";
@@ -17,6 +32,8 @@ import { loadDashboard } from "@/server/modules/analytics/dashboard";
 import { customerCounts, orderSumsByBucket, productSales, refundSumsByBucket, salesByChannel, sessionCounts, totalOrderSums, totalRefundSums } from "@/server/modules/analytics/queries";
 import { orderSumsOf, refundSumsOf, returningCustomersOf, salesMetrics, type OrderRecord, type RefundRecord } from "@/lib/analytics/metrics";
 import { presetRange, resolveRange } from "@/lib/analytics/dates";
+import { POST as postEvents } from "@/app/api/events/route";
+import { anonKeyFromHeaders, EVENTS_LIMIT_PER_MINUTE, resetRateLimitMemory, windowFor } from "@/server/api/rate-limit";
 import type { ProductInput, VariantInput } from "@/lib/schemas/product";
 import { createTestStore } from "../support/fixtures";
 
@@ -253,5 +270,59 @@ describe("analytics", () => {
 
     // a preset range resolves against the store's zone without throwing
     expect(presetRange("last_30_days", TZ, now).granularity).toBe("day");
+  });
+});
+
+describe("the beacon route", () => {
+  const PATH = "/rate-limited";
+
+  const beacon = (handle: string, ip: string) =>
+    new Request("http://localhost/api/events", {
+      method: "POST",
+      headers: {
+        host: `${handle}.localhost:3000`,
+        "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/131 Safari/537.36",
+        "content-type": "application/json",
+        "x-forwarded-for": ip,
+      },
+      body: JSON.stringify({ events: [{ type: "PAGE_VIEW", path: PATH }] }),
+    });
+
+  /**
+   * Post more than the limit from one address. The window is a fixed minute aligned to the clock,
+   * so a run that straddles a boundary would see the count restart; that is retried from a fresh
+   * address (a new address is a new key) rather than left to flake.
+   */
+  async function spendTheWindow(handle: string) {
+    for (let attempt = 0; ; attempt++) {
+      const ip = `198.51.100.${40 + attempt}`;
+      resetRateLimitMemory();
+      await db.storefrontEvent.deleteMany({ where: { storeId: storeId(), path: PATH } });
+      const startedIn = windowFor(Date.now()).start.getTime();
+      const statuses: number[] = [];
+      for (let i = 0; i < EVENTS_LIMIT_PER_MINUTE + 2; i++) statuses.push((await postEvents(beacon(handle, ip))).status);
+      if (windowFor(Date.now()).start.getTime() === startedIn) return { ip, statuses };
+    }
+  }
+
+  it("stops writing events once the window is spent, and still answers 204 every time", async () => {
+    const { slug } = await db.organization.findUniqueOrThrow({ where: { id: storeId() }, select: { slug: true } });
+    const { ip, statuses } = await spendTheWindow(slug);
+
+    // a refused beacon is indistinguishable from an accepted one, so the browser never retries
+    expect(statuses).toEqual(Array(EVENTS_LIMIT_PER_MINUTE + 2).fill(204));
+    expect(await db.storefrontEvent.count({ where: { storeId: storeId(), path: PATH } })).toBe(EVENTS_LIMIT_PER_MINUTE);
+
+    // the counter is namespaced per store: one noisy visitor cannot spend another store's window
+    const key = anonKeyFromHeaders(new Headers({ "x-forwarded-for": ip }), `events:${storeId()}`);
+    expect(key).toContain(`events:${storeId()}`);
+    expect(await db.apiRateWindow.count({ where: { key } })).toBe(1);
+
+    await db.apiRateWindow.deleteMany({ where: { key } });
+    await db.storefrontEvent.deleteMany({ where: { storeId: storeId(), path: PATH } });
+  });
+
+  it("refuses a request for a host that is no store at all", async () => {
+    expect((await postEvents(beacon("nobody-lives-here", "198.51.100.90"))).status).toBe(404);
   });
 });

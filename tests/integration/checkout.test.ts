@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
 /**
  * Checkout service end to end against the real database (docs/PLAN.md Appendix C):
@@ -531,5 +531,50 @@ describe("logged-in customers", () => {
     expect(view.shippingAddress?.address1).toBe("12 Market St");
     await setContact(storeId(), cartId, { email: "guest-again@example.com", acceptsMarketing: false });
     expect((await db.cart.findUniqueOrThrow({ where: { id: cartId } })).customerId).toBeNull();
+  });
+});
+
+/**
+ * "Accounts required" used to live in a page-level redirect alone, while the server actions need
+ * nothing but the cart cookie — so a POST that never loaded the checkout page placed a guest order
+ * on a store that declared accounts mandatory. The rule is now re-checked where both payment paths
+ * meet, in assertReadyToPay.
+ */
+describe("customer accounts required", () => {
+  const setAccounts = (customerAccounts: "DISABLED" | "OPTIONAL" | "REQUIRED") => db.store.update({ where: { id: storeId() }, data: { customerAccounts } });
+
+  afterEach(async () => {
+    await setAccounts("OPTIONAL");
+  });
+
+  it("refuses a guest order on both payment paths, and takes it once the buyer logs in", async () => {
+    const v = await makeVariant("Members Only Mug", { price: 1500 });
+    const cartId = await readyCart([{ variantId: v.id, quantity: 1 }], "guest@example.com");
+    await setAccounts("REQUIRED");
+
+    expect(await userError(completeWithManualPayment(storeId(), cartId, codId))).toBe("Log in to complete this order");
+    expect(await userError(beginCardPayment(storeId(), cartId))).toBe("Log in to complete this order");
+    expect(await db.order.count({ where: { cartId } })).toBe(0);
+    // refused before anything was frozen or held
+    expect(await level(v.inventoryItemId)).toEqual({ available: 10, reserved: 0, committed: 0 });
+    expect((await db.cart.findUniqueOrThrow({ where: { id: cartId } })).stripePaymentIntentId).toBeNull();
+
+    const customer = await db.customer.create({ data: { storeId: storeId(), email: "member@example.com" } });
+    await syncCheckoutCustomer(storeId(), cartId, { id: customer.id, email: customer.email });
+    const { orderToken } = await completeWithManualPayment(storeId(), cartId, codId);
+    const order = await db.order.findUniqueOrThrow({ where: { statusPageToken: orderToken } });
+    expect(order.customerId).toBe(customer.id);
+  });
+
+  it("leaves optional and disabled stores alone", async () => {
+    for (const setting of ["OPTIONAL", "DISABLED"] as const) {
+      await setAccounts(setting);
+      const v = await makeVariant(`Guest Candle ${setting}`, { price: 900 });
+      const cartId = await readyCart([{ variantId: v.id, quantity: 1 }], `${setting.toLowerCase()}@example.com`);
+      const { orderToken } = await completeWithManualPayment(storeId(), cartId, codId);
+      // the guest never logged in — the order's customer is the one the order writer creates from the email
+      expect(await db.order.findUniqueOrThrow({ where: { statusPageToken: orderToken }, select: { cartId: true } })).toEqual({ cartId });
+      expect((await db.cart.findUniqueOrThrow({ where: { id: cartId } })).customerId).toBeNull();
+    }
   });
 });

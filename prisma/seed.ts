@@ -6,6 +6,7 @@ import { config as loadEnv } from "dotenv";
 loadEnv({ path: [".env.local", ".env"], quiet: true });
 import { PrismaClient } from "../src/generated/prisma/client";
 import { PrismaPg } from "@prisma/adapter-pg";
+import { seedRefusalReason } from "../src/lib/env";
 
 const db = new PrismaClient({ adapter: new PrismaPg({ connectionString: process.env.DIRECT_URL ?? process.env.DATABASE_URL! }) });
 
@@ -13,6 +14,12 @@ const OWNER = { email: "owner@example.com", password: "password123", name: "Stor
 const STORE = { name: "Demo Store", handle: "demo", currencyCode: "USD", countryCode: "US" };
 
 async function main() {
+  // This writes a published account whose password is in the file above, with role "admin" — the
+  // one role that may create stores even in invite-only mode. So it only runs against a database
+  // on this machine, and says which host it refused rather than which flag to guess at.
+  const refusal = seedRefusalReason(process.env);
+  if (refusal) throw new Error(refusal);
+
   // Better Auth is loaded lazily so the seed can run before the app is built.
   const { auth } = await import("../src/server/auth");
 
@@ -69,7 +76,9 @@ async function main() {
     create: { storeId: store.id, memberId: member.id, isShopOwner: true },
   });
 
-  console.log(`Seeded store "${STORE.name}" → http://${STORE.handle}.${process.env.ROOT_DOMAIN ?? "localhost:3000"}`);
+  // read here rather than imported as a constant: the module body above is what loads .env.local
+  const { requireRootDomain } = await import("../src/lib/hosts");
+  console.log(`Seeded store "${STORE.name}" → http://${STORE.handle}.${requireRootDomain()}`);
 }
 
 main()

@@ -20,6 +20,13 @@ export const STOREFRONT_LIMIT_PER_MINUTE = 600;
  * Generous on purpose: an integration flipping a token off and retrying must see its 401, not a 429.
  */
 export const FAILED_AUTH_PER_MINUTE = 60;
+/**
+ * Beacon requests a minute per store, per anonymous caller. Each carries up to
+ * MAX_EVENTS_PER_REQUEST events, so this is a ceiling on rows, not on page views — and it has to be
+ * loose, because without a trusted proxy every caller shares the one "unknown" key (see
+ * `anonKeyFromHeaders` below), which on a local run means the whole Playwright suite.
+ */
+export const EVENTS_LIMIT_PER_MINUTE = 600;
 
 /** Windows older than this are swept away; a row only matters for the minute it counts. */
 const SWEEP_AFTER_MS = 3_600_000;
@@ -138,6 +145,63 @@ export function anonKey(request: Request): string {
 }
 
 export const tokenKey = (tokenId: string) => `token:${tokenId}`;
+
+/** `rule.window` arrives in seconds and is whatever Better Auth matched for the path. */
+const authWindowSeconds = (rule: { window: number }) => Math.max(1, Math.round(rule.window));
+
+/**
+ * The row an auth window is counted in. Better Auth hands us `{ip}|{path}`
+ * (@better-auth/core `createRateLimitKey`), and the path is the caller's, not ours: its limiter runs
+ * in `onRequest`, *before* the router matches, so every distinct string under /api/auth — including
+ * the ones that 404 — would mint its own key, its own row and its own fresh budget. Storing that
+ * verbatim turns an unauthenticated request into a durable write whose cardinality the attacker
+ * chooses, and hands them a new sign-in budget for the price of a query string.
+ *
+ * So only the address survives, and the rule it matched stands in for the path: every unrouted path
+ * collapses into one bucket per address, and the paths that share a rule share a bucket (/sign-in
+ * and /sign-up are one 3-per-10s window between them, which is stricter than Better Auth's default,
+ * never looser). The namespace keeps all of it out of the API tokens' budgets.
+ */
+export function authRateLimitKey(key: string, rule: { window: number; max: number }): string {
+  const pipe = key.indexOf("|");
+  const address = pipe === -1 ? key : key.slice(0, pipe);
+  return `auth:${address}|w${authWindowSeconds(rule)}m${rule.max}`;
+}
+
+/**
+ * Better Auth's rate limiter, storing its counters here instead of in its own memory.
+ *
+ * Its default storage is a per-process Map, which on a serverless deployment gives each instance
+ * its own window and forgets every window on a cold start — precisely when a login being hammered
+ * would matter. `options.rateLimit.customStorage` is preferred over every built-in storage
+ * (node_modules/better-auth/dist/api/rate-limiter/index.mjs:194), and it asks for one atomic
+ * consume per request, which is what `consume` above already is. Windows are swept by
+ * sweepRateWindows() from the cron route, like every other row in the table.
+ *
+ * `rule.window` is seconds. The fixed window here is not the rolling one Better Auth describes, so
+ * a burst across a boundary can reach twice the max; the same honest caveat as the rest of the file.
+ * What is stored is `authRateLimitKey(key, rule)`, not Better Auth's key — see there for why.
+ */
+export const authRateLimitStorage = {
+  async consume(key: string, rule: { window: number; max: number }): Promise<{ allowed: boolean; retryAfter: number | null }> {
+    const result = await consume(authRateLimitKey(key, rule), rule.max, authWindowSeconds(rule) * 1000);
+    return { allowed: result.allowed, retryAfter: result.allowed ? null : result.retryAfterSeconds };
+  },
+};
+
+/**
+ * Whether Better Auth should apply its limiter at all.
+ *
+ * Better Auth's own default is "production only", and that is kept — with one addition, because
+ * locally the limiter would be worse than useless. Better Auth resolves the caller's address to
+ * 127.0.0.1 for every request in development and test (@better-auth/core/dist/utils/ip.mjs
+ * `getIP`), so its rule of three sign-ins per ten seconds would be three for the whole machine —
+ * and tests/e2e signs in dozens of times a minute. AUTH_RATE_LIMIT=1 turns it on anyway, which is
+ * how the suite proves the storage is wired up.
+ */
+export function authRateLimitEnabled(env: Record<string, string | undefined> = process.env): boolean {
+  return env.AUTH_RATE_LIMIT === "1" || env.AUTH_RATE_LIMIT === "true" || env.NODE_ENV === "production";
+}
 
 /** Only for tests: forget what this instance believes about spent windows. */
 export function resetRateLimitMemory() {

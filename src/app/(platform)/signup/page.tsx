@@ -27,6 +27,8 @@ async function SignupGate({ searchParams }: Pick<PageProps<"/signup">, "searchPa
   const next = safeNextPath(sp.next);
   if (await getSession()) redirect(next ?? "/stores");
   const inviteOnly = (process.env.PLATFORM_SIGNUP_MODE ?? "open") !== "open";
+  // This is the page, not the gate: the endpoint behind the form enforces the same rule in
+  // src/server/auth.ts's `hooks.before`, which is what stops a POST straight to /api/auth/sign-up/email.
   // staff invitations have their own sign-up (on the invitation page), so invite-only mode still lets them in
   if (inviteOnly) return <p className="text-sm text-[var(--p-text-subdued)]">Sign-ups are invite only. Ask the platform owner for an invitation.</p>;
   return <SignupForm next={next} email={typeof sp.email === "string" ? sp.email.slice(0, 254) : undefined} />;

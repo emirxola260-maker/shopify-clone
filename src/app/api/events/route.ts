@@ -5,6 +5,7 @@ import { getStoreByDomain, getStoreByHandle } from "@/server/modules/stores";
 import { MAX_BODY_BYTES, countryFromHeader, eventBatchSchema, normalizePath, normalizeReferrer } from "@/lib/analytics/events";
 import { ANALYTICS_COOKIES, SESSION_MAX_AGE_SECONDS, VISITOR_MAX_AGE_SECONDS, isAnalyticsId, newAnalyticsId } from "@/lib/analytics/page-events";
 import { deviceTypeFromUserAgent, isBotUserAgent } from "@/lib/analytics/user-agent";
+import { anonKeyFromHeaders, consume, EVENTS_LIMIT_PER_MINUTE } from "@/server/api/rate-limit";
 
 /**
  * The storefront beacon posts here (same origin as the store, so the first-party cookies below
@@ -36,6 +37,14 @@ export async function POST(request: Request) {
 
   const userAgent = request.headers.get("user-agent") ?? "";
   if (isBotUserAgent(userAgent)) return noContent();
+
+  // The one unauthenticated write in the app: a body cap and an event cap bound what a single
+  // request can insert, and this bounds how many requests. Namespaced per store because without a
+  // trusted proxy in front, anonKeyFromHeaders gives every caller the same "unknown" key, and one
+  // noisy visitor must not be able to spend another store's window. Refusal is still 204 with no
+  // body — the beacon is fire-and-forget, and an error would only make the browser retry.
+  const { allowed } = await consume(anonKeyFromHeaders(request.headers, `events:${store.id}`), EVENTS_LIMIT_PER_MINUTE);
+  if (!allowed) return noContent();
 
   const raw = await request.text();
   if (!raw || Buffer.byteLength(raw) > MAX_BODY_BYTES) return noContent();

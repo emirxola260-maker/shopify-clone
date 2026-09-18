@@ -7,7 +7,15 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 
-const rootDomain = process.env.NEXT_PUBLIC_ROOT_DOMAIN ?? "localhost:3000";
+/**
+ * The last place that resolves a root domain outside src/lib/hosts.ts, and deliberately so: this is
+ * a client component, so it can only read the NEXT_PUBLIC_ copy, while `ROOT_DOMAIN` there prefers
+ * the server-only `ROOT_DOMAIN` — importing it would render one value on the server and another in
+ * the browser whenever the two differ, which is a hydration mismatch, not a fix. The fallback is
+ * only ever reached in development, and it now matches .env.example (it said localhost:3000, which
+ * nothing has listened on since Phase 0).
+ */
+const rootDomain = process.env.NEXT_PUBLIC_ROOT_DOMAIN ?? "localhost:3210";
 
 export function CreateStoreForm() {
   const [state, action, pending] = useActionState(createStoreAction, null);
