@@ -218,6 +218,196 @@ export async function creditGiftCard(tx: Tx, storeId: string, giftCardId: string
   await tx.giftCardTransaction.create({ data: { storeId, giftCardId, kind: "CREDIT", amount, orderId: ref.orderId ?? null, refundId: ref.refundId ?? null, note: ref.note ?? null } });
 }
 
+// ───────────────────────── checkout holds ─────────────────────────
+
+/**
+ * A checkout's claim on a gift card balance: the money twin of InventoryReservation, built the same
+ * way (src/server/modules/inventory/reservations.ts). The balance moves when the hold is taken, so
+ * two buyers cannot spend the same card between "apply" and "pay"; every row is claimed by a single
+ * guarded UPDATE (consumedAt/releasedAt still NULL) and money is given back only for the rows that
+ * statement claimed, so a release racing a consume can never credit the same money twice.
+ *
+ * The ledger tells the whole story on its own: the hold writes the DEBIT, a release writes the
+ * matching CREDIT, and an order spends the DEBIT the hold already wrote by stamping itself onto it
+ * (placeOrder, once it knows which cards it really pays with). The balance therefore equals the sum
+ * of the ledger at every point in a hold's life.
+ *
+ * A hold belongs to a cart and to nothing else (`@@unique([cartId, giftCardId])`, cascading), so the
+ * manual, draft-order and admin paths take no hold and spend the card at placement as they always
+ * did — and so does a card payment whose hold the expiry sweep already gave back.
+ */
+
+/** What a hold's DEBIT says while the money is held, and after it was given back. */
+const HOLD_NOTE = "Held for checkout";
+/** Exported because placeOrder marks a hold it turns out not to spend (see stampHoldDebit). */
+export const GIFT_CARD_HOLD_RETURNED_NOTE = "Held for checkout (returned)";
+/** The CREDIT that gives a hold back. Exported because placeOrder returns the unused part of a hold. */
+export const GIFT_CARD_HOLD_RETURN_NOTE = "Checkout hold returned";
+
+export type GiftCardHoldPlan = { giftCardId: string; amount: number };
+export type ConsumedGiftCardHold = { giftCardId: string; amount: number; lastCharacters: string };
+
+type ClaimedHold = { id: string; storeId: string; cartId: string; giftCardId: string; amount: number };
+
+/** gift card rows are always locked in the same order, so concurrent checkouts can't deadlock */
+const byGiftCard = (a: { giftCardId: string }, b: { giftCardId: string }) => (a.giftCardId < b.giftCardId ? -1 : 1);
+
+async function claimOpenHoldsForCart(tx: Tx, storeId: string, cartId: string, column: "consumedAt" | "releasedAt") {
+  const rows = await (column === "consumedAt"
+    ? tx.$queryRaw<ClaimedHold[]>`
+        UPDATE "GiftCardHold" SET "consumedAt" = (now() at time zone 'UTC')
+        WHERE "storeId" = ${storeId} AND "cartId" = ${cartId} AND "consumedAt" IS NULL AND "releasedAt" IS NULL
+        RETURNING "id", "storeId", "cartId", "giftCardId", "amount"`
+    : tx.$queryRaw<ClaimedHold[]>`
+        UPDATE "GiftCardHold" SET "releasedAt" = (now() at time zone 'UTC')
+        WHERE "storeId" = ${storeId} AND "cartId" = ${cartId} AND "consumedAt" IS NULL AND "releasedAt" IS NULL
+        RETURNING "id", "storeId", "cartId", "giftCardId", "amount"`);
+  return rows.sort(byGiftCard);
+}
+
+/**
+ * Claim the DEBIT a hold wrote, to stamp an order onto it or to mark it returned.
+ *
+ * GiftCardTransaction has no cartId and a hold row is reused across cycles (one row per cart and
+ * card, forever), so the row is found by content: the newest hold DEBIT on this card, for exactly
+ * this amount, that no order and no release has finished yet. Two live holds on one card for the
+ * same amount write rows identical in every column a reader can see, so claiming either is the same
+ * ledger; what the guarded UPDATE guarantees is that one row is never claimed twice.
+ *
+ * Exported for placeOrder, which is the only caller that knows whether a hold it claimed becomes a
+ * payment or goes back on the card — and so is the only one that can name the DEBIT correctly.
+ */
+export async function stampHoldDebit(tx: Tx, storeId: string, giftCardId: string, amount: number, set: { orderId: string | null; note: string }) {
+  const rows = await tx.$queryRaw<{ id: string }[]>`
+    UPDATE "GiftCardTransaction" SET "orderId" = ${set.orderId}, "note" = ${set.note}
+    WHERE "id" = (
+      SELECT "id" FROM "GiftCardTransaction"
+      WHERE "storeId" = ${storeId} AND "giftCardId" = ${giftCardId} AND "kind" = 'DEBIT'::"GiftCardTransactionKind"
+        AND "orderId" IS NULL AND "note" = ${HOLD_NOTE} AND "amount" = ${amount}
+      ORDER BY "createdAt" DESC LIMIT 1 FOR UPDATE SKIP LOCKED
+    )
+    RETURNING "id"`;
+  return rows[0]?.id ?? null;
+}
+
+/** Put the money of claimed holds back on their cards (the CREDIT half of the pair). */
+async function giveBackHolds(tx: Tx, holds: ClaimedHold[]) {
+  for (const h of holds) {
+    await stampHoldDebit(tx, h.storeId, h.giftCardId, h.amount, { orderId: null, note: GIFT_CARD_HOLD_RETURNED_NOTE });
+    await creditGiftCard(tx, h.storeId, h.giftCardId, h.amount, { note: GIFT_CARD_HOLD_RETURN_NOTE });
+  }
+}
+
+async function releaseOneHold(tx: Tx, storeId: string, hold: { id: string; giftCardId: string; amount: number }, cartId: string) {
+  const claimed = await tx.$queryRaw<{ id: string }[]>`
+    UPDATE "GiftCardHold" SET "releasedAt" = (now() at time zone 'UTC')
+    WHERE "id" = ${hold.id} AND "consumedAt" IS NULL AND "releasedAt" IS NULL RETURNING "id"`;
+  if (!claimed[0]) return;
+  await giveBackHolds(tx, [{ ...hold, storeId, cartId }]);
+}
+
+/**
+ * Take the gift card money a checkout is about to spend out of circulation until `expiresAt` — the
+ * same instant the checkout's stock reservation expires, so money and stock are given back together.
+ * Replaces this cart's earlier holds; a hold that is already for exactly this amount is left alone,
+ * so re-freezing at an unchanged price adds nothing to the ledger. A card that can no longer cover
+ * its share throws a UserError, which is what stops the checkout before a PaymentIntent exists.
+ */
+export async function holdGiftCardsForCart(tx: Tx, storeId: string, cartId: string, payments: readonly GiftCardHoldPlan[], opts: { expiresAt: Date; currencyCode: string }) {
+  const { expiresAt, currencyCode } = opts;
+  const wanted = payments.filter((p) => p.amount > 0).sort(byGiftCard);
+  const keep = new Set(wanted.map((w) => w.giftCardId));
+  const open = await tx.giftCardHold.findMany({ where: { storeId, cartId, consumedAt: null, releasedAt: null }, select: { id: true, giftCardId: true, amount: true } });
+  // cards this checkout no longer pays with give their money back first
+  for (const h of open.filter((h) => !keep.has(h.giftCardId)).sort(byGiftCard)) await releaseOneHold(tx, storeId, h, cartId);
+  const live = new Map(open.filter((h) => keep.has(h.giftCardId)).map((h) => [h.giftCardId, h]));
+
+  for (const w of wanted) {
+    const existing = live.get(w.giftCardId);
+    if (existing?.amount === w.amount) {
+      await tx.giftCardHold.update({ where: { id: existing.id }, data: { expiresAt } });
+      continue;
+    }
+    if (existing) await releaseOneHold(tx, storeId, existing, cartId);
+    const rows = await tx.$queryRaw<{ balance: number; enabled: boolean; deactivatedAt: Date | null; expiresOn: Date | null; currencyCode: string; lastCharacters: string }[]>`
+      SELECT "balance", "enabled", "deactivatedAt", "expiresOn", "currencyCode", "lastCharacters"
+      FROM "GiftCard" WHERE "id" = ${w.giftCardId} AND "storeId" = ${storeId} FOR UPDATE`;
+    const card = rows[0];
+    if (!card) throw new UserError(giftCardRejectionMessage("NOT_FOUND"));
+    const label = `gift card ending in ${card.lastCharacters}`;
+    const problem = giftCardProblem(card, currencyCode, new Date());
+    // the card itself went away since the page priced it (deactivated, expired, wrong currency)
+    if (problem && problem !== "EMPTY") throw new UserError(`Your ${label} can't be used: ${giftCardRejectionMessage(problem).replace(/^This gift card /, "it ")}.`);
+    // somebody else's checkout took the balance first. This is the only place a hold is refused, and
+    // it is why a hold can never drive a balance below zero: the row is locked above, so the balance
+    // read here is the one the decrement below applies to.
+    if (card.balance < w.amount) throw new UserError(`The balance of your ${label} changed. Review your order and try again.`);
+    await tx.giftCard.update({ where: { id: w.giftCardId }, data: { balance: { decrement: w.amount } } });
+    // One row per cart and card: a cart that held this card before reuses that row, including a row
+    // an earlier cycle released. A consumed row is never reused — its cart is COMPLETED by then, and
+    // the freeze that calls this only runs for an ACTIVE cart.
+    await tx.giftCardHold.upsert({
+      where: { cartId_giftCardId: { cartId, giftCardId: w.giftCardId } },
+      create: { storeId, cartId, giftCardId: w.giftCardId, amount: w.amount, expiresAt },
+      update: { amount: w.amount, expiresAt, consumedAt: null, releasedAt: null },
+    });
+    await tx.giftCardTransaction.create({ data: { storeId, giftCardId: w.giftCardId, kind: "DEBIT", amount: w.amount, note: HOLD_NOTE } });
+  }
+  return expiresAt;
+}
+
+/** Give held gift card money back: the checkout was abandoned, changed, or its payment cancelled. */
+export async function releaseCartGiftCardHolds(tx: Tx, storeId: string, cartId: string) {
+  const claimed = await claimOpenHoldsForCart(tx, storeId, cartId, "releasedAt");
+  await giveBackHolds(tx, claimed);
+  return claimed.length;
+}
+
+/**
+ * Take a cart's holds out of circulation for the order being placed from it, and hand them to the
+ * caller. The money already left the cards when the hold was taken, so nothing is debited here.
+ *
+ * The DEBIT each hold wrote is deliberately **not** stamped here. Whether a hold becomes a payment
+ * is decided after this runs — a card deactivated between the freeze and a manual completion drops
+ * out of the order's gift card payments entirely, and its hold is credited back — so stamping
+ * "Used on order #N" from inside this loop would put an order into the merchant's ledger against a
+ * card that order never paid with. placeOrder stamps each one once it knows: the payment note for a
+ * hold it spends, GIFT_CARD_HOLD_RETURNED_NOTE for one it gives back.
+ */
+export async function consumeCartGiftCardHolds(tx: Tx, storeId: string, cartId: string) {
+  const claimed = await claimOpenHoldsForCart(tx, storeId, cartId, "consumedAt");
+  const out = new Map<string, ConsumedGiftCardHold>();
+  if (!claimed.length) return out;
+  const cards = await tx.giftCard.findMany({ where: { storeId, id: { in: claimed.map((h) => h.giftCardId) } }, select: { id: true, lastCharacters: true } });
+  const lastFour = new Map(cards.map((c) => [c.id, c.lastCharacters]));
+  for (const h of claimed) out.set(h.giftCardId, { giftCardId: h.giftCardId, amount: h.amount, lastCharacters: lastFour.get(h.giftCardId) ?? "" });
+  return out;
+}
+
+/** Release every hold that has expired (run from checkout maintenance). Returns how many carts were affected. */
+export async function releaseExpiredGiftCardHolds(tx: Tx, now = new Date()) {
+  const claimed = await tx.$queryRaw<ClaimedHold[]>`
+    UPDATE "GiftCardHold" SET "releasedAt" = (now() at time zone 'UTC')
+    WHERE "id" IN (
+      SELECT "id" FROM "GiftCardHold"
+      WHERE "consumedAt" IS NULL AND "releasedAt" IS NULL AND "expiresAt" <= ${now}
+      ORDER BY "expiresAt" LIMIT 500 FOR UPDATE SKIP LOCKED
+    )
+    RETURNING "id", "storeId", "cartId", "giftCardId", "amount"`;
+  await giveBackHolds(tx, claimed.sort(byGiftCard));
+  return new Set(claimed.map((h) => h.cartId)).size;
+}
+
+/**
+ * What this cart is holding right now, by gift card. Checkout prices with these added back, exactly
+ * as it counts its own stock reservations as stock: the money is off the card for everyone else,
+ * but for this cart it is the payment it is in the middle of making.
+ */
+export async function liveCartGiftCardHolds(client: Client, storeId: string, cartId: string) {
+  const rows = await client.giftCardHold.findMany({ where: { storeId, cartId, consumedAt: null, releasedAt: null }, select: { giftCardId: true, amount: true } });
+  return new Map(rows.map((r) => [r.giftCardId, r.amount]));
+}
+
 // ───────────────────────── admin ─────────────────────────
 
 export type GiftCardListQuery = { q?: string; status?: "all" | "enabled" | "disabled" | "expired" | "empty"; page?: number; pageSize?: number };

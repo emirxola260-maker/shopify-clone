@@ -10,6 +10,7 @@ import { sanitizeRichText } from "@/server/sanitize";
 import { emitWebhook } from "@/server/modules/webhooks/emit";
 import { kickWebhooks } from "@/server/modules/webhooks/kick";
 import { collectionPayload, deletePayload } from "@/server/modules/webhooks/payloads";
+import { deleteOwnerMetafields } from "@/server/modules/metafields/owners";
 import { actorEventColumns, type ActorInput } from "@/server/modules/staff/actor";
 
 type Client = Prisma.TransactionClient | typeof db;
@@ -205,6 +206,9 @@ export async function deleteCollections(storeId: string, ids: string[], actor: A
     // before the delete: afterwards there is nothing left to describe the collection with
     for (const r of rows) n += await emitWebhook(tx, storeId, "COLLECTIONS_DELETE", () => deletePayload({ id: r.id, title: r.title, handle: r.handle }));
     await tx.collection.deleteMany({ where: { storeId, id: { in: rows.map((r) => r.id) } } });
+    // metafields have a polymorphic owner and so no cascade; the Event rows below are kept on
+    // purpose, because the activity log is a record of the deletion itself
+    await deleteOwnerMetafields(tx, storeId, "COLLECTION", rows.map((r) => r.id));
     await tx.event.createMany({
       data: rows.map((r) => ({ storeId, subjectType: "COLLECTION" as const, subjectId: r.id, action: "destroy", message: `Collection "${r.title}" was deleted`, userId: who.userId, attributeToApp: who.attributeToApp, appTitle: who.appTitle })),
     });

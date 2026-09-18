@@ -10,8 +10,18 @@ import { enqueue } from "@/server/jobs";
 import { kickJobs } from "@/server/jobs/kick";
 import { lockStockRows, moveInventory } from "@/server/modules/inventory";
 import { consumeCartReservations } from "@/server/modules/inventory/reservations";
-import { giftCardRejectionMessage, spendGiftCard } from "@/server/modules/gift-cards";
-import { allocateOrderNumber, confirmationNumber, findOrCreateCustomer, logOrderEvent, snapshotAddress, type AddressInput } from "./core";
+import {
+  consumeCartGiftCardHolds,
+  creditGiftCard,
+  giftCardRejectionMessage,
+  spendGiftCard,
+  stampHoldDebit,
+  GIFT_CARD_HOLD_RETURN_NOTE,
+  GIFT_CARD_HOLD_RETURNED_NOTE,
+  type ConsumedGiftCardHold,
+  type GiftCardRejection,
+} from "@/server/modules/gift-cards";
+import { allocateOrderNumber, confirmationNumber, findOrCreateCustomer, logOrderEvent, recordCheckoutOptIn, snapshotAddress, type AddressInput } from "./core";
 import { recomputeOrder } from "./operations";
 import { emitWebhook } from "@/server/modules/webhooks/emit";
 import { orderPayload } from "@/server/modules/webhooks/payloads";
@@ -287,7 +297,6 @@ export async function placeOrder(tx: Tx, input: PlaceOrderInput): Promise<Placed
     firstName: nameParts?.firstName ?? null,
     lastName: nameParts?.lastName ?? null,
     phone: input.phone,
-    acceptsMarketing: input.acceptsMarketing,
     userId: input.userId ?? null,
     customerId: input.customerId ?? null,
   });
@@ -459,23 +468,56 @@ export async function placeOrder(tx: Tx, input: PlaceOrderInput): Promise<Placed
     });
   }
 
-  // gift cards pay first, each under a row lock; before money is taken a card that can no longer
-  // cover its share stops the order, afterwards the shortfall stays owed and is flagged
+  // Gift cards pay first. A card checkout already took its gift card money when it froze the price
+  // (GiftCardHold, src/server/modules/gift-cards): that hold becomes this order's payment and nothing
+  // is charged a second time — the card settled at Stripe long before this transaction ran, so a
+  // gift card debited here could already have been emptied by a second checkout in between.
+  // Every other path takes no hold — manual, free, draft order, admin, and a card checkout whose
+  // hold the expiry sweep gave back — and still spends the card here, each under a row lock: before
+  // money is taken a card that can no longer cover its share stops the order, afterwards the
+  // shortfall stays owed and is flagged.
   const giftCardMessages: string[] = [];
   const giftCardCritical: string[] = [];
+  const held = input.cartId ? await consumeCartGiftCardHolds(tx, storeId, input.cartId) : new Map<string, ConsumedGiftCardHold>();
   for (const g of giftCardPayments) {
-    const spent = await spendGiftCard(tx, storeId, g.giftCardId, g.amount, { orderId, orderName: name, currencyCode: input.currencyCode, now: new Date() });
-    const label = spent.lastCharacters ? `gift card ending in ${spent.lastCharacters}` : "a gift card";
-    if (spent.used < g.amount) {
+    const hold = held.get(g.giftCardId);
+    held.delete(g.giftCardId);
+    // the hold's own DEBIT is this order's gift card payment, so it is the row that carries the
+    // order — stamped here rather than where the hold was claimed, because only here is it settled
+    // that this card pays for this order at all
+    if (hold) await stampHoldDebit(tx, storeId, g.giftCardId, hold.amount, { orderId, note: `Used on order ${name}` });
+    // A hold is taken from the same frozen snapshot this order is written from, so it covers exactly
+    // what is asked here. The two arms below exist so that a hold which somehow does not — a re-freeze
+    // at another price against a reused intent — can only cost the buyer nothing: a hold larger than
+    // the payment gives the difference straight back, a smaller one takes the rest off the card now.
+    const surplus = hold ? Math.max(0, hold.amount - g.amount) : 0;
+    if (surplus > 0) await creditGiftCard(tx, storeId, g.giftCardId, surplus, { orderId, note: GIFT_CARD_HOLD_RETURN_NOTE });
+    const fromHold = hold ? hold.amount - surplus : 0;
+    const rest = g.amount - fromHold;
+    const spent =
+      rest > 0
+        ? await spendGiftCard(tx, storeId, g.giftCardId, rest, { orderId, orderName: name, currencyCode: input.currencyCode, now: new Date() })
+        : { used: 0, lastCharacters: hold?.lastCharacters ?? null, problem: null as GiftCardRejection | null };
+    const used = fromHold + spent.used;
+    const lastCharacters = spent.lastCharacters || (hold?.lastCharacters ?? null);
+    const label = lastCharacters ? `gift card ending in ${lastCharacters}` : "a gift card";
+    if (used < g.amount) {
       const why = spent.problem ? giftCardRejectionMessage(spent.problem).replace(/^This gift card /, "it ") : "its balance is too low";
       if (!input.paymentTaken) throw new UserError(spent.problem === "EMPTY" ? `The balance of your ${label} changed. Review your order and try again.` : `Your ${label} can't be used: ${why}.`);
-      giftCardCritical.push(`The ${label} covered ${formatMoney(spent.used, input.currencyCode)} of the ${formatMoney(g.amount, input.currencyCode)} it was meant to pay (${why}); the rest is still owed`);
+      giftCardCritical.push(`The ${label} covered ${formatMoney(used, input.currencyCode)} of the ${formatMoney(g.amount, input.currencyCode)} it was meant to pay (${why}); the rest is still owed`);
     }
-    if (spent.used <= 0) continue;
+    if (used <= 0) continue;
     await tx.orderTransaction.create({
-      data: { storeId, orderId, kind: "SALE", status: "SUCCESS", amount: spent.used, currencyCode: input.currencyCode, gateway: "gift_card", formattedGateway: "Gift card", accountNumber: spent.lastCharacters ? `•••• ${spent.lastCharacters}` : null, giftCardId: g.giftCardId },
+      data: { storeId, orderId, kind: "SALE", status: "SUCCESS", amount: used, currencyCode: input.currencyCode, gateway: "gift_card", formattedGateway: "Gift card", accountNumber: lastCharacters ? `•••• ${lastCharacters}` : null, giftCardId: g.giftCardId },
     });
-    giftCardMessages.push(`A ${formatMoney(spent.used, input.currencyCode)} payment was made using the ${label}`);
+    giftCardMessages.push(`A ${formatMoney(used, input.currencyCode)} payment was made using the ${label}`);
+  }
+  // held for a card this order does not pay with after all: that money goes back on the card now,
+  // because nothing else will ever release a hold whose cart has just become an order. Its DEBIT is
+  // marked returned, never "used on order": the order has no gift card transaction for this card.
+  for (const leftover of held.values()) {
+    await stampHoldDebit(tx, storeId, leftover.giftCardId, leftover.amount, { orderId: null, note: GIFT_CARD_HOLD_RETURNED_NOTE });
+    await creditGiftCard(tx, storeId, leftover.giftCardId, leftover.amount, { orderId, note: GIFT_CARD_HOLD_RETURN_NOTE });
   }
   // what the card or manual payment covers
   const due = Math.max(0, totals.totalPrice - giftCardTotal);
@@ -596,6 +638,10 @@ export async function placeOrder(tx: Tx, input: PlaceOrderInput): Promise<Placed
   // customer stats
   if (customer) {
     await tx.customer.update({ where: { id: customer.id }, data: { numberOfOrders: { increment: 1 }, amountSpent: { increment: totals.totalPrice }, lastOrderId: orderId, lastOrderAt: new Date() } });
+    // the opt-in comes after the counters on purpose: the customers/update it queues is built here,
+    // inside this transaction, so any earlier it would announce the customer as they were before
+    // this order (see recordCheckoutOptIn)
+    await recordCheckoutOptIn(tx, storeId, customer, input.acceptsMarketing);
   }
 
   // source documents

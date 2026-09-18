@@ -75,6 +75,21 @@ const securityHeaders = [
 const nextConfig: NextConfig = {
   cacheComponents: true,
   poweredByHeader: false,
+  /**
+   * This app has no src/app/layout.tsx: (platform), (storefront) and (preview) each carry their own
+   * root layout, so a plain app/not-found.tsx would have no layout to render inside. `globalNotFound`
+   * is the documented remedy for exactly that case — src/app/global-not-found.tsx answers every URL
+   * that matches no route at all, and renders its own <html>/<body>.
+   */
+  experimental: {
+    globalNotFound: true,
+    // Turbopack's persistent dev cache (.next/dev/cache) stays ON, which is the default, and this
+    // comment is here so nobody turns it off again. It grows fast under constant edits and test runs
+    // (11 GB in one afternoon, 4.7 GB from a single full Playwright run) and once filled the disk —
+    // but with it off the dev server exits cleanly, with no error, about five minutes into the e2e
+    // suite, every time. The remedy for the size is to stop the dev server and delete
+    // .next/dev/cache between long runs, not to disable the cache.
+  },
   async headers() {
     return [
       { source: "/(.*)", headers: securityHeaders },

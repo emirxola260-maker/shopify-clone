@@ -1,7 +1,13 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { db } from "@/server/db";
 import { saveProduct, deleteProducts } from "@/server/modules/products";
-import { saveCollection } from "@/server/modules/collections";
+import { saveCollection, deleteCollections } from "@/server/modules/collections";
+import { deleteDraftOrders } from "@/server/modules/draft-orders";
+import { deleteDiscounts } from "@/server/modules/discounts";
+import { createDefinition } from "@/server/modules/metafields/definitions";
+import { setOwnerMetafields } from "@/server/modules/metafields/values";
+import { definitionInputSchema } from "@/lib/metafields/schemas";
+import type { OwnerType } from "@/lib/metafields/owners";
 import type { ProductInput, VariantInput } from "@/lib/schemas/product";
 import { createTestStore } from "../support/fixtures";
 
@@ -148,6 +154,135 @@ describe("saveProduct", () => {
     try {
       const { id } = await saveProduct(other.store.id, null, product({ title: "Theirs" }));
       await expect(saveProduct(ctx.store.id, id, product({ title: "Hijack" }))).rejects.toThrow("Product not found");
+    } finally {
+      await other.cleanup();
+    }
+  });
+});
+
+/**
+ * Metafields have a polymorphic owner and therefore no foreign key, so nothing in the database can
+ * cascade them away: the rule is stated in the schema ("deleting an owner removes its metafields in
+ * the same service call") and has to be kept by hand, in each service that deletes an owner.
+ *
+ * These cases exist because the rule was stated and not kept — `deleteOwnerMetafields` had no
+ * callers at all. They also pin the *other* half of the decision: Event rows are deliberately left
+ * behind. The activity log is a record of what someone did, and a deletion is the most worth
+ * keeping of all; the customer path sweeps its events for a different reason (personal data), not
+ * because an audit trail should follow its subject.
+ */
+describe("metafields are deleted with their owner", () => {
+  let definitions = 0;
+
+  /** A definition per case, so no two cases race on the same namespace.key. */
+  async function defineOn(ownerType: OwnerType) {
+    const key = `care_${(definitions += 1)}`;
+    await createDefinition(ctx.store.id, ownerType, definitionInputSchema.parse({ name: `Care ${definitions}`, namespace: "custom", key, type: "single_line_text_field" }));
+    return key;
+  }
+
+  async function setValue(ownerType: OwnerType, ownerId: string, key: string) {
+    await setOwnerMetafields(ctx.store.id, ownerType, ownerId, [{ namespace: "custom", key, value: "Machine wash cold" }]);
+  }
+
+  const countFor = (ownerType: OwnerType, ownerId: string) => db.metafield.count({ where: { storeId: ctx.store.id, ownerType, ownerId } });
+
+  it("takes a product's metafields, and its variants', with it — and leaves the activity log standing", async () => {
+    const { id } = await saveProduct(ctx.store.id, null, product({ title: "Metafielded tee" }));
+    const variantId = (await load(id)).variants[0].id;
+    await setValue("PRODUCT", id, await defineOn("PRODUCT"));
+    await setValue("PRODUCTVARIANT", variantId, await defineOn("PRODUCTVARIANT"));
+    expect(await countFor("PRODUCT", id)).toBe(1);
+    expect(await countFor("PRODUCTVARIANT", variantId)).toBe(1);
+
+    await deleteProducts(ctx.store.id, [id]);
+
+    expect(await countFor("PRODUCT", id)).toBe(0);
+    expect(await countFor("PRODUCTVARIANT", variantId)).toBe(0);
+    // the definition itself is store-level and survives its values
+    expect(await db.metafieldDefinition.count({ where: { storeId: ctx.store.id, ownerType: "PRODUCT" } })).toBeGreaterThan(0);
+    // deliberate: the "was deleted" entry is exactly the one a merchant comes to the log to find
+    expect(await db.event.count({ where: { storeId: ctx.store.id, subjectType: "PRODUCT", subjectId: id } })).toBeGreaterThan(0);
+  });
+
+  /**
+   * Deleting the product is not how a variant usually dies — editing the product and removing one
+   * is, and that path deletes the variant row and its inventory item in the same transaction. The
+   * metafields have to go with them: nothing cascades a polymorphic owner, no job sweeps orphans,
+   * and once the variant id is gone nothing could ever find them again.
+   */
+  it("takes a removed variant's metafields with it when the product is saved without it", async () => {
+    const twoVariants = (ids: { size: string; value: string }[] | null) =>
+      product({
+        title: "Metafielded hoodie",
+        options: ids
+          ? [{ id: ids[0].size, name: "Size", values: [{ id: ids[0].value, name: "S" }] }]
+          : [{ name: "Size", values: [{ name: "S" }, { name: "M" }] }],
+        variants: ids ? [variant({ optionValues: ["S"] })] : [variant({ optionValues: ["S"] }), variant({ optionValues: ["M"] })],
+      });
+
+    const { id } = await saveProduct(ctx.store.id, null, twoVariants(null));
+    const before = await load(id);
+    const doomed = before.variants.find((v) => v.title === "M")!;
+    await setValue("PRODUCTVARIANT", doomed.id, await defineOn("PRODUCTVARIANT"));
+    expect(await countFor("PRODUCTVARIANT", doomed.id)).toBe(1);
+
+    const option = before.options[0];
+    await saveProduct(ctx.store.id, id, twoVariants([{ size: option.id, value: option.optionValues.find((v) => v.name === "S")!.id }]));
+
+    expect((await load(id)).variants.map((v) => v.title)).toEqual(["S"]);
+    expect(await db.productVariant.findUnique({ where: { id: doomed.id } })).toBeNull();
+    expect(await countFor("PRODUCTVARIANT", doomed.id)).toBe(0);
+  });
+
+  it("takes a collection's metafields with it", async () => {
+    const { id } = await saveCollection(ctx.store.id, null, { title: "Metafielded picks", type: "CUSTOM" });
+    await setValue("COLLECTION", id, await defineOn("COLLECTION"));
+    expect(await countFor("COLLECTION", id)).toBe(1);
+
+    await deleteCollections(ctx.store.id, [id]);
+
+    expect(await countFor("COLLECTION", id)).toBe(0);
+    expect(await db.event.count({ where: { storeId: ctx.store.id, subjectType: "COLLECTION", subjectId: id } })).toBeGreaterThan(0);
+  });
+
+  /**
+   * Neither of these owners has a metafield card in the admin today, but both accept values through
+   * `ownerTypeSchema` and both have a delete — which is the whole shape of the bug, so they are
+   * covered before someone mounts the card and discovers the leak in production.
+   */
+  it("takes a draft order's and a discount's metafields with them", async () => {
+    const draft = await db.draftOrder.create({ data: { storeId: ctx.store.id, number: 9001, name: "#D9001", currencyCode: "USD" }, select: { id: true } });
+    const discount = await db.discount.create({
+      data: { storeId: ctx.store.id, title: "Metafielded discount", method: "AUTOMATIC", type: "BASIC", discountClass: "ORDER" },
+      select: { id: true },
+    });
+    await setValue("DRAFTORDER", draft.id, await defineOn("DRAFTORDER"));
+    await setValue("DISCOUNT", discount.id, await defineOn("DISCOUNT"));
+    expect(await countFor("DRAFTORDER", draft.id)).toBe(1);
+    expect(await countFor("DISCOUNT", discount.id)).toBe(1);
+
+    expect(await deleteDraftOrders(ctx.store.id, [draft.id])).toBe(1);
+    await deleteDiscounts(ctx.store.id, [discount.id]);
+
+    expect(await countFor("DRAFTORDER", draft.id)).toBe(0);
+    expect(await countFor("DISCOUNT", discount.id)).toBe(0);
+  });
+
+  it("leaves another store's identically-named metafields alone", async () => {
+    const other = await createTestStore("Metafield neighbour");
+    try {
+      const mine = await saveCollection(ctx.store.id, null, { title: "Shared name", type: "CUSTOM" });
+      const theirs = await saveCollection(other.store.id, null, { title: "Shared name", type: "CUSTOM" });
+      const key = await defineOn("COLLECTION");
+      await createDefinition(other.store.id, "COLLECTION", definitionInputSchema.parse({ name: "Care", namespace: "custom", key, type: "single_line_text_field" }));
+      await setValue("COLLECTION", mine.id, key);
+      await setOwnerMetafields(other.store.id, "COLLECTION", theirs.id, [{ namespace: "custom", key, value: "Theirs" }]);
+
+      await deleteCollections(ctx.store.id, [mine.id]);
+
+      expect(await countFor("COLLECTION", mine.id)).toBe(0);
+      expect(await db.metafield.count({ where: { storeId: other.store.id, ownerType: "COLLECTION", ownerId: theirs.id } })).toBe(1);
     } finally {
       await other.cleanup();
     }

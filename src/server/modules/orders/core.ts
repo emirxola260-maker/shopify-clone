@@ -2,8 +2,13 @@ import { UserError } from "@/lib/action";
 import "server-only";
 import { randomBytes } from "node:crypto";
 import * as z from "zod";
-import type { Prisma } from "@/generated/prisma/client";
+import type { Customer, Prisma } from "@/generated/prisma/client";
+import { normalizeEmail } from "@/lib/customers/schemas";
+import { applyMarketingConsent } from "@/server/modules/customers/consent";
+import { logCustomerEvent } from "@/server/modules/customers/events";
 import { actorEventColumns, type ActorInput } from "@/server/modules/staff/actor";
+import { emitWebhook } from "@/server/modules/webhooks/emit";
+import { customerPayload } from "@/server/modules/webhooks/payloads";
 
 type Tx = Prisma.TransactionClient;
 
@@ -80,22 +85,37 @@ export function formatAddressLines(a: AddressLike | null | undefined): string[] 
 // ───────────── customers ─────────────
 
 /**
- * Find the store's customer by email (case-insensitive) or create one. Updates names
- * and marketing consent when the buyer opted in; never downgrades an existing opt-in.
+ * The store's customer for this order, by id or by email, created if there is none.
+ *
+ * The address is folded with normalizeEmail() — the one fold every writer shares — and looked up on
+ * `lower("email")`, which is the expression the unique index behind it is built on. It is
+ * deliberately not Prisma's `mode: "insensitive"`: that compiles to ILIKE, and an address is
+ * allowed to contain `_` and `%`, which ILIKE would read as wildcards and attach the order to
+ * somebody else.
+ *
+ * A customer created here leaves the same trail the admin's new-customer form leaves: the `created`
+ * timeline entry and a `customers/create`. Without the second one a receiver that syncs new
+ * customers would hear about this buyer for the first time in a `customers/update` for an id it
+ * holds no record of. Whatever it queues is drained by the caller's own post-commit kick
+ * (afterOrderPlaced), which runs the queue whether or not anything was queued.
+ *
+ * The ticked opt-in box is *not* recorded here — see recordCheckoutOptIn, which placeOrder calls
+ * after the order's own writes.
  */
 export async function findOrCreateCustomer(
   tx: Tx,
   storeId: string,
-  input: { email: string | null; firstName?: string | null; lastName?: string | null; phone?: string | null; acceptsMarketing?: boolean; userId?: string | null; customerId?: string | null },
+  input: { email: string | null; firstName?: string | null; lastName?: string | null; phone?: string | null; userId?: string | null; customerId?: string | null },
 ) {
   if (input.customerId) {
     const byId = await tx.customer.findFirst({ where: { id: input.customerId, storeId } });
     if (byId) return byId;
   }
-  const email = input.email?.trim().toLowerCase() || null;
+  const email = normalizeEmail(input.email);
   if (!email) return null;
-  const existing = await tx.customer.findFirst({ where: { storeId, email: { equals: email, mode: "insensitive" } } });
-  const marketing = input.acceptsMarketing ? { emailMarketingState: "SUBSCRIBED" as const, emailMarketingOptInLevel: "SINGLE_OPT_IN" as const, emailMarketingUpdatedAt: new Date() } : {};
+
+  const match = await tx.$queryRaw<{ id: string }[]>`SELECT "id" FROM "Customer" WHERE "storeId" = ${storeId} AND lower("email") = ${email} LIMIT 1`;
+  const existing = match[0] ? await tx.customer.findUniqueOrThrow({ where: { id: match[0].id } }) : null;
   if (existing) {
     return tx.customer.update({
       where: { id: existing.id },
@@ -103,13 +123,48 @@ export async function findOrCreateCustomer(
         firstName: existing.firstName ?? input.firstName ?? null,
         lastName: existing.lastName ?? input.lastName ?? null,
         userId: existing.userId ?? input.userId ?? null,
-        ...(input.acceptsMarketing && existing.emailMarketingState !== "SUBSCRIBED" ? marketing : {}),
       },
     });
   }
-  return tx.customer.create({
-    data: { storeId, email, firstName: input.firstName ?? null, lastName: input.lastName ?? null, userId: input.userId ?? null, ...marketing },
+
+  // created with no consent and subscribed after, so an opt-in at checkout leaves the same
+  // created-then-consented pair on the timeline that the admin's new-customer form leaves
+  const created = await tx.customer.create({
+    data: { storeId, email, firstName: input.firstName ?? null, lastName: input.lastName ?? null, userId: input.userId ?? null },
   });
+  await logCustomerEvent(tx, storeId, created.id, "created", "Customer was created");
+  await emitWebhook(tx, storeId, "CUSTOMERS_CREATE", () => customerPayload(tx, storeId, created.id));
+  return created;
+}
+
+/**
+ * Record the buyer's opt-in, if they gave one and it says something new.
+ *
+ * Called from placeOrder *after* the order and the customer's own order statistics are written, for
+ * two reasons. The `customers/update` applyMarketingConsent queues is built inside the transaction,
+ * so run any earlier it would carry the counters from before this order and a receiver's first
+ * sight of a customer created at checkout would be "0 orders, 0 spent" forever. And the row lock
+ * below would then be taken *ahead* of the stock locks, which is the one ordering that lets two
+ * signed-in checkouts deadlock; placed here, every order takes stock first and the customer second.
+ *
+ * The early return on the row already in hand is what keeps the lock off the common case — a repeat
+ * buyer who is already SUBSCRIBED and leaves the box ticked writes nothing, so it must also wait
+ * for nothing. The `SELECT … FOR UPDATE` after it is the same lock updateMarketingConsent takes for
+ * the admin, and doubles as the authoritative re-read: two genuine first opt-ins still serialize
+ * here, so one of them sees SUBSCRIBED and leaves a single entry and a single delivery behind.
+ * (By the time placeOrder calls this the customer row is already locked by its own statistics
+ * update, so this is free in practice and correct for any caller that has not written the row.)
+ */
+export async function recordCheckoutOptIn(tx: Tx, storeId: string, customer: Customer, acceptsMarketing: boolean | undefined): Promise<void> {
+  // no address is nobody to mail
+  if (!acceptsMarketing || !customer.email) return;
+  // an already-subscribed buyer has nothing to re-announce, and ticking a box is not the confirmed
+  // opt-in a double opt-in earned: SUBSCRIBED is left exactly as it stands, at whatever level
+  if (customer.emailMarketingState === "SUBSCRIBED") return;
+  const locked = await tx.$queryRaw<{ state: string }[]>`
+    SELECT "emailMarketingState"::text AS state FROM "Customer" WHERE "id" = ${customer.id} AND "storeId" = ${storeId} FOR UPDATE`;
+  if (!locked[0] || locked[0].state === "SUBSCRIBED") return;
+  await applyMarketingConsent(tx, storeId, customer.id, { state: "SUBSCRIBED", optInLevel: "SINGLE_OPT_IN" }, null, { source: "checkout" });
 }
 
 // ───────────── locking ─────────────

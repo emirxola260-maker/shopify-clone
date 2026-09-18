@@ -6,6 +6,7 @@ import type { DeliveryProfileInput } from "@/lib/commerce/shipping";
 import type { TaxOverrideInput, TaxRateInput } from "@/lib/commerce/tax";
 import type { RoutingLocation, StockLevel } from "@/lib/commerce/routing";
 import type { AddressInput } from "@/server/modules/orders/core";
+import { liveCartGiftCardHolds } from "@/server/modules/gift-cards";
 import { baseMarket, marketPrice, marketPricing, type MarketPricing } from "@/lib/commerce/markets";
 import { readCheckoutSettings } from "@/lib/schemas/checkout-settings";
 
@@ -218,9 +219,17 @@ export async function loadCheckoutContext(client: Client, storeId: string, cartI
       isGiftCard: v.product.isGiftCard,
     };
   });
+  // gift cards: the balance everyone else sees, plus what this cart is already holding of it.
+  // A GiftCardHold takes the money off the card the moment the price is frozen, which is the whole
+  // point — no second checkout may spend it — but for *this* cart it is the payment it is in the
+  // middle of making, so pricing it as gone would tell the buyer on their own checkout page that
+  // their gift card is empty. The exact twin of the reservation add-back below, and here beside it
+  // so that no caller of loadCheckoutContext can ever get one half of "what this cart holds" without
+  // the other.
+  const ownHolds = cart.appliedGiftCards.length ? await liveCartGiftCardHolds(client, storeId, cart.id) : new Map<string, number>();
   const giftCards: CheckoutGiftCard[] = cart.appliedGiftCards
     .filter((a) => a.giftCard.storeId === storeId)
-    .map((a) => ({ ...a.giftCard, appliedAt: a.createdAt }));
+    .map((a) => ({ ...a.giftCard, balance: a.giftCard.balance + (ownHolds.get(a.giftCard.id) ?? 0), appliedAt: a.createdAt }));
 
   // stock: available everywhere, plus what this cart already holds in reservations
   const trackedItemIds = [...new Set(lines.filter((l) => l.tracked).map((l) => l.inventoryItemId))];

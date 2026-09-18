@@ -22,9 +22,10 @@ import { db } from "@/server/db";
 import { UserError } from "@/lib/action";
 import { saveProduct } from "@/server/modules/products";
 import { ensureDefaultDeliveryProfile } from "@/server/modules/shipping";
-import { applyDiscountCode, beginCardPayment, completeWithManualPayment, finalizeCardPayment, getCheckoutView, removeGiftCard, setContact, setShippingAddress } from "@/server/modules/checkout";
+import { FREE_PAYMENT_METHOD_ID, applyDiscountCode, beginCardPayment, completeWithManualPayment, finalizeCardPayment, getCheckoutView, handleStripeEvent, removeGiftCard, setContact, setShippingAddress } from "@/server/modules/checkout";
+import { releaseExpiredCheckoutGiftCardHolds } from "@/server/modules/checkout/maintenance";
 import { createRefund, markAsPaid } from "@/server/modules/orders/operations";
-import { issueGiftCard, setGiftCardEnabled, revealGiftCardCode } from "@/server/modules/gift-cards";
+import { debitGiftCard, holdGiftCardsForCart, issueGiftCard, releaseCartGiftCardHolds, setGiftCardEnabled, revealGiftCardCode } from "@/server/modules/gift-cards";
 import { issueGiftCardsForOrder } from "@/server/modules/gift-cards/issue";
 import { loadCheckoutContext } from "@/server/modules/checkout/context";
 import { buildSnapshot, priceContext, snapshotToOrder } from "@/server/modules/checkout/snapshot";
@@ -107,6 +108,15 @@ async function readyCart(lines: { variantId: string; quantity: number }[], opts:
 
 const newCard = async (value: number, over: Record<string, unknown> = {}) => issueGiftCard(db, storeId(), { initialValue: value, ...over }, { userId: null });
 const balance = async (id: string) => (await db.giftCard.findUniqueOrThrow({ where: { id } })).balance;
+
+/** The card's ledger, oldest first: the balance must always be the sum of exactly these rows. */
+const ledger = async (id: string) =>
+  (await db.giftCardTransaction.findMany({ where: { giftCardId: id }, orderBy: [{ createdAt: "asc" }, { id: "asc" }] })).map((t) => [t.kind, t.amount, t.note]);
+const ledgerSum = async (id: string) =>
+  (await db.giftCardTransaction.findMany({ where: { giftCardId: id } })).reduce((total, t) => total + (t.kind === "CREDIT" ? t.amount : -t.amount), 0);
+const holdsOf = (cartId: string) => db.giftCardHold.findMany({ where: { cartId }, select: { giftCardId: true, amount: true, consumedAt: true, releasedAt: true } });
+/** Age this cart's holds past the 30-minute checkout window so the sweep can see them. */
+const expireHolds = (cartId: string) => db.giftCardHold.updateMany({ where: { cartId }, data: { expiresAt: new Date(Date.now() - 60_000) } });
 
 async function userError(p: Promise<unknown>) {
   const e = await p.then(
@@ -286,20 +296,330 @@ describe("card payments with gift cards", () => {
     expect(await balance(card.giftCard.id)).toBe(0);
   });
 
-  it("a gift card emptied before the card payment completes leaves the difference owed and flagged", async () => {
-    const v = await makeVariant("Chair", 9000);
+  it("the money is held from the moment the price is frozen, so a second checkout can't spend it", async () => {
+    const v = await makeVariant("Armchair", 9000);
+    const { giftCard, code } = await newCard(4000);
+    const cartA = await readyCart([{ variantId: v.id, quantity: 1 }]);
+    await applyDiscountCode(storeId(), cartA, code);
+    expect((await getCheckoutView(storeId(), cartA))!.totals).toMatchObject({ total: 9000, giftCards: 4000, amountDue: 5000 });
+
+    const { paymentIntentId } = await beginCardPayment(storeId(), cartA);
+    expect(fake.intents.get(paymentIntentId)!.amount).toBe(5000);
+    // the money leaves the card when the intent is created, not when the order is written: the card
+    // charge settles at Stripe long before placeOrder runs
+    expect(await balance(giftCard.id)).toBe(0);
+    expect(await holdsOf(cartA)).toEqual([{ giftCardId: giftCard.id, amount: 4000, consumedAt: null, releasedAt: null }]);
+    expect(await ledger(giftCard.id)).toEqual([
+      ["CREDIT", 4000, "Issued"],
+      ["DEBIT", 4000, "Held for checkout"],
+    ]);
+
+    // buyer A is not told on their own checkout page that their own gift card is empty
+    expect((await getCheckoutView(storeId(), cartA))!.giftCards).toEqual([{ id: giftCard.id, lastCharacters: code.slice(-4), amount: 4000, balance: 4000, problem: null }]);
+
+    // buyer B tries the same card while A is paying
+    const cartB = await readyCart([{ variantId: (await makeVariant("Footstool", 6000)).id, quantity: 1 }]);
+    expect(await userError(applyDiscountCode(storeId(), cartB, code))).toBe("This gift card has no balance left");
+
+    fake.succeed(paymentIntentId);
+    const { orderToken } = await finalizeCardPayment(storeId(), cartA, paymentIntentId);
+    const order = await db.order.findUniqueOrThrow({ where: { statusPageToken: orderToken! }, include: { transactions: true } });
+    expect(order).toMatchObject({ financialStatus: "PAID", totalPrice: 9000, totalReceived: 9000, totalOutstanding: 0 });
+    expect(order.transactions.map((t) => [t.gateway, t.kind, t.amount]).sort()).toEqual([
+      ["gift_card", "SALE", 4000],
+      ["stripe", "SALE", 5000],
+    ]);
+    expect(await db.event.count({ where: { subjectType: "ORDER", subjectId: order.id, criticalAlert: true } })).toBe(0);
+    // charged exactly once: the hold's DEBIT becomes the order's payment, it is not written again
+    expect(await balance(giftCard.id)).toBe(0);
+    expect(await ledger(giftCard.id)).toEqual([
+      ["CREDIT", 4000, "Issued"],
+      ["DEBIT", 4000, `Used on order ${order.name}`],
+    ]);
+    expect(await ledgerSum(giftCard.id)).toBe(0);
+    expect((await holdsOf(cartA))[0].consumedAt).not.toBeNull();
+  });
+
+  it("a declined payment keeps the money held for another try, and the expiry sweep gives it back", async () => {
+    const v = await makeVariant("Ottoman", 7000);
+    const { giftCard, code } = await newCard(4000);
+    const cartA = await readyCart([{ variantId: v.id, quantity: 1 }]);
+    await applyDiscountCode(storeId(), cartA, code);
+    const { paymentIntentId } = await beginCardPayment(storeId(), cartA);
+    expect(await balance(giftCard.id)).toBe(0);
+
+    fake.decline(paymentIntentId);
+    expect(await userError(finalizeCardPayment(storeId(), cartA, paymentIntentId))).toBe("Your card was declined.");
+    // the same intent can still be paid with another card, so the money stays held — like the stock
+    expect(await balance(giftCard.id)).toBe(0);
+    expect(await db.inventoryReservation.count({ where: { cartId: cartA, consumedAt: null, releasedAt: null } })).toBe(1);
+
+    // nobody comes back to this checkout. Its money is given back only because it expires.
+    await expireHolds(cartA);
+    expect(await releaseExpiredCheckoutGiftCardHolds()).toBe(1);
+    expect(await balance(giftCard.id)).toBe(4000);
+    expect(await ledger(giftCard.id)).toEqual([
+      ["CREDIT", 4000, "Issued"],
+      ["DEBIT", 4000, "Held for checkout (returned)"],
+      ["CREDIT", 4000, "Checkout hold returned"],
+    ]);
+    expect(await ledgerSum(giftCard.id)).toBe(4000);
+    // a second pass has nothing left to give back
+    expect(await releaseExpiredCheckoutGiftCardHolds()).toBe(0);
+
+    // and the next buyer can spend what the first one never paid with
+    const cartB = await readyCart([{ variantId: (await makeVariant("Side table", 5000)).id, quantity: 1 }]);
+    await applyDiscountCode(storeId(), cartB, code);
+    const { orderToken } = await completeWithManualPayment(storeId(), cartB, codId);
+    const order = await db.order.findUniqueOrThrow({ where: { statusPageToken: orderToken }, include: { transactions: true } });
+    expect(order.transactions.map((t) => [t.gateway, t.amount])).toContainEqual(["gift_card", 4000]);
+    expect(await balance(giftCard.id)).toBe(0);
+    expect(await ledgerSum(giftCard.id)).toBe(0);
+  });
+});
+
+describe("gift card holds keep the balance honest", () => {
+  it("two checkouts racing for the last dollars: one holds it, the other is refused", async () => {
+    const { giftCard } = await newCard(4000);
+    const v = await makeVariant("Pedestal", 9000);
+    const cartA = await readyCart([{ variantId: v.id, quantity: 1 }]);
+    const cartB = await readyCart([{ variantId: v.id, quantity: 1 }]);
+    // both checkouts priced the card while it still had all $40, and now freeze at the same moment
+    const expiresAt = new Date(Date.now() + 30 * 60_000);
+    const take = (cartId: string) =>
+      db.$transaction((tx) => holdGiftCardsForCart(tx, storeId(), cartId, [{ giftCardId: giftCard.id, amount: 4000 }], { expiresAt, currencyCode: "USD" }));
+    const settled = await Promise.allSettled([take(cartA), take(cartB)]);
+    expect(settled.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+    const refused = settled.find((r) => r.status === "rejected")!;
+    expect(refused.reason).toBeInstanceOf(UserError);
+    expect((refused.reason as Error).message).toMatch(/balance of your gift card ending in .{4} changed/);
+    // a hold can never take a balance below zero, and only one cart holds the money
+    expect(await balance(giftCard.id)).toBe(0);
+    expect(await db.giftCardHold.count({ where: { giftCardId: giftCard.id, consumedAt: null, releasedAt: null } })).toBe(1);
+    expect(await ledgerSum(giftCard.id)).toBe(0);
+
+    // the loser's cart never held anything, so there is nothing to give back for it
+    const winner = (await db.giftCardHold.findFirstOrThrow({ where: { giftCardId: giftCard.id, releasedAt: null } })).cartId;
+    await db.$transaction((tx) => releaseCartGiftCardHolds(tx, storeId(), winner === cartA ? cartB : cartA));
+    expect(await balance(giftCard.id)).toBe(0);
+    await db.$transaction((tx) => releaseCartGiftCardHolds(tx, storeId(), winner));
+    expect(await balance(giftCard.id)).toBe(4000);
+    expect(await ledgerSum(giftCard.id)).toBe(4000);
+  });
+
+  it("changing the checkout gives the held money straight back", async () => {
+    const v = await makeVariant("Bookcase", 12000);
+    const { giftCard, code } = await newCard(3000);
     const cartId = await readyCart([{ variantId: v.id, quantity: 1 }]);
-    const card = await newCard(4000);
-    await applyDiscountCode(storeId(), cartId, card.code);
+    await applyDiscountCode(storeId(), cartId, code);
+    await beginCardPayment(storeId(), cartId);
+    expect(await balance(giftCard.id)).toBe(0);
+
+    // the buyer edits the checkout: the open intent is cancelled and both holds are released
+    await setContact(storeId(), cartId, { email: "gc-buyer@example.com", acceptsMarketing: true });
+    expect(await balance(giftCard.id)).toBe(3000);
+    expect(await db.giftCardHold.count({ where: { cartId, releasedAt: null } })).toBe(0);
+    expect(await db.inventoryReservation.count({ where: { cartId, consumedAt: null, releasedAt: null } })).toBe(0);
+    expect(await ledgerSum(giftCard.id)).toBe(3000);
+  });
+
+  it("a cancelled payment gives it back through the webhook too", async () => {
+    const v = await makeVariant("Console", 11000);
+    const { giftCard, code } = await newCard(2500);
+    const cartId = await readyCart([{ variantId: v.id, quantity: 1 }]);
+    await applyDiscountCode(storeId(), cartId, code);
     const { paymentIntentId } = await beginCardPayment(storeId(), cartId);
-    await db.giftCard.update({ where: { id: card.giftCard.id }, data: { balance: 1000 } });
+    expect(await balance(giftCard.id)).toBe(0);
+
+    fake.intents.get(paymentIntentId)!.status = "canceled";
+    expect(await handleStripeEvent({ id: `evt_gc_${paymentIntentId}`, type: "payment_intent.canceled", data: { object: fake.intents.get(paymentIntentId) } } as never)).toMatchObject({ status: "PROCESSED" });
+    expect(await balance(giftCard.id)).toBe(2500);
+    expect(await db.giftCardHold.count({ where: { cartId, releasedAt: null } })).toBe(0);
+    expect(await ledgerSum(giftCard.id)).toBe(2500);
+  });
+
+  it("paying by hand after a card payment was started spends the hold, not the card a second time", async () => {
+    const v = await makeVariant("Wardrobe", 15000);
+    const { giftCard, code } = await newCard(3500);
+    const cartId = await readyCart([{ variantId: v.id, quantity: 1 }]);
+    await applyDiscountCode(storeId(), cartId, code);
+    await beginCardPayment(storeId(), cartId);
+    expect(await balance(giftCard.id)).toBe(0);
+
+    // the buyer gives up on the card and chooses Cash on Delivery instead: the intent is cancelled,
+    // but the gift card money it already took is what pays the order
+    const view = (await getCheckoutView(storeId(), cartId))!;
+    expect(view.totals).toMatchObject({ total: 15000, giftCards: 3500, amountDue: 11500 });
+    const { orderToken } = await completeWithManualPayment(storeId(), cartId, codId, view.paymentKey);
+    const order = await db.order.findUniqueOrThrow({ where: { statusPageToken: orderToken }, include: { transactions: true } });
+    expect(order).toMatchObject({ totalReceived: 3500, totalOutstanding: 11500, financialStatus: "PARTIALLY_PAID" });
+    expect(order.transactions.map((t) => [t.gateway, t.kind, t.amount])).toEqual([
+      ["gift_card", "SALE", 3500],
+      ["manual", "SALE", 11500],
+    ]);
+    expect(await balance(giftCard.id)).toBe(0);
+    expect(await ledger(giftCard.id)).toEqual([
+      ["CREDIT", 3500, "Issued"],
+      ["DEBIT", 3500, `Used on order ${order.name}`],
+    ]);
+    expect(await ledgerSum(giftCard.id)).toBe(0);
+  });
+
+  it("re-freezing replaces a hold instead of taking the money twice", async () => {
+    const { giftCard } = await newCard(5000);
+    const cartId = await readyCart([{ variantId: (await makeVariant("Shelf", 9000)).id, quantity: 1 }]);
+    const expiresAt = new Date(Date.now() + 30 * 60_000);
+    const hold = (amount: number) =>
+      db.$transaction((tx) => holdGiftCardsForCart(tx, storeId(), cartId, amount ? [{ giftCardId: giftCard.id, amount }] : [], { expiresAt, currencyCode: "USD" }));
+
+    await hold(2000);
+    expect(await balance(giftCard.id)).toBe(3000);
+    // freezing the same price again moves no money and writes no ledger row
+    await hold(2000);
+    expect(await balance(giftCard.id)).toBe(3000);
+    expect(await ledger(giftCard.id)).toEqual([
+      ["CREDIT", 5000, "Issued"],
+      ["DEBIT", 2000, "Held for checkout"],
+    ]);
+    expect(await holdsOf(cartId)).toHaveLength(1);
+
+    // a new price gives the old hold back and takes a new one; both halves are on the ledger
+    // (sorted: the give-back and the new hold share one transaction, so they share a timestamp)
+    await hold(3500);
+    expect(await balance(giftCard.id)).toBe(1500);
+    expect((await ledger(giftCard.id)).sort()).toEqual(
+      [
+        ["CREDIT", 5000, "Issued"],
+        ["DEBIT", 2000, "Held for checkout (returned)"],
+        ["CREDIT", 2000, "Checkout hold returned"],
+        ["DEBIT", 3500, "Held for checkout"],
+      ].sort(),
+    );
+    expect(await holdsOf(cartId)).toHaveLength(1);
+    expect(await ledgerSum(giftCard.id)).toBe(1500);
+
+    // and a checkout that drops the card altogether gives all of it back
+    await hold(0);
+    expect(await balance(giftCard.id)).toBe(5000);
+    expect(await ledgerSum(giftCard.id)).toBe(5000);
+    expect(await db.giftCardHold.count({ where: { cartId, releasedAt: null } })).toBe(0);
+  });
+
+  it("a hold the sweep already gave back is taken again when the payment turns out to have succeeded", async () => {
+    const v = await makeVariant("Mirror", 8000);
+    const { giftCard, code } = await newCard(2000);
+    const cartId = await readyCart([{ variantId: v.id, quantity: 1 }]);
+    await applyDiscountCode(storeId(), cartId, code);
+    const { paymentIntentId } = await beginCardPayment(storeId(), cartId);
+    // the checkout expires a moment before Stripe says the card went through
+    await expireHolds(cartId);
+    await releaseExpiredCheckoutGiftCardHolds();
+    expect(await balance(giftCard.id)).toBe(2000);
+
     fake.succeed(paymentIntentId);
     const { orderToken } = await finalizeCardPayment(storeId(), cartId, paymentIntentId);
     const order = await db.order.findUniqueOrThrow({ where: { statusPageToken: orderToken! } });
-    expect(order.totalOutstanding).toBe(3000);
-    expect(order.financialStatus).toBe("PARTIALLY_PAID");
+    expect(order).toMatchObject({ financialStatus: "PAID", totalOutstanding: 0 });
+    // money Stripe took is never dropped: the card pays its share again, and exactly once
+    expect(await balance(giftCard.id)).toBe(0);
+    expect(await db.giftCardTransaction.count({ where: { giftCardId: giftCard.id, kind: "DEBIT", orderId: order.id } })).toBe(1);
+    expect(await ledgerSum(giftCard.id)).toBe(0);
+  });
+
+  /**
+   * The hold is claimed before the order decides which cards it really pays with, so the two can
+   * disagree — and when they do it is the ledger, not the money, that is at risk. A card deactivated
+   * between the freeze and a manual completion is dropped from the order's gift card payments
+   * entirely; its hold is credited back, and its DEBIT must not claim it paid for an order that has
+   * no gift card transaction at all.
+   */
+  it("a card the order turns out not to pay with is marked returned, not used on the order", async () => {
+    const v = await makeVariant("Lantern", 15000);
+    const { giftCard, code } = await newCard(3000);
+    const cartId = await readyCart([{ variantId: v.id, quantity: 1 }]);
+    await applyDiscountCode(storeId(), cartId, code);
+    await beginCardPayment(storeId(), cartId);
+    expect(await balance(giftCard.id)).toBe(0);
+
+    // the merchant deactivates it while the buyer is still on the payment step
+    await setGiftCardEnabled(storeId(), giftCard.id, false, null);
+    const view = (await getCheckoutView(storeId(), cartId))!;
+    expect(view.totals).toMatchObject({ total: 15000, giftCards: 0, amountDue: 15000 });
+
+    const { orderToken } = await completeWithManualPayment(storeId(), cartId, codId, view.paymentKey);
+    const order = await db.order.findUniqueOrThrow({ where: { statusPageToken: orderToken }, include: { transactions: true } });
+    expect(order.transactions.map((t) => [t.gateway, t.amount])).toEqual([["manual", 15000]]);
+
+    // the money came back, and no DEBIT on this card carries this order
+    expect(await balance(giftCard.id)).toBe(3000);
+    expect(await db.giftCardTransaction.count({ where: { giftCardId: giftCard.id, kind: "DEBIT", orderId: order.id } })).toBe(0);
+    expect((await ledger(giftCard.id)).sort()).toEqual(
+      [
+        ["CREDIT", 3000, "Issued"],
+        ["DEBIT", 3000, "Held for checkout (returned)"],
+        ["CREDIT", 3000, "Checkout hold returned"],
+      ].sort(),
+    );
+    expect(await ledgerSum(giftCard.id)).toBe(3000);
+  });
+
+  /**
+   * The other half of the same disagreement: a hold **larger** than what the card ends up paying.
+   * completeWithManualPayment re-prices from the live cart rather than from the frozen snapshot, so
+   * a price cut between the two leaves the hold holding more than the order needs. The difference
+   * goes straight back on the card; the buyer can never be out of pocket for it.
+   */
+  it("gives back the part of a hold the order turns out not to need", async () => {
+    const v = await makeVariant("Sideboard", 9000);
+    const { giftCard, code } = await newCard(4000);
+    const cartId = await readyCart([{ variantId: v.id, quantity: 1 }]);
+    await applyDiscountCode(storeId(), cartId, code);
+    await beginCardPayment(storeId(), cartId);
+    expect(await balance(giftCard.id)).toBe(0);
+    expect(await holdsOf(cartId)).toEqual([{ giftCardId: giftCard.id, amount: 4000, consumedAt: null, releasedAt: null }]);
+
+    // the merchant drops the price while the payment is open: the order now costs less than the hold
+    // (1500 for the item plus the profile's 500 shipping, against a 4000 hold)
+    await db.productVariant.update({ where: { id: v.id }, data: { price: 1500 } });
+    const view = (await getCheckoutView(storeId(), cartId))!;
+    expect(view.totals).toMatchObject({ total: 2000, giftCards: 2000, amountDue: 0 });
+
+    const { orderToken } = await completeWithManualPayment(storeId(), cartId, FREE_PAYMENT_METHOD_ID, view.paymentKey);
+    const order = await db.order.findUniqueOrThrow({ where: { statusPageToken: orderToken }, include: { transactions: true } });
+    expect(order).toMatchObject({ financialStatus: "PAID", totalOutstanding: 0 });
+    expect(order.transactions.map((t) => [t.gateway, t.amount])).toEqual([["gift_card", 2000]]);
+
+    // only what the order used stayed off the card, and the ledger still sums to the balance
+    expect(await balance(giftCard.id)).toBe(2000);
+    expect((await ledger(giftCard.id)).sort()).toEqual(
+      [
+        ["CREDIT", 4000, "Issued"],
+        ["DEBIT", 4000, `Used on order ${order.name}`],
+        ["CREDIT", 2000, "Checkout hold returned"],
+      ].sort(),
+    );
+    expect(await ledgerSum(giftCard.id)).toBe(2000);
+  });
+
+  it("a balance taken by someone else after the sweep leaves the difference owed and flagged", async () => {
+    const v = await makeVariant("Chair", 9000);
+    const { giftCard, code } = await newCard(4000);
+    const cartId = await readyCart([{ variantId: v.id, quantity: 1 }]);
+    await applyDiscountCode(storeId(), cartId, code);
+    const { paymentIntentId } = await beginCardPayment(storeId(), cartId);
+    await expireHolds(cartId);
+    await releaseExpiredCheckoutGiftCardHolds();
+    // another checkout takes most of it before this payment lands
+    await db.$transaction((tx) => debitGiftCard(tx, storeId(), giftCard.id, 3000, { note: "Spent elsewhere" }));
+
+    fake.succeed(paymentIntentId);
+    const { orderToken } = await finalizeCardPayment(storeId(), cartId, paymentIntentId);
+    const order = await db.order.findUniqueOrThrow({ where: { statusPageToken: orderToken! } });
+    expect(order).toMatchObject({ financialStatus: "PARTIALLY_PAID", totalOutstanding: 3000 });
     const flags = await db.event.findMany({ where: { subjectType: "ORDER", subjectId: order.id, criticalAlert: true } });
     expect(flags.map((e) => e.message)).toEqual([expect.stringMatching(/covered \$10\.00 of the \$40\.00/)]);
+    expect(await balance(giftCard.id)).toBe(0);
+    expect(await ledgerSum(giftCard.id)).toBe(0);
   });
 });
 

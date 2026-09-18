@@ -1,11 +1,12 @@
 import "server-only";
 import { cache } from "react";
-import { headers } from "next/headers";
+import { cookies, headers } from "next/headers";
 import { Prisma, type Customer, type CustomerAccountsSetting } from "@/generated/prisma/client";
 import { auth } from "@/server/auth";
 import { db } from "@/server/db";
 import { classifyHost } from "@/lib/hosts";
 import { getStoreByDomain, getStoreByHandle } from "@/server/modules/stores";
+import { syncCheckoutCustomer } from "@/server/modules/checkout";
 
 /**
  * Customer sessions for storefront accounts.
@@ -120,8 +121,55 @@ const resolveCustomer = cache(async (storeId: string): Promise<CustomerResolutio
   }
 });
 
-/** End the current Better Auth session. Cookies are only cleared in Server Actions and Route Handlers. */
-export async function endCustomerSession() {
+/**
+ * One cart per store per browser, under the name src/storefront/actions.ts writes it with and
+ * src/storefront/checkout-actions.ts reads it by. Repeated rather than imported because both of
+ * those are "use server" action files, and importing one here would drag the whole action surface
+ * into every page that only wants to know who is logged in.
+ */
+const cartCookieName = (storeId: string) => `cart_${storeId}`;
+
+/**
+ * Logging out takes the cart's link to the customer with it.
+ *
+ * `Cart.customerId` is what the checkout's "accounts required" guard reads (`assertReadyToPay` in
+ * src/server/modules/checkout/snapshot.ts) — not whether a session is live. So a cart left linked
+ * means a buyer who logged in once and logged out again can still complete the order with nothing
+ * but the surviving cart cookie, which is the whole point of the setting defeated. Independently of
+ * that setting it is also just wrong: the next person at a shared browser would inherit the
+ * previous shopper's email, address and customer-only prices.
+ *
+ * The unlink goes through `syncCheckoutCustomer(…, null)` rather than its own `cart.update`, so
+ * this stays one implementation of one rule: that branch clears the link *and* retires the open
+ * card payment, which matters because an intent frozen at the logged-in price (a customer-only
+ * discount, say) must not stay payable once the discount no longer applies.
+ */
+async function unlinkCartOnLogout() {
+  const store = await storeForRequestHost();
+  if (!store) return;
+  const cartId = (await cookies()).get(cartCookieName(store.id))?.value;
+  if (!cartId) return;
+  await syncCheckoutCustomer(store.id, cartId, null);
+}
+
+/**
+ * End the current Better Auth session. Cookies are only cleared in Server Actions and Route Handlers.
+ *
+ * `unlinkCart` is opt-in, and only the logout button passes it. The unlink is not a read: it clears
+ * `Cart.customerId`, cancels the checkout's open Stripe PaymentIntent and releases the stock
+ * reservations and gift card holds behind it. That is exactly right when a shopper pressed "log
+ * out", and wrong for the other two callers of this function — `getStorefrontCustomer` runs during
+ * a page render (a GET, and a `cache()`d read at that) whenever it meets a disabled customer, and
+ * `recordCustomerLogin` runs on a login that failed. Neither may move money, and neither may fail a
+ * render: without the flag this function's only effect is the sign-out, which is what it was before.
+ *
+ * With the flag, the cart is unlinked *before* the sign-out, not after: the residue this closes is a
+ * cart that outlives its session, and doing it the other way round would leave exactly that behind
+ * whenever the unlink failed. A failure there is allowed to reach the caller — a logout that says it
+ * did not work is better than one that half worked and left the "accounts required" guard open.
+ */
+export async function endCustomerSession(opts: { unlinkCart?: boolean } = {}) {
+  if (opts.unlinkCart) await unlinkCartOnLogout();
   try {
     await auth.api.signOut({ headers: await headers() });
   } catch {

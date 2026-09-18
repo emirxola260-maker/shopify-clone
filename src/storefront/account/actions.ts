@@ -77,7 +77,9 @@ export async function completeCustomerLogin(): Promise<ActionResult<void>> {
 export async function logoutCustomerAction(): Promise<ActionResult<void>> {
   // only ever end sessions on a storefront host (the platform host's session is a staff login)
   if (!(await storeForRequestHost())) return fail(NOT_HERE);
-  await endCustomerSession();
+  // the cart goes with the session: this is the one caller that asked for it, and the only one
+  // allowed to move money while doing it (see endCustomerSession)
+  await endCustomerSession({ unlinkCart: true });
   refresh();
   return ok(undefined);
 }

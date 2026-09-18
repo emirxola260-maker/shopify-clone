@@ -141,7 +141,9 @@ test("transfers: ship 4 of 10, see them incoming and unsellable, then receive 3 
   const shipDialog = page.getByRole("dialog");
   await expect(shipDialog.getByText(`4 items will leave ${ORIGIN}`)).toBeVisible();
   await shipDialog.getByRole("button", { name: "Mark as shipped" }).click();
-  await expect(page.getByText(`4 items left ${ORIGIN}`)).toBeVisible();
+  // exact: the timeline entry ("Marked as shipped: 4 items left …") can already be on the page beside
+  // the toast, and a loose match then names two elements
+  await expect(page.getByText(`4 items left ${ORIGIN}`, { exact: true })).toBeVisible();
   await expect(page.getByRole("heading", { level: 1 }).getByText("In transit", { exact: true })).toBeVisible();
 
   expect(available(originId)).toBe(before.origin - 4);
@@ -194,7 +196,7 @@ test("transfers: ship 4 of 10, see them incoming and unsellable, then receive 3 
   expect(num(`select count(*) from "InventoryAdjustment" where "referenceDocumentUri" = '${reference}' and "userId" is null`)).toBe(0);
 
   // ── the timeline reads as sentences, and reaches the activity log under Transfers ──
-  await expect(page.getByText(`4 items left ${ORIGIN}`)).toBeVisible();
+  await expect(page.getByText(`Marked as shipped: 4 items left ${ORIGIN}`)).toBeVisible();
   await expect(page.getByText(`Received 4 items at ${DESTINATION} (1 rejected)`)).toBeVisible();
   await page.goto(`/store/${STORE.handle}/settings/activity?type=TRANSFER`);
   await expect(page.getByText(`Received 4 items at ${DESTINATION} (1 rejected)`)).toBeVisible({ timeout: 60_000 });

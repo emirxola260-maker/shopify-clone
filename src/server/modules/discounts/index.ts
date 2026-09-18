@@ -4,6 +4,7 @@ import { db } from "@/server/db";
 import { UserError } from "@/lib/action";
 import { invalidate, tags } from "@/server/cache";
 import { discountInputSchema, discountStatus, kindOf, normalizeCode, type DiscountInput } from "@/lib/schemas/discount";
+import { deleteOwnerMetafields } from "@/server/modules/metafields/owners";
 
 const CLASS_FOR = { AMOUNT_OFF_PRODUCTS: "PRODUCT", AMOUNT_OFF_ORDER: "ORDER", BUY_X_GET_Y: "PRODUCT", FREE_SHIPPING: "SHIPPING" } as const;
 const TYPE_FOR = { AMOUNT_OFF_PRODUCTS: "BASIC", AMOUNT_OFF_ORDER: "BASIC", BUY_X_GET_Y: "BXGY", FREE_SHIPPING: "FREE_SHIPPING" } as const;
@@ -194,6 +195,13 @@ export async function setDiscountsActive(storeId: string, ids: string[], active:
 }
 
 export async function deleteDiscounts(storeId: string, ids: string[]) {
-  await db.discount.deleteMany({ where: { storeId, id: { in: ids } } });
+  if (ids.length === 0) return;
+  await db.$transaction(async (tx) => {
+    await tx.discount.deleteMany({ where: { storeId, id: { in: ids } } });
+    // a discount has no metafield card in the admin yet, but its owner type accepts values and
+    // metafields have a polymorphic owner, so nothing in the database would take them away. Both
+    // statements are scoped to this store, so an id from another store touches neither.
+    await deleteOwnerMetafields(tx, storeId, "DISCOUNT", ids);
+  });
   invalidate(tags.store(storeId));
 }

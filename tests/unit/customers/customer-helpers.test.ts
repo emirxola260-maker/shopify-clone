@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { csvCell, csvLine, CUSTOMER_CSV_HEADERS, customerCsvValues } from "@/lib/customers/csv";
 import { accountStatusLabel, addressLines, customerDisplayName, customerForLabel, locationLabel } from "@/lib/customers/format";
-import { customerCreateSchema, customerUpdateSchema, dedupeTags, isBlankAddress, emptyAddressForm, marketingConsentSchema, normalizePhone, segmentInputSchema } from "@/lib/customers/schemas";
+import { customerCreateSchema, customerUpdateSchema, dedupeTags, isBlankAddress, emptyAddressForm, marketingConsentSchema, normalizeEmail, normalizePhone, segmentInputSchema } from "@/lib/customers/schemas";
 import { parseCustomerSort } from "@/lib/customers/list";
 
 describe("customer CSV", () => {
@@ -74,6 +74,21 @@ describe("customer input", () => {
     expect(normalizePhone("  ")).toBeNull();
     expect(normalizePhone("call me")).toBeUndefined();
     expect(normalizePhone("+12")).toBeUndefined();
+  });
+
+  /**
+   * One customer per address per store, whatever case it was typed in, is enforced by a unique
+   * index over lower("email") — so every writer has to fold the same way. This is that one way.
+   */
+  it("folds and trims an email address, and calls a blank one nothing", () => {
+    expect(normalizeEmail("  Ada@Example.COM ")).toBe("ada@example.com");
+    expect(normalizeEmail("ada@example.com")).toBe("ada@example.com");
+    expect(normalizeEmail("   ")).toBeNull();
+    expect(normalizeEmail("")).toBeNull();
+    expect(normalizeEmail(null)).toBeNull();
+    expect(normalizeEmail(undefined)).toBeNull();
+    // the fold is a fold, not a match pattern: wildcards stay literal characters
+    expect(normalizeEmail("A_n%@X.com")).toBe("a_n%@x.com");
   });
 
   it("drops blank and case-insensitive duplicate tags, keeping the first spelling", () => {

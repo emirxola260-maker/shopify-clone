@@ -5,9 +5,10 @@ import { UserError } from "@/lib/action";
 import { COUNTRIES } from "@/lib/countries";
 import { provinceLabel, provinceName, provincesFor } from "@/lib/provinces";
 import { addressInputSchema, type AddressInput } from "@/server/modules/orders/core";
-import { customerDisplayName, joinWords, locationLabel, MARKETING_STATE_LABELS, OPT_IN_LEVEL_LABELS } from "@/lib/customers/format";
-import { COMMENT_MAX, dedupeTags, TAGS_MAX, type CustomerCreateInput, type CustomerUpdateInput, type MarketingConsentInput } from "@/lib/customers/schemas";
+import { customerDisplayName, joinWords, locationLabel } from "@/lib/customers/format";
+import { COMMENT_MAX, dedupeTags, normalizeEmail, TAGS_MAX, type CustomerCreateInput, type CustomerUpdateInput, type MarketingConsentInput } from "@/lib/customers/schemas";
 import { CustomerFieldError, logCustomerEvent, uniqueViolationField } from "./events";
+import { applyMarketingConsent, consentLabel, type MarketingConsentOrigin } from "./consent";
 import type { ActorInput } from "@/server/modules/staff/actor";
 import { emitWebhook } from "@/server/modules/webhooks/emit";
 import { kickWebhooks } from "@/server/modules/webhooks/kick";
@@ -34,12 +35,22 @@ async function lockCustomer(tx: Tx, storeId: string, customerId: string) {
   if (!rows[0]) throw new UserError("Customer not found");
 }
 
-/** Emails (case-insensitive) and phones are unique per store. */
+/**
+ * Emails (case-insensitive) and phones are unique per store.
+ *
+ * The email side compares `lower("email")` in SQL rather than Prisma's `mode: "insensitive"`, which
+ * compiles to ILIKE: an address is allowed to contain `_` and `%`, and under ILIKE those would be
+ * wildcards matching a customer who is not this one. It is the same expression the unique index
+ * behind it is built on (`Customer_storeId_email_lower_key`), so the pre-check and the constraint
+ * can never disagree about what a duplicate is.
+ */
 async function assertUniqueContact(tx: Tx, storeId: string, contact: { email?: string | null; phone?: string | null }, exceptId: string | null) {
   const notSelf = exceptId ? { id: { not: exceptId } } : {};
-  if (contact.email) {
-    const clash = await tx.customer.findFirst({ where: { storeId, email: { equals: contact.email, mode: "insensitive" }, ...notSelf }, select: { id: true } });
-    if (clash) throw new CustomerFieldError("email", EMAIL_TAKEN);
+  const email = normalizeEmail(contact.email);
+  if (email) {
+    const clash = await tx.$queryRaw<{ id: string }[]>`
+      SELECT "id" FROM "Customer" WHERE "storeId" = ${storeId} AND lower("email") = ${email} AND "id" <> ${exceptId ?? ""} LIMIT 1`;
+    if (clash[0]) throw new CustomerFieldError("email", EMAIL_TAKEN);
   }
   if (contact.phone) {
     const clash = await tx.customer.findFirst({ where: { storeId, phone: contact.phone, ...notSelf }, select: { id: true } });
@@ -92,10 +103,12 @@ const hasIdentity = (c: { firstName?: string | null; lastName?: string | null; e
 
 const quoteList = (tags: string[]) => tags.map((t) => `“${t}”`).join(", ");
 
-function consentLabel(state: string, level: string) {
-  const label = MARKETING_STATE_LABELS[state as keyof typeof MARKETING_STATE_LABELS] ?? state;
-  return state === "SUBSCRIBED" || state === "PENDING" ? `${label} (${(OPT_IN_LEVEL_LABELS[level as keyof typeof OPT_IN_LEVEL_LABELS] ?? level).toLowerCase()})` : label;
-}
+// The consent write itself lives in ./consent, which orders/core.ts and the account page share (it
+// is beside this file rather than in it because mutations.ts imports the address schema from
+// orders/core.ts, so a call back the other way would close an import cycle). Re-exported here
+// because ./index.ts re-exports this file and not that one, and MarketingConsentOrigin is part of
+// updateMarketingConsent's signature below.
+export { applyMarketingConsent, type MarketingConsentOrigin } from "./consent";
 
 // ───────────── create / update ─────────────
 
@@ -114,7 +127,9 @@ export async function createCustomer(storeId: string, input: CustomerCreateInput
           storeId,
           firstName: input.firstName,
           lastName: input.lastName,
-          email: input.email,
+          // the input schema folds too; folding here as well is what makes the invariant the
+          // service's, not the form's, whoever assembles the input
+          email: normalizeEmail(input.email),
           phone: input.phone,
           note: input.note,
           tags: input.tags,
@@ -155,8 +170,11 @@ export async function updateCustomer(storeId: string, customerId: string, patch:
       // contact details
       const contactChanges: { field: keyof typeof CONTACT_LABELS; from: string | null; to: string | null }[] = [];
       for (const field of ["firstName", "lastName", "email", "phone"] as const) {
-        const next = patch[field];
-        if (next === undefined || next === cur[field]) continue;
+        const raw = patch[field];
+        if (raw === undefined) continue;
+        // "Ada@Example.com" over a stored "ada@example.com" is the same address, so it is no change
+        const next = field === "email" ? normalizeEmail(raw) : raw;
+        if (next === cur[field]) continue;
         contactChanges.push({ field, from: cur[field], to: next });
         data[field] = next;
       }
@@ -218,13 +236,14 @@ export async function updateCustomer(storeId: string, customerId: string, patch:
 }
 
 /**
- * Where a consent change came from, when it was not a staff member on the customer's own screen.
- * It changes the timeline message and the Event arguments and nothing else — the lock, the refusal
- * to subscribe a customer with no email and the customers/update emit are the same whoever asks.
+ * Set the email marketing consent (state + opt-in level); the consent date moves to now on every
+ * change.
+ *
+ * This is the surface for callers that hold no transaction of their own — the admin's consent
+ * control and the unsubscribe page. It opens one, locks the customer row so two consent changes
+ * serialize, and hands the write itself to applyMarketingConsent, which is the same code the
+ * account page and checkout run inside their own transactions.
  */
-export type MarketingConsentOrigin = { campaignId: string; campaignTitle: string };
-
-/** Set the email marketing consent (state + opt-in level); the consent date moves to now on every change. */
 export async function updateMarketingConsent(
   storeId: string,
   customerId: string,
@@ -235,24 +254,9 @@ export async function updateMarketingConsent(
   let queued = 0;
   const result = await db.$transaction(async (tx) => {
     await lockCustomer(tx, storeId, customerId);
-    const cur = await tx.customer.findUniqueOrThrow({ where: { id: customerId }, select: { email: true, emailMarketingState: true, emailMarketingOptInLevel: true } });
-    if ((input.state === "SUBSCRIBED" || input.state === "PENDING") && !cur.email) {
-      throw new CustomerFieldError("state", "Add an email address before subscribing this customer to email marketing");
-    }
-    if (cur.emailMarketingState === input.state && cur.emailMarketingOptInLevel === input.optInLevel) return { changed: false };
-    await tx.customer.update({ where: { id: customerId }, data: { emailMarketingState: input.state, emailMarketingOptInLevel: input.optInLevel, emailMarketingUpdatedAt: new Date() } });
-    const message =
-      cur.emailMarketingState === input.state
-        ? `Email marketing opt-in level changed from ${OPT_IN_LEVEL_LABELS[cur.emailMarketingOptInLevel]} to ${OPT_IN_LEVEL_LABELS[input.optInLevel]}`
-        : `Email marketing status changed from ${consentLabel(cur.emailMarketingState, cur.emailMarketingOptInLevel)} to ${consentLabel(input.state, input.optInLevel)}`;
-    // the reader clicked a link in one particular email: say which, so the timeline explains itself
-    const note = origin ? `${message}, from a link in the campaign “${origin.campaignTitle}”` : message;
-    await logCustomerEvent(tx, storeId, customerId, "email_marketing_consent", note, {
-      userId,
-      arguments: { from: { state: cur.emailMarketingState, optInLevel: cur.emailMarketingOptInLevel }, to: input, ...(origin ? { campaignId: origin.campaignId } : {}) },
-    });
-    queued = await emitWebhook(tx, storeId, "CUSTOMERS_UPDATE", () => customerPayload(tx, storeId, customerId));
-    return { changed: true };
+    const consent = await applyMarketingConsent(tx, storeId, customerId, input, userId, origin);
+    queued = consent.queued;
+    return { changed: consent.changed };
   }, TX);
   kickWebhooks(queued);
   return result;

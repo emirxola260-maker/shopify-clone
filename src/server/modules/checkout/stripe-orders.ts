@@ -4,6 +4,7 @@ import { db } from "@/server/db";
 import { formatMoney } from "@/lib/money";
 import { getStripe } from "@/server/payments/stripe";
 import { releaseCartReservations } from "@/server/modules/inventory/reservations";
+import { releaseCartGiftCardHolds } from "@/server/modules/gift-cards";
 import { afterOrderPlaced, placeOrder } from "@/server/modules/orders/place";
 import { logOrderEvent } from "@/server/modules/orders/core";
 import { recomputeOrder, settleRefundTotal } from "@/server/modules/orders/operations";
@@ -237,9 +238,12 @@ export async function handleStripeEvent(event: Stripe.Event): Promise<WebhookOut
       const cart = await cartForIntent(pi);
       if (!cart) return { status: "IGNORED" };
       if (!cart.order) {
-        // an intent the checkout replaced (cancelled on a cart change) must not release the new intent's hold
+        // an intent the checkout replaced (cancelled on a cart change) must not release the new intent's holds
         if (cart.stripePaymentIntentId !== pi.id) return { status: "IGNORED", note: "a replaced intent" };
-        await db.$transaction((tx) => releaseCartReservations(tx, cart.storeId, cart.id), TX_OPTIONS);
+        await db.$transaction(async (tx) => {
+          await releaseCartReservations(tx, cart.storeId, cart.id);
+          await releaseCartGiftCardHolds(tx, cart.storeId, cart.id);
+        }, TX_OPTIONS);
         await db.cart.update({ where: { id: cart.id }, data: { stripePaymentIntentStatus: pi.status } });
         return { status: "PROCESSED", storeId: cart.storeId };
       }

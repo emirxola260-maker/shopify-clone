@@ -12,7 +12,7 @@ import { snapshotAddress, type AddressInput } from "@/server/modules/orders/core
 import { marketForCountry, refreshCartMarket } from "@/server/modules/markets";
 import { loadCheckoutContext, resolveDiscountCodes, type CheckoutContext } from "./context";
 import { amountDueOf, assertReadyToPay, buildSnapshot, giftCardsFor, hashSnapshot, priceContext, problemMessages, rejectMessage, snapshotToOrder } from "./snapshot";
-import { findGiftCardByCode, giftCardProblem, giftCardRejectionMessage, looksLikeGiftCardCode } from "@/server/modules/gift-cards";
+import { findGiftCardByCode, giftCardProblem, giftCardRejectionMessage, holdGiftCardsForCart, looksLikeGiftCardCode, releaseCartGiftCardHolds } from "@/server/modules/gift-cards";
 import { convertStripePayment } from "./stripe-orders";
 import { maybeRunCheckoutMaintenance } from "./maintenance";
 import { trackServerEvent } from "@/server/modules/analytics/record";
@@ -383,9 +383,10 @@ async function retireIntent(id: string) {
 
 /**
  * The cart or the checkout changed while a card payment was open. Intents are never re-priced in place
- * (a buyer could be looking at the old amount): the open one is cancelled and its stock hold released;
- * checkout asks for a new intent at the new price. The intent id and last snapshot stay on the cart, so
- * a payment that was already going through still becomes an order when its webhook arrives.
+ * (a buyer could be looking at the old amount): the open one is cancelled and its stock and gift card
+ * holds released; checkout asks for a new intent at the new price. The intent id and last snapshot stay
+ * on the cart, so a payment that was already going through still becomes an order when its webhook
+ * arrives — and consumes both holds.
  */
 async function retireOpenPayment(storeId: string, cartId: string) {
   if (!stripeConfigured()) return;
@@ -396,10 +397,13 @@ async function retireOpenPayment(storeId: string, cartId: string) {
   try {
     await retireIntent(pi.id);
   } catch (e) {
-    if (e instanceof UserError) return; // it went through after all: its order will consume the hold
+    if (e instanceof UserError) return; // it went through after all: its order will consume the holds
     throw e;
   }
-  await db.$transaction((tx) => releaseCartReservations(tx, storeId, cartId), TX_OPTIONS);
+  await db.$transaction(async (tx) => {
+    await releaseCartReservations(tx, storeId, cartId);
+    await releaseCartGiftCardHolds(tx, storeId, cartId);
+  }, TX_OPTIONS);
 }
 
 /** Called by the cart module after a line is added, changed or removed. */
@@ -430,6 +434,8 @@ export async function completeWithManualPayment(storeId: string, cartId: string,
     if (!locked[0]) throw new UserError("This checkout is no longer available");
     const existing = await tx.order.findUnique({ where: { cartId }, select: { id: true, statusPageToken: true } });
     if (existing) return { orderId: existing.id, statusPageToken: existing.statusPageToken, replay: true };
+    // a card payment for this checkout may already hold the gift card money (retired just above);
+    // loadCheckoutContext prices the cart's own holds back in, as it does its own reservations
     const ctx = await loadCheckoutContext(tx, storeId, cartId, new Date());
     if (!ctx || ctx.cart.status !== "ACTIVE") throw new UserError("This checkout is no longer available");
     // a new card payment was started in another window after we settled the old one
@@ -492,7 +498,9 @@ async function freezeAndCreatePaymentIntent(ctx: CheckoutContext, pricing: Prici
   const cartId = ctx.cart.id;
   const snapshot = buildSnapshot(ctx, pricing);
   const hash = hashSnapshot(snapshot);
-  // the card pays what gift cards leave; the gift cards are charged when the order is placed
+  // the card pays what gift cards leave, and the gift cards are taken now (step 2): the card charge
+  // settles at Stripe long before the order is written, so a gift card charged at placement could
+  // already have been spent by a second checkout in between
   const amount = amountDueOf(snapshot);
   const stripe = getStripe();
   const currency = ctx.store.currencyCode.toLowerCase();
@@ -510,8 +518,9 @@ async function freezeAndCreatePaymentIntent(ctx: CheckoutContext, pricing: Prici
     else if (OPEN_PI_STATUSES.has(existing.status)) await retireIntent(existing.id);
   }
 
-  // 2) hold the stock and freeze the price under the cart lock; sold-out DENY items are re-checked
-  //    under row locks, so a shortfall stops here before anything new can be charged
+  // 2) hold the stock and the gift card money and freeze the price under the cart lock; sold-out DENY
+  //    items and gift card balances are re-checked under row locks, so a shortfall of either stops
+  //    here, with a UserError, before anything new can be charged
   const strict = new Set(snapshot.lines.filter((l) => l.tracked && l.inventoryPolicy === "DENY" && l.inventoryItemId).map((l) => l.inventoryItemId!));
   const titles = new Map(snapshot.lines.filter((l) => l.inventoryItemId).map((l) => [l.inventoryItemId!, l.variantTitle ? `${l.title} (${l.variantTitle})` : l.title]));
   if (!reuse) {
@@ -519,7 +528,9 @@ async function freezeAndCreatePaymentIntent(ctx: CheckoutContext, pricing: Prici
       const locked = await tx.$queryRaw<{ status: string; stripePaymentIntentId: string | null }[]>`SELECT "status", "stripePaymentIntentId" FROM "Cart" WHERE "id" = ${cartId} FOR UPDATE`;
       if (locked[0]?.status !== "ACTIVE") throw new UserError("This checkout is already complete");
       if (locked[0].stripePaymentIntentId !== ctx.cart.stripePaymentIntentId) throw new UserError("Your checkout changed in another window. Review it and try again.");
-      await reserveForCart(tx, storeId, cartId, snapshot.reservations, { strict, titles });
+      // the money expires with the stock, to the millisecond: one sweep gives a dead checkout back
+      const expiresAt = await reserveForCart(tx, storeId, cartId, snapshot.reservations, { strict, titles });
+      await holdGiftCardsForCart(tx, storeId, cartId, snapshot.giftCards ?? [], { expiresAt, currencyCode: ctx.store.currencyCode });
       await tx.cart.update({
         where: { id: cartId },
         data: {
@@ -571,8 +582,8 @@ export async function finalizeCardPayment(storeId: string, cartId: string, payme
   }
   if (pi.status === "processing") return { orderToken: null, pending: true };
   if (pi.status === "requires_payment_method" || pi.status === "canceled") {
-    // the same intent can be retried with another card, so the stock hold stays until it expires
-    // or the checkout changes; only the status is recorded
+    // the same intent can be retried with another card, so both holds — stock and gift card money —
+    // stay until they expire or the checkout changes; only the status is recorded
     await db.cart.updateMany({ where: { id: cartId, storeId, stripePaymentIntentId: pi.id }, data: { stripePaymentIntentStatus: pi.status } });
     throw new UserError(pi.last_payment_error?.message ?? (pi.status === "canceled" ? "Your order changed. Review the new total and pay again." : "Your payment was declined. Try another card or payment method."));
   }

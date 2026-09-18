@@ -116,3 +116,38 @@ describe("next.config image optimizer", () => {
     expect(none.map((p) => p.hostname).sort()).toEqual(["127.0.0.1", "localhost"]);
   });
 });
+
+describe("next.config file conventions", () => {
+  /**
+   * src/app/global-not-found.tsx is inert without this flag: the file is simply ignored and every
+   * unmatched URL falls back to the framework's stock "404: This page could not be found.". The
+   * flag is what makes the page reachable, and nothing else in the app references it, so this
+   * assertion is the only thing standing between a config tidy-up and a silently lost 404 page.
+   * tests/e2e/error-pages.spec.ts proves the other half — that the page itself renders and that the
+   * response still carries status 404.
+   */
+  it("enables the global 404, which an app with no single root layout cannot get any other way", async () => {
+    const config = await loadConfig();
+    expect(config.experimental?.globalNotFound).toBe(true);
+  });
+
+  /**
+   * tests/e2e/error-pages.spec.ts writes two throwing routes into src/app and removes them in
+   * `afterAll` — which does not run when the process is killed rather than failed (a full disk, an
+   * OOM, a closed terminal). What would survive is a real route whose entire job is to throw a 500
+   * on first render, with no NODE_ENV gate; it type-checks, it lints, and nothing else in the repo
+   * references it, so it would ride along in the next `git add .` unnoticed. This case is the alarm:
+   * it costs nothing, runs in the same suite as everything else, and turns a silent leftover red.
+   */
+  it("leaves no e2e crash route behind in src/app", async () => {
+    const { readdir } = await import("node:fs/promises");
+    const { join } = await import("node:path");
+    const roots = ["src/app", "src/app/(platform)", "src/app/(storefront)", "src/app/(preview)"];
+    const leftovers: string[] = [];
+    for (const root of roots) {
+      const entries = await readdir(join(process.cwd(), root), { withFileTypes: true }).catch(() => []);
+      for (const e of entries) if (e.isDirectory() && e.name.startsWith("e2e-error-probe")) leftovers.push(`${root}/${e.name}`);
+    }
+    expect(leftovers, "a killed Playwright run left its throwing probe route behind — delete it").toEqual([]);
+  });
+});

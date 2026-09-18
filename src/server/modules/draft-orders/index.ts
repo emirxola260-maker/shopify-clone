@@ -9,6 +9,7 @@ import { kickJobs } from "@/server/jobs/kick";
 import type { EmailJobPayload } from "@/server/modules/notifications";
 import { addressInputSchema, allocateDraftOrderNumber, snapshotAddress, type AddressInput } from "@/server/modules/orders/core";
 import { afterOrderPlaced, placeOrder, type PlaceOrderDiscountApplication, type PlaceOrderInput, type PlacedOrder } from "@/server/modules/orders/place";
+import { deleteOwnerMetafields } from "@/server/modules/metafields/owners";
 import { readCheckoutSettings } from "@/lib/schemas/checkout-settings";
 import { priceDraft, type DraftAppliedDiscount, type DraftPricing, type DraftShipping, type DraftTaxContext } from "./pricing";
 import type { DraftAddressForm, DraftCustomerSummary, DraftEditorLine, DraftEditorState, DraftPickerProduct, DraftStatus } from "./types";
@@ -543,8 +544,22 @@ export async function saveDraftOrder(storeId: string, draftId: string | null, ra
 
 /** Delete drafts that are not completed; returns how many were deleted. */
 export async function deleteDraftOrders(storeId: string, ids: string[]) {
-  const res = await db.draftOrder.deleteMany({ where: { storeId, id: { in: ids }, status: { not: "COMPLETED" }, completedAt: null, order: { is: null } } });
-  return res.count;
+  if (ids.length === 0) return 0;
+  return db.$transaction(async (tx) => {
+    // resolved first, because the filter below deletes fewer drafts than were asked for and only
+    // the ones that actually go may lose their metafields
+    const deletable = await tx.draftOrder.findMany({
+      where: { storeId, id: { in: ids }, status: { not: "COMPLETED" }, completedAt: null, order: { is: null } },
+      select: { id: true },
+    });
+    const deletableIds = deletable.map((d) => d.id);
+    if (deletableIds.length === 0) return 0;
+    const res = await tx.draftOrder.deleteMany({ where: { storeId, id: { in: deletableIds } } });
+    // a draft order has no metafield card in the admin yet, but its owner type accepts values and
+    // metafields have a polymorphic owner, so nothing in the database would take them away
+    await deleteOwnerMetafields(tx, storeId, "DRAFTORDER", deletableIds);
+    return res.count;
+  }, TX);
 }
 
 /** Queue the invoice email (links to {storefront}/invoices/{invoiceToken}) and mark the draft as sent. */

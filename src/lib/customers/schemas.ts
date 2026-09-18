@@ -28,6 +28,23 @@ export function normalizePhone(raw: string): string | null | undefined {
   return /^\+?\d{6,15}$/.test(compact) ? compact : undefined;
 }
 
+/**
+ * "  Ada@Example.COM " → "ada@example.com"; null for a blank value.
+ *
+ * The one way an address becomes a stored value. A store holds one customer per address whatever
+ * case it was typed in, and that is enforced by a unique index over `lower("email")`
+ * (`Customer_storeId_email_lower_key`) — so a writer that skips the fold does not find the customer
+ * who is already there, it trips the index. Every writer goes through this: the zod field below
+ * (the admin forms and the Admin API), and findOrCreateCustomer at checkout.
+ *
+ * Lookups compare the folded value for the same reason, and never Prisma's `mode: "insensitive"`,
+ * which compiles to ILIKE — `_` and `%` are ordinary characters in an address, not wildcards.
+ */
+export function normalizeEmail(raw: string | null | undefined): string | null {
+  const email = raw?.trim().toLowerCase();
+  return email ? email : null;
+}
+
 /** Drop blank and case-insensitive duplicate tags, keeping the first spelling. */
 export function dedupeTags(tags: string[]): string[] {
   const seen = new Set<string>();
@@ -50,9 +67,8 @@ const email = z
   .string()
   .trim()
   .max(254, "Email can be at most 254 characters")
-  .toLowerCase()
-  .refine((v) => !v || EMAIL_RE.test(v), "Enter a valid email address")
-  .transform((v) => v || null);
+  .transform(normalizeEmail)
+  .refine((v) => !v || EMAIL_RE.test(v), "Enter a valid email address");
 const phone = z
   .string()
   .max(40, "Phone can be at most 40 characters")

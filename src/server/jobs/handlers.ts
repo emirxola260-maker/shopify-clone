@@ -5,6 +5,7 @@ import { recomputeSmartCollection } from "@/server/modules/collections";
 import { issueGiftCardsForOrder } from "@/server/modules/gift-cards/issue";
 import { deliverWebhook } from "@/server/modules/webhooks/deliver";
 import { runCampaignBatch } from "@/server/modules/campaigns/send";
+import { runCartCleanup } from "@/server/modules/maintenance/retention";
 
 /** Wire every job type to its handler. Imported once by whatever runs the queue. */
 let registered = false;
@@ -30,5 +31,14 @@ export function registerAllJobHandlers() {
   // that can never finish ends terminally instead of staying SENDING behind a FAILED job
   registerJobHandler("CAMPAIGN_SEND", async (job) => {
     await runCampaignBatch(job);
+  });
+  // armed by the retention pass, never by a store: it sweeps abandoned carts platform-wide, and its
+  // own budget is what keeps one cleanup from holding the queue (see modules/maintenance/retention.ts).
+  // The counts are logged because nothing else records them: the cron's `cartCleanupQueued: 1` says a
+  // cleanup was armed, not what it did, so without this line an operator cannot tell a run that
+  // deleted nothing from one that deleted two thousand carts and stopped with more to go.
+  registerJobHandler("CART_CLEANUP", async () => {
+    const result = await runCartCleanup();
+    console.log("[retention] cart cleanup", JSON.stringify(result));
   });
 }

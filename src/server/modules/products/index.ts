@@ -12,6 +12,7 @@ import { refreshCollectionCounts, syncSmartCollectionsForProduct } from "@/serve
 import { emitWebhook } from "@/server/modules/webhooks/emit";
 import { kickWebhooks } from "@/server/modules/webhooks/kick";
 import { deletePayload, productPayload } from "@/server/modules/webhooks/payloads";
+import { deleteOwnerMetafields } from "@/server/modules/metafields/owners";
 import { actorEventColumns, actorUserId, type ActorInput } from "@/server/modules/staff/actor";
 
 type Tx = Prisma.TransactionClient;
@@ -237,6 +238,10 @@ export async function saveProduct(storeId: string, productId: string | null, raw
       if (stale.length) {
         await tx.productVariant.deleteMany({ where: { id: { in: stale.map((v) => v.id) } } });
         await tx.inventoryItem.deleteMany({ where: { id: { in: stale.map((v) => v.inventoryItemId) } } });
+        // removing a variant by editing the product is the common way a variant dies; metafields have
+        // a polymorphic owner and so no cascade, and this is the same service call the delete path
+        // sweeps them in
+        await deleteOwnerMetafields(tx, storeId, "PRODUCTVARIANT", stale.map((v) => v.id));
       }
 
       // ── manual collections ──
@@ -461,14 +466,20 @@ export async function deleteProducts(storeId: string, ids: string[], actor: Acto
     const products = await tx.product.findMany({
       where: { storeId, id: { in: ids } },
       // handle as well as title: after the delete there is nothing left to describe the product with
-      select: { id: true, title: true, handle: true, variants: { select: { inventoryItemId: true } }, collections: { select: { collectionId: true } } },
+      // variant ids as well as inventory item ids: a variant carries metafields of its own
+      select: { id: true, title: true, handle: true, variants: { select: { id: true, inventoryItemId: true } }, collections: { select: { collectionId: true } } },
     });
     const itemIds = products.flatMap((p) => p.variants.map((v) => v.inventoryItemId));
+    const variantIds = products.flatMap((p) => p.variants.map((v) => v.id));
     const collectionIds = [...new Set(products.flatMap((p) => p.collections.map((c) => c.collectionId)))];
     let queued = 0;
     for (const p of products) queued += await emitWebhook(tx, storeId, "PRODUCTS_DELETE", () => deletePayload({ id: p.id, title: p.title, handle: p.handle }));
     await tx.product.deleteMany({ where: { storeId, id: { in: products.map((p) => p.id) } } });
     if (itemIds.length) await tx.inventoryItem.deleteMany({ where: { id: { in: itemIds } } });
+    // metafields have a polymorphic owner and so no cascade; the Event rows below are kept on
+    // purpose, because the activity log is a record of the deletion itself
+    await deleteOwnerMetafields(tx, storeId, "PRODUCT", products.map((p) => p.id));
+    await deleteOwnerMetafields(tx, storeId, "PRODUCTVARIANT", variantIds);
     await refreshCollectionCounts(tx, collectionIds);
     await tx.event.createMany({
       data: products.map((p) => ({ storeId, subjectType: "PRODUCT" as const, subjectId: p.id, action: "destroy", message: `Product "${p.title}" was deleted`, userId: who.userId, attributeToApp: who.attributeToApp, appTitle: who.appTitle })),

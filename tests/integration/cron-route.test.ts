@@ -34,7 +34,8 @@ vi.mock("@/server/maintenance/tasks", async (importOriginal) => {
       return result;
     },
   });
-  // the same four names the real list publishes, so the response shape under test is the real one
+  // the same names the real list publishes, in the same order, so the response shape under test is
+  // the real one — a pass appended to tasks.ts is appended here too
   return {
     ...actual,
     maintenanceTasks: [
@@ -42,9 +43,13 @@ vi.mock("@/server/maintenance/tasks", async (importOriginal) => {
       pass("webhooks", { deliveriesSwept: 0, failureCountsCleared: 0 }),
       pass("campaignsStarted", 0),
       pass("rateWindowsSwept", 0),
+      pass("retention", { storefrontEvents: 0, jobs: 0, notificationDeliveries: 0, stripeWebhookEvents: 0, cartCleanupQueued: 0, skipped: [] }),
     ],
   };
 });
+
+/** Names of the fake passes above, in list order. */
+const PASSES = ["maintenance", "webhooks", "campaignsStarted", "rateWindowsSwept", "retention"];
 
 import { runJobs } from "@/server/jobs";
 import { runMaintenanceTasks, type MaintenanceTask } from "@/server/maintenance/tasks";
@@ -98,7 +103,7 @@ describe("the response keys", () => {
    * docs/DEPLOY.md's post-deploy probe reads these by name, and so does any monitoring pointed at
    * the cron. A pass may be added; none of these may be renamed or dropped.
    */
-  const CONTRACT = ["processed", "failed", "maintenance", "webhooks", "campaignsStarted", "rateWindowsSwept"];
+  const CONTRACT = ["processed", "failed", ...PASSES];
 
   it("answers with the drain's counters and one key per maintenance pass", async () => {
     const response = await call();
@@ -112,18 +117,18 @@ describe("the response keys", () => {
 
   it("runs the passes in list order, before the drain", async () => {
     await call();
-    expect(fake.calls).toEqual(["maintenance", "webhooks", "campaignsStarted", "rateWindowsSwept"]);
+    expect(fake.calls).toEqual(PASSES);
     expect(runJobs).toHaveBeenCalledTimes(1);
   });
 
   /**
    * Deliberately a containment check, not equality: appending a pass to maintenanceTasks is meant
    * to be a one-line change in one file, so a new pass must not fail this suite. What is pinned is
-   * that none of the documented four is renamed or dropped, and that no two passes share a key —
-   * two passes with the same name would silently overwrite each other's result in the response.
+   * that no documented name is renamed or dropped, and that no two passes share a key — two passes
+   * with the same name would silently overwrite each other's result in the response.
    *
    * The list read here is the REAL one, fetched through importActual. The `vi.mock` at the top of
-   * this file replaces `maintenanceTasks` with four fakes for every other test in the suite, so the
+   * this file replaces `maintenanceTasks` with fakes for every other test in the suite, so the
    * module binding would make this assertion a tautology over the fixture: renaming a real pass, or
    * appending a second one called `maintenance`, would leave it green.
    */
@@ -145,10 +150,10 @@ describe("the wall clock the passes and the drain share", () => {
   });
 
   it("charges the drain for the time the maintenance passes spent", async () => {
-    fake.sleepMs = 120; // four passes, so at least 480ms off the budget
+    fake.sleepMs = 120; // one sleep per pass, all of it off the drain's budget
     await call();
     const budgetMs = vi.mocked(runJobs).mock.calls[0]?.[0]?.budgetMs ?? 0;
-    expect(budgetMs).toBeLessThanOrEqual(maxDuration * 1_000 - 5_000 - 4 * fake.sleepMs);
+    expect(budgetMs).toBeLessThanOrEqual(maxDuration * 1_000 - 5_000 - PASSES.length * fake.sleepMs);
   });
 });
 
@@ -159,7 +164,7 @@ describe("a maintenance pass that throws", () => {
     expect(response.status).toBe(200);
     const body = (await response.json()) as Record<string, unknown>;
     expect(body.webhooks).toEqual({ error: "webhooks blew up" });
-    expect(fake.calls).toEqual(["maintenance", "webhooks", "campaignsStarted", "rateWindowsSwept"]);
+    expect(fake.calls).toEqual(PASSES);
     expect(body.campaignsStarted).toBe(0);
     expect(runJobs).toHaveBeenCalledTimes(1);
   });
