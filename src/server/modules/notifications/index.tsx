@@ -1,8 +1,9 @@
 import "server-only";
 import { render } from "react-email";
-import type { NotificationDeliveryStatus, Prisma } from "@/generated/prisma/client";
+import type { EmailSuppressionReason, NotificationDeliveryStatus, Prisma } from "@/generated/prisma/client";
 import { db } from "@/server/db";
 import { sendEmail } from "@/server/email";
+import { normalizeEmail } from "@/lib/customers/schemas";
 import { platformUrl, storefrontUrl } from "@/lib/hosts";
 import { PLATFORM_NAME } from "@/lib/brand";
 import { UserError } from "@/lib/action";
@@ -31,6 +32,7 @@ import {
 } from "@/emails/templates";
 import { TEST_SENDS_PER_MINUTE, TEST_SUBJECT_PREFIX, notificationInfo, type DeliveryUpdateKind, type SendableKind } from "./catalog";
 import { cleanIntro, cleanSubject, interpolate, type PlaceholderValues } from "./placeholders";
+import { suppressedAmong, suppressionReasonText, suppressionStopsSend } from "./suppression";
 import { defaultSubject, notificationOverrides, type NotificationOverrides } from "./templates";
 import { sampleNotification } from "./samples";
 import type { NotificationDraft } from "./validation";
@@ -42,7 +44,8 @@ export { notificationOverrides, defaultSubject } from "./templates";
  * dispatch() below, which
  *  - applies the store's Settings › Notifications overrides (on/off, subject, intro message),
  *  - writes the delivery log (NotificationDelivery): QUEUED before sending, then SENT or FAILED;
- *    SUPPRESSED when the notification is turned off or there is nobody to send it to,
+ *    SUPPRESSED when the notification is turned off, there is nobody to send it to, or every address
+ *    it would go to is on the store's suppression list (./suppression.ts),
  *  - adds "… email was sent to …" to the order's timeline for emails about an order.
  * A transport error is re-thrown so the SEND_EMAIL job retries; a retry of the same job run picks
  * up that run's row again instead of adding another one, and never sends twice once it is SENT.
@@ -548,9 +551,34 @@ async function dispatch(p: Prepared, job: JobRef | null, overrides?: Notificatio
   const info = notificationInfo(p.kind);
   const o = overrides ?? (await notificationOverrides(storeId, p.kind, p.vars));
   const subject = cleanSubject(p.subject ?? "") || o.subject || defaultSubject(p.kind, p.vars);
-  const recipients = [...new Set(p.to.map((t) => t?.trim()).filter((t): t is string => Boolean(t)))];
-  const recipient = recipients.join(", ");
-  const reason = p.skip ?? (!o.enabled ? REASON_DISABLED : !recipients.length ? REASON_NO_RECIPIENT : null);
+  const addressed = [...new Set(p.to.map((t) => t?.trim()).filter((t): t is string => Boolean(t)))];
+  const blocked = p.skip ?? (!o.enabled ? REASON_DISABLED : !addressed.length ? REASON_NO_RECIPIENT : null);
+
+  /*
+   * The suppression list, read last of the reasons not to send because it is the only one that costs
+   * a query — and read per address rather than per email, because a staff notification names several
+   * and a dead address among them must not silence the rest. Which reasons stop which kinds is
+   * `suppressionStopsSend` in suppression.ts; here we only apply it.
+   *
+   * When everything this email was addressed to is stopped there is nobody left, and the row says so
+   * with the list's own sentence. When only some are, the email goes to the others — and the
+   * delivery row still names **every** address the email was for, with the dropped ones and why in
+   * its `error`. Writing only the survivors into `recipient` made a partial drop completely silent:
+   * the row read SENT, the dead address vanished from the log, and nothing on any screen said that
+   * mail to it had stopped.
+   */
+  const suppressed: Map<string, EmailSuppressionReason> = blocked ? new Map() : await suppressedAmong(storeId, addressed);
+  const stopped = new Map<string, EmailSuppressionReason>();
+  for (const address of addressed) {
+    const reason = suppressed.get(normalizeEmail(address) ?? address);
+    if (reason && suppressionStopsSend(p.kind, info.control, reason)) stopped.set(address, reason);
+  }
+  const recipients = addressed.filter((address) => !stopped.has(address));
+  const recipient = addressed.join(", ");
+  const firstStopped = [...stopped.values()][0];
+  const reason = blocked ?? (recipients.length || !firstStopped ? null : suppressionReasonText(firstStopped));
+  /** What the delivery log says about the addresses this email was for but did not reach. */
+  const dropped = recipients.length && stopped.size ? [...stopped].map(([address, why]) => `${address} was not emailed: ${suppressionReasonText(why)}`).join("; ") : null;
 
   // a retry of this job run continues its row; a new run (first claim, or a job re-armed by its
   // uniqueKey) always starts a new one
@@ -577,7 +605,7 @@ async function dispatch(p: Prepared, job: JobRef | null, overrides?: Notificatio
     return { status: "SUPPRESSED", deliveryId: row.id, reason };
   }
 
-  const row = await write({ status: "QUEUED", error: null });
+  const row = await write({ status: "QUEUED", error: dropped?.slice(0, 1000) ?? null });
   let providerMessageId: string | null;
   try {
     const element = p.element(o.intro);
@@ -593,9 +621,12 @@ async function dispatch(p: Prepared, job: JobRef | null, overrides?: Notificatio
   }
 
   await db.$transaction(async (tx) => {
-    await tx.notificationDelivery.update({ where: { id: row.id }, data: { status: "SENT", sentAt: new Date(), providerMessageId, error: null } });
+    // `error` survives a SENT row on purpose: it is the only record that part of this email's
+    // addressees were dropped, and the delivery log renders it under the status either way
+    await tx.notificationDelivery.update({ where: { id: row.id }, data: { status: "SENT", sentAt: new Date(), providerMessageId, error: dropped?.slice(0, 1000) ?? null } });
     if (p.refs.orderId && info.timelineLabel) {
-      await logOrderEvent(tx, storeId, p.refs.orderId, "notification_sent", `${info.timelineLabel} was sent to ${recipient}`, { arguments: { kind: p.kind, deliveryId: row.id } });
+      // the timeline names who actually received it, not who it was addressed to
+      await logOrderEvent(tx, storeId, p.refs.orderId, "notification_sent", `${info.timelineLabel} was sent to ${recipients.join(", ")}`, { arguments: { kind: p.kind, deliveryId: row.id } });
     }
     await p.afterSend?.(tx);
   });
@@ -688,5 +719,14 @@ export async function sendTestNotification(storeId: string, kind: SendableKind, 
 }
 
 export { listRecentDeliveries, type DeliveryView } from "./deliveries";
+export {
+  emailSuppression,
+  listEmailSuppressions,
+  removeCustomerEmailSuppression,
+  removeEmailSuppression,
+  suppressionReasonText,
+  type SuppressionListRow,
+  type SuppressionRow,
+} from "./suppression";
 export { getNotificationTemplate, listNotificationTemplates, NotificationFieldError, revertNotificationTemplate, saveNotificationTemplate } from "./templates";
 export { sampleNotification } from "./samples";

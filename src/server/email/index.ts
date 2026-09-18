@@ -20,6 +20,12 @@ export type SendEmailInput = {
   headers?: Record<string, string>;
 };
 
+/**
+ * The transactional sender. Bulk mail does not use it: `campaignFrom()`
+ * (src/server/modules/campaigns/render.tsx) passes its own `from` built from `EMAIL_FROM_MARKETING`,
+ * so a campaign's open, complaint and unsubscribe rates are scored against a different address than
+ * the order confirmations a buyer is waiting for.
+ */
 const defaultFrom = process.env.EMAIL_FROM ?? `${PLATFORM_NAME} <no-reply@localhost>`;
 
 /**

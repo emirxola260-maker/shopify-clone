@@ -3,6 +3,7 @@ import { CalendarClock, MapPin, PauseCircle, Truck } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { fulfillmentStatusLabel } from "@/lib/commerce/order-status";
 import { FulfillmentStatusBadge, fulfillmentOrderBadgeStatus } from "../../_lib/status-badges";
+import { HoldFulfillmentButton, ReleaseHoldButton } from "./fulfillment-holds";
 import { LineItemList } from "./line-items";
 import type { FulfillmentOrderView } from "./types";
 
@@ -41,13 +42,16 @@ export function FulfillmentOrderCard({ handle, orderId, fo, currency, canWrite, 
             </span>
           </p>
           {onHold &&
-            fo.holds.map((h, i) => (
-              <p key={i} className="flex items-start gap-2 text-[#4f4700]">
-                <PauseCircle className="mt-px size-4 shrink-0" aria-hidden />
+            fo.holds.map((h) => (
+              <p key={h.id} className="flex flex-wrap items-center gap-2 text-[#4f4700]">
+                <PauseCircle className="size-4 shrink-0" aria-hidden />
                 <span>
                   On hold: {h.reason}
                   {h.notes ? ` (${h.notes})` : ""}
+                  {/* the payment hold is the payment's to release, so the card points at the control that does it */}
+                  {h.releasedByPayment ? " — released when the order is marked as paid" : ""}
                 </span>
+                {canWrite && !cancelled && !h.releasedByPayment && <ReleaseHoldButton handle={handle} hold={h} />}
               </p>
             ))}
           {scheduled && fo.fulfillAtLabel && (
@@ -64,6 +68,8 @@ export function FulfillmentOrderCard({ handle, orderId, fo, currency, canWrite, 
           <div className="mt-3 flex flex-wrap items-center justify-end gap-3 border-t border-[var(--p-border)] pt-3">
             {onHold && <span className="text-xs text-[var(--p-text-subdued)]">Items can be fulfilled once the hold is released</span>}
             {scheduled && <span className="text-xs text-[var(--p-text-subdued)]">Items can be fulfilled on the scheduled date</span>}
+            {/* holding is per shipment: this one waits while the order's other shipments carry on */}
+            <HoldFulfillmentButton handle={handle} fulfillmentOrderId={fo.id} held={onHold} />
             {blocked ? (
               <Button type="button" disabled>
                 {actionLabel}

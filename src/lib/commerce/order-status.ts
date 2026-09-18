@@ -58,6 +58,23 @@ export const FULFILLMENT_ORDER_EVENTS = [
 ] as const;
 export type FulfillmentOrderEvent = (typeof FULFILLMENT_ORDER_EVENTS)[number];
 
+/**
+ * The reasons staff may hold a shipment for by hand — three of `FulfillmentHoldReason`'s five
+ * (prisma/schema.prisma), mirrored here like the statuses above so the engine stays Prisma-free.
+ *
+ * The other two belong to machinery: the order writer places AWAITING_PAYMENT on a held unpaid
+ * order and INVENTORY_OUT_OF_STOCK when a paid order oversold a DENY line, and marking the order as
+ * paid is what clears the first. A hold staff wrote under one of those reasons would be released by
+ * a payment nobody connected it to, so the hold service accepts only these three.
+ */
+export const MANUAL_FULFILLMENT_HOLD_REASONS = ["INCORRECT_ADDRESS", "HIGH_RISK_OF_FRAUD", "OTHER"] as const;
+export type ManualFulfillmentHoldReason = (typeof MANUAL_FULFILLMENT_HOLD_REASONS)[number];
+
+/** True for a hold reason staff may place themselves (see MANUAL_FULFILLMENT_HOLD_REASONS). */
+export function isManualHoldReason(reason: string): reason is ManualFulfillmentHoldReason {
+  return isOneOf(MANUAL_FULFILLMENT_HOLD_REASONS, reason);
+}
+
 // ---------------------------------------------------------------------------
 // Errors
 // ---------------------------------------------------------------------------
@@ -680,4 +697,14 @@ export function financialStatusLabel(status: OrderFinancialStatus): string {
 /** Displayed fulfillment label for an order fulfillment status, e.g. "Unfulfilled", "On hold". */
 export function fulfillmentStatusLabel(status: OrderFulfillmentStatus): string {
   return labelFor(FULFILLMENT_STATUS_LABELS, status);
+}
+
+/**
+ * "HIGH_RISK_OF_FRAUD" → "High risk of fraud", for the timeline entries the hold service writes.
+ * The admin screens keep their own table of the same five values (orders/_lib/format.ts); humanizing
+ * the enum spells every one of them identically, so this is that table's twin and not a second copy
+ * of it that could drift.
+ */
+export function fulfillmentHoldReasonLabel(reason: string): string {
+  return humanizeEnum(reason);
 }

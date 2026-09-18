@@ -2,7 +2,7 @@
 
 import * as z from "zod";
 import { AuthError, requireStore } from "@/server/session";
-import { NotificationFieldError, renderNotificationPreview, revertNotificationTemplate, saveNotificationTemplate, sendTestNotification } from "@/server/modules/notifications";
+import { NotificationFieldError, removeEmailSuppression, renderNotificationPreview, revertNotificationTemplate, saveNotificationTemplate, sendTestNotification } from "@/server/modules/notifications";
 import { kindFromSlug } from "@/server/modules/notifications/catalog";
 import { notificationDraftSchema, saveNotificationSchema } from "@/server/modules/notifications/validation";
 import { fail, guarded, parseInput, UserError, type ActionResult } from "@/lib/action";
@@ -67,6 +67,23 @@ export async function previewNotificationAction(handle: string, slug: unknown, r
     const { store } = await requireStore(handle, { settings: ["read"] });
     const { subject, html, to } = await renderNotificationPreview(store.id, kind, parsed.data);
     return { subject, html, to };
+  });
+}
+
+/**
+ * Take one address off the store's suppression list.
+ *
+ * Keyed on the address rather than on a customer, because the addresses that matter most here are
+ * the ones no customer row holds: the staff notification address that started bouncing, a draft
+ * invoice sent to somebody who never bought anything. The customer page has its own control for the
+ * customers it knows; this is the only way back for everyone else.
+ */
+export async function allowEmailAgainAction(handle: string, email: unknown): Promise<ActionResult<{ removed: boolean; email: string | null }>> {
+  const parsed = z.string().trim().min(3).max(320).safeParse(email);
+  if (!parsed.success) return fail("That is not an address on this list");
+  return notificationAction(async () => {
+    const { store, session } = await writer(handle);
+    return removeEmailSuppression(store.id, parsed.data, { id: session.user.id, name: session.user.name });
   });
 }
 

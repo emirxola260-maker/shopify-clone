@@ -87,7 +87,9 @@ export default suspended(async function FulfillItemsPage({ params, searchParams 
       title: fo.holds.length > 1 ? "These items are on hold" : "This fulfillment is on hold",
       body: [
         ...fo.holds.map((h) => `Reason: ${holdReasonLabel(h.reason)}${h.reasonNotes ? ` — ${h.reasonNotes}` : ""}`),
-        fo.holds.length > 0 && fo.holds.every((h) => h.reason === "AWAITING_PAYMENT")
+        // only while the order still owes money: with nothing outstanding "Mark as paid" refuses,
+        // and the order page's Release button is what clears it (see order-view.ts)
+        fo.holds.length > 0 && fo.holds.every((h) => h.reason === "AWAITING_PAYMENT") && order.totalOutstanding > 0
           ? "The hold is released automatically when the order is marked as paid."
           : "Release the hold on the order page before fulfilling these items.",
       ],

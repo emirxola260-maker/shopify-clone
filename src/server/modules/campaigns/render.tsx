@@ -74,9 +74,24 @@ export async function campaignStore(storeId: string): Promise<CampaignStore> {
   };
 }
 
-/** The `From:` a store's mail carries, the same rule dispatch() applies to every transactional email. */
+/**
+ * The `From:` a campaign carries — `EMAIL_FROM_MARKETING` when the merchant has one, else the
+ * transactional `EMAIL_FROM`.
+ *
+ * The two are worth separating because mailbox providers score a sending address on what it sends:
+ * bulk mail is opened less, reported more and unsubscribed from, and every one of those signals
+ * lands on whatever address sent it. Sharing one address means a campaign nobody wanted can push a
+ * store's order confirmations into spam, which is the one email a buyer is actually waiting for. One
+ * environment variable buys two reputations; `fromHeader()` in `notifications/index.tsx` stays on
+ * the transactional one, and this is the only caller of the marketing one.
+ *
+ * The store's name replaces the display name the same way transactional mail does, so the buyer sees
+ * the shop rather than the platform; an address with no display name is passed through as written.
+ */
 export function campaignFrom(storeName: string) {
-  return process.env.EMAIL_FROM?.includes("<") ? process.env.EMAIL_FROM.replace(/^[^<]*/, `${storeName.replace(/[<>"\r\n]/g, "")} `) : undefined;
+  const from = process.env.EMAIL_FROM_MARKETING?.trim() || process.env.EMAIL_FROM;
+  if (!from) return undefined;
+  return from.includes("<") ? from.replace(/^[^<]*/, `${storeName.replace(/[<>"\r\n]/g, "")} `) : from;
 }
 
 // ───────────── the featured block ─────────────

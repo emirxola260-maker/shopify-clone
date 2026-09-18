@@ -9,11 +9,14 @@ import {
   cancelInputSchema,
   cancelOrder,
   capturePayment,
+  holdFulfillmentOrder,
   markAsPaid,
+  releaseFulfillmentHold,
   updateOrderNote,
   updateOrderTags,
   updateTracking,
 } from "@/server/modules/orders/operations";
+import { MANUAL_FULFILLMENT_HOLD_REASONS } from "@/lib/commerce/order-status";
 import { fail, parseInput, type ActionResult } from "@/lib/action";
 import { TRACKING_URL_ERROR, isTrackingUrl } from "../_lib/carriers";
 import { orderAction } from "../_lib/order-action";
@@ -132,6 +135,36 @@ export async function addFulfillmentEventAction(handle: string, fulfillmentId: s
   return orderAction(async () => {
     const { store, session } = await requireStore(handle, { orders: ["write"] });
     return addFulfillmentEvent(store.id, id.data, parsed.data.status, parsed.data.notify, session.user.id);
+  });
+}
+
+/**
+ * Only the three reasons staff own (MANUAL_FULFILLMENT_HOLD_REASONS): the awaiting-payment and
+ * out-of-stock holds are written by the order writer, and the first is released by marking the
+ * order as paid rather than from this screen.
+ */
+const holdSchema = z.object({
+  reason: z.enum([...MANUAL_FULFILLMENT_HOLD_REASONS], { error: "Choose a reason for the hold" }),
+  notes: z.string().trim().max(500, "Notes can be at most 500 characters").default(""),
+});
+
+export async function holdFulfillmentOrderAction(handle: string, fulfillmentOrderId: string, raw: unknown): Promise<ActionResult<string>> {
+  const id = idSchema.safeParse(fulfillmentOrderId);
+  if (!id.success) return fail("Fulfillment not found");
+  const parsed = parseInput(holdSchema, raw);
+  if (!parsed.ok) return fail(Object.values(parsed.fieldErrors)[0]?.[0] ?? parsed.error, parsed.fieldErrors);
+  return orderAction(async () => {
+    const { store, session } = await requireStore(handle, { orders: ["write"] });
+    return holdFulfillmentOrder(store.id, id.data, parsed.data.reason, parsed.data.notes || null, session.user.id);
+  });
+}
+
+export async function releaseFulfillmentHoldAction(handle: string, holdId: string): Promise<ActionResult<string>> {
+  const id = idSchema.safeParse(holdId);
+  if (!id.success) return fail("Hold not found");
+  return orderAction(async () => {
+    const { store, session } = await requireStore(handle, { orders: ["write"] });
+    return releaseFulfillmentHold(store.id, id.data, session.user.id);
   });
 }
 

@@ -141,7 +141,15 @@ export function buildOrderView(
         locationName: fo.assignedLocation.name,
         deliveryMethod: fo.deliveryMethodType,
         deliveryMethodLabel: deliveryMethodLabel(fo.deliveryMethodType, fo.deliveryMethodName, order.shippingLines[0]?.title ?? null),
-        holds: fo.holds.map((h) => ({ reason: holdReasonLabel(h.reason), notes: h.reasonNotes })),
+        // The id travels with each hold: releasing one of several stacked holds names that one row.
+        //
+        // `releasedByPayment` says *the payment will clear this one*, which is narrower than "the
+        // payment path placed it": `markAsPaid` refuses an order with no outstanding balance, and so
+        // does the hold's own guard (orders/operations.ts), so once the balance reaches zero by some
+        // other route — an edit that took the priced line off — the only thing that can move the
+        // hold is a hand release. Deriving the flag from the reason alone hid the Release button on
+        // exactly the shipment that needed it and left it ON_HOLD for ever.
+        holds: fo.holds.map((h) => ({ id: h.id, reason: holdReasonLabel(h.reason), notes: h.reasonNotes, releasedByPayment: h.reason === "AWAITING_PAYMENT" && order.totalOutstanding > 0 })),
         fulfillAtLabel: fo.fulfillAt ? longDateLabel(fo.fulfillAt, tz) : null,
         itemCount: lines.reduce((s, l) => s + l.quantity, 0),
         lines,

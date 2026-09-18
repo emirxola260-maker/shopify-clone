@@ -34,6 +34,28 @@ export type LineView = {
   added: boolean;
 };
 
+/**
+ * One unreleased hold on a shipment, as the card shows it.
+ *
+ * A hold belongs to a fulfillment order, so a line that ships from two locations can have one
+ * shipment held and the other going out; each hold is released on its own and the shipment leaves
+ * "On hold" when the last of them goes.
+ */
+export type FulfillmentHoldView = {
+  /** FulfillmentHold id — what the Release button posts */
+  id: string;
+  /** "High risk of fraud" */
+  reason: string;
+  notes: string | null;
+  /**
+   * This one is the payment's to release: an awaiting-payment hold goes as soon as the order is
+   * marked as paid, so the card says so rather than offering a Release the service would refuse.
+   * The other hold the order writer places by itself — out of stock — has no such release, so staff
+   * do clear that one from here.
+   */
+  releasedByPayment: boolean;
+};
+
 export type FulfillmentOrderView = {
   id: string;
   status: "OPEN" | "IN_PROGRESS" | "SCHEDULED" | "ON_HOLD" | "INCOMPLETE";
@@ -41,7 +63,7 @@ export type FulfillmentOrderView = {
   deliveryMethod: DeliveryMethod;
   /** "Standard", "Pickup (In-store pickup)" … (same wording as the Fulfill items page) */
   deliveryMethodLabel: string;
-  holds: { reason: string; notes: string | null }[];
+  holds: FulfillmentHoldView[];
   fulfillAtLabel: string | null;
   itemCount: number;
   lines: LineView[];

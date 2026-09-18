@@ -1,7 +1,7 @@
 "use client";
 
 import { useLayoutEffect, useState } from "react";
-import { Pencil } from "lucide-react";
+import { MailWarning, Pencil } from "lucide-react";
 import { Card } from "@/components/admin/page";
 import { Field } from "@/components/admin/fields";
 import { Button } from "@/components/ui/button";
@@ -12,10 +12,29 @@ import { MarketingBadge } from "../../_lib/badges";
 import { selectClass } from "../../_lib/address-fields";
 import { useCustomerAction } from "../../_lib/use-customer-action";
 import { updateConsentAction } from "../actions";
+import { removeSuppressionAction } from "../suppression-actions";
 import type { MarketingView } from "./types";
 
+/**
+ * What the store's email provider said about this address, when it said never to use it again.
+ * `reasonLabel` is the suppression list's own sentence; `sinceLabel` is when it started.
+ */
+export type SuppressionView = { reasonLabel: string; sinceLabel: string };
+
 /** Email marketing consent: status, opt-in level and when it last changed, with an edit dialog. */
-export function MarketingCard({ handle, customerId, marketing, canWrite }: { handle: string; customerId: string; marketing: MarketingView; canWrite: boolean }) {
+export function MarketingCard({
+  handle,
+  customerId,
+  marketing,
+  suppression,
+  canWrite,
+}: {
+  handle: string;
+  customerId: string;
+  marketing: MarketingView;
+  suppression: SuppressionView | null;
+  canWrite: boolean;
+}) {
   const [open, setOpen] = useState(false);
   useLayoutEffect(() => () => setOpen(false), []);
   const showLevel = marketing.state === "SUBSCRIBED" || marketing.state === "PENDING";
@@ -44,10 +63,44 @@ export function MarketingCard({ handle, customerId, marketing, canWrite }: { han
             <p className="text-[var(--p-text-subdued)]">This customer&rsquo;s personal data was redacted. No marketing email can reach them; mail about an order still goes to that order&rsquo;s own address.</p>
           )}
           <p className="text-xs text-[var(--p-text-subdued)]">{marketing.updatedLabel ? `Consent updated ${marketing.updatedLabel}` : "Consent never recorded"}</p>
+          {suppression && <SuppressionNotice handle={handle} customerId={customerId} suppression={suppression} canWrite={canWrite} />}
         </div>
       </Card>
       {open && <ConsentDialog handle={handle} customerId={customerId} marketing={marketing} onClose={() => setOpen(false)} />}
     </>
+  );
+}
+
+/**
+ * The address is on the store's suppression list, so nothing — a campaign or an order confirmation —
+ * will reach it until somebody says otherwise.
+ *
+ * It belongs on this card rather than on the delivery log for two reasons. A merchant who notices
+ * that a customer stopped receiving email looks at the customer, next to the other answer to "may we
+ * email this person"; and the delivery log is a rolling window that the retention sweep prunes, so
+ * the bounce that caused a months-old suppression is no longer in it while the suppression itself
+ * still stops every send.
+ */
+function SuppressionNotice({ handle, customerId, suppression, canWrite }: { handle: string; customerId: string; suppression: SuppressionView; canWrite: boolean }) {
+  const { pending, run } = useCustomerAction();
+  const allowAgain = () =>
+    run(() => removeSuppressionAction(handle, customerId), {
+      success: (res) => (res.removed ? "Email to this customer was allowed again" : "This address was not on the suppression list"),
+    });
+  return (
+    <div className="mt-2 space-y-1.5 rounded-lg border border-[var(--p-critical)]/40 bg-[var(--p-critical-bg)] px-3 py-2 text-[#8e1f0b]" data-testid="customer-email-suppressed">
+      <p className="flex items-center gap-1.5 font-medium">
+        <MailWarning className="size-3.5 shrink-0" aria-hidden />
+        No email is being sent to this address
+      </p>
+      <p>{suppression.reasonLabel}.</p>
+      <p className="text-xs">Stopped {suppression.sinceLabel}</p>
+      {canWrite && (
+        <Button type="button" variant="outline" size="sm" disabled={pending} onClick={allowAgain}>
+          {pending ? "Allowing…" : "Allow email again"}
+        </Button>
+      )}
+    </div>
   );
 }
 

@@ -6,6 +6,7 @@ import { sendEmail } from "@/server/email";
 import { enqueue, type JobRow } from "@/server/jobs";
 import { claimAndEnqueue } from "@/server/jobs/scan";
 import { UserError } from "@/lib/action";
+import { emailSuppression, suppressionReasonText } from "@/server/modules/notifications/suppression";
 import { nextAudienceBatch } from "./audience";
 import { assertSendable } from "./sendable";
 import { buildCampaignEmail, campaignFrom, campaignStore, campaignBlockView, type CampaignStore } from "./render";
@@ -37,7 +38,9 @@ import { buildCampaignEmail, campaignFrom, campaignStore, campaignBlockView, typ
  *     recoverStale()'s ten minutes: a run that reaches it stops, writes down what it did and lets
  *     the next job take the remainder, so no batch is still sending when the queue gives up on it.
  *  4. **Consent is re-read immediately before each send.** A customer who unsubscribed after being
- *     materialized comes out SKIPPED with the reason, never SENT.
+ *     materialized comes out SKIPPED with the reason, never SENT. The suppression list
+ *     (`notifications/suppression.ts`) is read in the same breath and for the same reason: an
+ *     address that bounced or complained has withdrawn its consent in the only way a mailbox can.
  *  5. **Cancel lands within one email.** The campaign's status is re-read between recipients; an
  *     email already handed to the transport cannot be recalled, and the screen says so.
  *  6. **A campaign that cannot possibly finish ends terminally.** A broken segment, or a batch that
@@ -209,6 +212,15 @@ async function sendPending(store: CampaignStore, campaign: CampaignRow, deadline
     }
     if (!customer.email) {
       await settle(delivery.id, { status: "SKIPPED", error: "The customer has no email address" });
+      continue;
+    }
+    // Rule 4 again, for the other thing that can happen between materializing and sending: the
+    // address bounced or reported an earlier email as spam. Bulk mail is where a suppression matters
+    // most — it is what turns one dead address into a weekly hit on the reputation that order
+    // confirmations share — so it is read here, per recipient, rather than filtered once per batch.
+    const suppression = await emailSuppression(store.id, customer.email);
+    if (suppression) {
+      await settle(delivery.id, { status: "SKIPPED", error: suppressionReasonText(suppression.reason) });
       continue;
     }
 

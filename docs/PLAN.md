@@ -155,6 +155,7 @@ Markets (multi-currency pricing per market, country routing), Admin API + Storef
 
 ### Phase 6 — Hardening tail
 Not new surface area: the gaps between what the app claims and what it does, found by building it for production and reading the whole tree against that build. Four kinds of work — the deployment itself (env validation that fails loudly, security headers, an error boundary, a health route, robots and sitemap), data lifetime (retention sweeps, cart cleanup, a real deletion path for a person's data), money and delivery correctness (gift cards held rather than charged last, chargebacks recorded, multi-location stock, campaigns that cannot mail a list twice, bounced addresses suppressed), and the features an admin screen already advertises but never sends (shipping notifications, fulfillment holds, best-selling sort, rest-of-world free shipping). Every item is provable against the local database or a unit test; each is small enough to build and verify on its own, and 24 of them run in five parallel groups after one schema pass.
+**Built:** all 24, in five groups — the front door (env boot check, security headers, robots and sitemap, best-selling sort, accounts-required enforced server-side), data lifetime (error boundaries and a global 404, retention sweeps and cart cleanup, gift card holds, one consent write path, metafields deleted with their owner), money and people (disputes recorded and Stripe events reprocessed, customer redaction, stock split across locations, campaign resume, a verify-email page), what the admin already advertised (six notifications that never sent, `/api/health` and a Jobs screen, rest-of-world free shipping, app attribution in the activity log, order-edit resume), and the tail (fulfillment holds, bounce suppression through a signed Resend webhook, a media-URL repair script, and these documents). Appendix U records each one, its decisions and its limits. **Deferred:** a counter-reconciliation job, fulfillment scheduling and re-routing, signed direct-to-bucket uploads, three-valued `accountsEnabled` at checkout, dropping the two reserved `JobType` values, and the webhook DNS-rebinding window — each with its reason in Appendix U's closing list, and none of them blocking anything.
 **Done when:** `pnpm build` completes with no error on a tree where a missing `ROOT_DOMAIN` under `NODE_ENV=production` refuses to boot rather than serving a dead site; the wave's tests pass — `pnpm typecheck`, `pnpm test` (the suite's one `it.fails` in `tests/unit/commerce/pricing.test.ts` now passing, plus the new retention, consent, notifications, sitemap, gift-card-hold, dispute and email-webhook cases) and the Playwright specs each item touched; and a store left running for a simulated year does not grow its analytics, job and delivery tables without bound.
 
 ## Phase 0 in detail
@@ -1924,17 +1925,17 @@ Per line: exclusive `tax = round(P × r)`, `charged = P + tax`; inclusive `tax =
 
 ## Appendix I — Left out on purpose, risks, unverified points
 
-Left out (each is additive later): multi-currency presentment / price lists (the hardest retrofit: it doubles every money column; `presentmentCurrencyCode` + `presentmentExchangeRate` on Order keep display conversion possible — *display* presentment per market was built in Phase 5, see Appendix O; price lists and charging in another currency are what is still out. The column is a `Decimal(18,6)`, not the `presentmentExchangeRateMicros Int` this line and the A.6 draft first named), ~~order editing (the original/current column pairs already follow Shopify's shape)~~ — built in Phase 5, see Appendix Q, ~~returns objects (refund `RETURN` restock covers stock and money)~~ — built in Phase 5, see Appendix P, fulfillment services and carrier-calculated rates, publications/sales channels, translations, saved searches, Shopify Functions, apps, risk analysis, payouts/disputes, POS, B2B, selling plans, duties, tipping, bundles, unit prices, compounded taxes, local-delivery radius.
+Left out (each is additive later): multi-currency presentment / price lists (the hardest retrofit: it doubles every money column; `presentmentCurrencyCode` + `presentmentExchangeRate` on Order keep display conversion possible — *display* presentment per market was built in Phase 5, see Appendix O; price lists and charging in another currency are what is still out. The column is a `Decimal(18,6)`, not the `presentmentExchangeRateMicros Int` this line and the A.6 draft first named), ~~order editing (the original/current column pairs already follow Shopify's shape)~~ — built in Phase 5, see Appendix Q, ~~returns objects (refund `RETURN` restock covers stock and money)~~ — built in Phase 5, see Appendix P, fulfillment services and carrier-calculated rates, publications/sales channels, translations, saved searches, Shopify Functions, apps, risk analysis, ~~payouts/disputes~~ — disputes are recorded from Phase 6, see Appendix U; payouts and Radar stay out on purpose, because `getStripe()` builds one client from a single platform-wide `STRIPE_SECRET_KEY` (no Stripe Connect), so a per-store Payouts page would show every store the same numbers — POS, B2B, selling plans, duties, tipping, bundles, unit prices, compounded taxes, local-delivery radius.
 
 Risks to manage from day one:
-- Polymorphic `Metafield.ownerType/ownerId` and `Event.subjectType/subjectId` have no FK; orphan cleanup is a job.
+- Polymorphic `Metafield.ownerType/ownerId` and `Event.subjectType/subjectId` have no FK; ~~orphan cleanup is a job~~ — settled in Phase 6 (Appendix U) the other way round: deleting an owner removes its metafields **in the same transaction**, which is the contract `prisma/schema.prisma` already stated, and `JobType.METAFIELD_CLEANUP` stays a reserved enum value with no producer and no handler. `Event` is deliberately not swept at all: it is the merchant-visible timeline, and it outlives its subject on purpose.
 - Denormalized aggregates (`Order.total*`, `Customer.numberOfOrders/amountSpent`, `Discount.usageCount`, `Collection.productsCount`, `LineItem.fulfilledQuantity`) are written in the same transaction as their sources; a `reconcile` job recomputes from source.
 - Partial unique indexes and CHECK constraints live in hand-written migration SQL (Prisma's schema language cannot express them).
 - Global uniques on purpose: `Domain.host`, `StripeWebhookEvent.id`, `Job.uniqueKey`.
 - `Cart` doubles as checkout: `orderId` and `stripePaymentIntentId` stay unique; `MERGED` status exists for cart merging.
 - `InventoryLevel` stores quantity columns; every write goes through `moveInventory()` which also writes the ledger.
 - Order numbers serialize on the Store row lock (fine at personal scale, gapless).
-- `StorefrontEvent` grows unbounded; partition by month before tens of millions of rows.
+- ~~`StorefrontEvent` grows unbounded~~ — capped at 400 days by the Phase 6 retention sweep (Appendix U); partition by month before tens of millions of rows inside that window.
 - Weights stored in grams plus the merchant's display unit.
 - `ProductVariant.optionValuesKey` is recomputed only inside the variant service.
 
@@ -1964,11 +1965,11 @@ Recorded after the Phase 2 engine audit (2026-09-14) so later phases know what i
 - An admin card refund whose Stripe call got no answer stays PENDING (never FAILED) until the refund.* webhook reports it; only a definite Stripe rejection marks it failed. Refunds carry an idempotency key from the form, so a repeated submission re-sends the same call instead of refunding twice.
 
 **Known gaps (tracked, not yet built)**
-- A DENY line that only several locations can cover together is reported out of stock: routing places a whole line at one location (`it.fails` KNOWN GAP test in tests/unit/commerce/pricing.test.ts). Fix together with reservations by splitting a line's quantity across locations.
-- Rest-of-world free shipping (`includeRestOfWorld`) needs a Discount column, the mapping in checkout/context.ts and the rest-of-world zone match exposed by shipping/pricing.
+- ~~A DENY line that only several locations can cover together is reported out of stock: routing places a whole line at one location (`it.fails` KNOWN GAP test in tests/unit/commerce/pricing.test.ts). Fix together with reservations by splitting a line's quantity across locations.~~ — built in Phase 6, see Appendix U: routing splits a line across locations, that test is an ordinary passing one, and the suite has no expected failures left.
+- ~~Rest-of-world free shipping (`includeRestOfWorld`) needs a Discount column, the mapping in checkout/context.ts and the rest-of-world zone match exposed by shipping/pricing.~~ — built in Phase 6, see Appendix U; the A.11 column at the top of this file and the rule in Appendix F are both implemented as written.
 - Customer-specific discounts need the checkout to know the customer (customer accounts, Phase 3); a guest whose email belongs to an eligible customer gets "Log in to use this code".
 - Outbound webhooks: built in Phase 5 for orders, refunds, fulfillments, products, collections, customers and inventory levels (Appendix M). Checkout and cart topics are in the enum but still not emitted.
-- Also later: manual fulfillment holds and release, scheduled fulfillment (fulfillAt + "fulfill now"), moving a fulfillment order to another location, recording a partial manual payment, draft-order `reserveInventoryUntil`, VARIANTS_IN/OUT_OF_STOCK events, BEST_SELLING_RECOMPUTE, a STRIPE_EVENT_REPROCESS job for FAILED webhook rows (Stripe retries them for 3 days today), and a reconcile job for incremented counters.
+- Also later: ~~manual fulfillment holds and release~~ — built in Phase 6, see Appendix U — scheduled fulfillment (fulfillAt + "fulfill now"), moving a fulfillment order to another location, recording a partial manual payment, draft-order `reserveInventoryUntil`, VARIANTS_IN/OUT_OF_STOCK events, ~~BEST_SELLING_RECOMPUTE~~ — best-selling is a real sort from Phase 6, computed inside a cached read that each sale invalidates, so the enum value stays reserved with no handler **by design** (as does METAFIELD_CLEANUP) — ~~a STRIPE_EVENT_REPROCESS job for FAILED webhook rows (Stripe retries them for 3 days today)~~ — built in Phase 6: the value now has a producer (the `stripeEvents` maintenance pass) and a handler — and a reconcile job for incremented counters, which Phase 6 looked at and deferred with a reason (Appendix U).
 - Live Stripe verification (test card 4242, refunds visible in the Stripe dashboard) needs Stripe test keys in .env.local; the card path is covered by integration tests with a simulated Stripe client and real webhook signatures.
 
 ## Appendix K — Phase 3 as built: gift cards
@@ -1976,7 +1977,7 @@ Recorded after the Phase 2 engine audit (2026-09-14) so later phases know what i
 - Codes are 16 characters from an alphabet without look-alikes. The database keeps the sha256 of the normalized code (lookups), the last four characters (admin display) and an AES-256-GCM copy keyed from `GIFT_CARD_SECRET` (falls back to `BETTER_AUTH_SECRET`) so a card can be re-sent to its recipient; the admin never shows the full code after issuing. Rotating the secret makes stored codes unreadable (the cards still work, they just can't be re-sent).
 - Checkout has one "Discount code or gift card" field: a discount code wins when one matches, otherwise a gift card of the store is looked up. Up to 5 cards per checkout, used in the order they were applied.
 - Gift cards pay after discounts, shipping and taxes: they lower the amount due, not the order total. The card PaymentIntent is for total − gift cards; when cards cover everything the buyer completes with "Paid by gift card" (no PaymentIntent). The snapshot (and so `paymentKey`) includes each card's share, so a balance that changed after the page priced it refuses "Complete order" with "Your order changed".
-- Gift cards are debited only when the order is placed (inside the placing transaction, each card under a row lock; one SALE `gift_card` transaction per card). Manual/free path: a card that can no longer cover its share stops the order before anything is charged. Card path: the card payment already went through, so the order is kept, the shortfall stays owed (partially paid) and a critical timeline alert explains it. Known gap: Shopify charges gift cards before the card; here a card emptied by a concurrent checkout during the few seconds of a card payment leaves an outstanding balance for the merchant to collect.
+- Gift cards are debited only when the order is placed (inside the placing transaction, each card under a row lock; one SALE `gift_card` transaction per card). Manual/free path: a card that can no longer cover its share stops the order before anything is charged. Card path: the card payment already went through, so the order is kept, the shortfall stays owed (partially paid) and a critical timeline alert explains it. ~~Known gap: Shopify charges gift cards before the card; here a card emptied by a concurrent checkout during the few seconds of a card payment leaves an outstanding balance for the merchant to collect.~~ — closed in Phase 6, see Appendix U: a gift card applied to a card checkout is **held** (debited) when the PaymentIntent is created, on the same 30-minute clock as the stock reservation, and the order stamps that same DEBIT rather than debiting again. The manual, free, draft-order and admin paths take no hold and still spend the card at placement exactly as described here.
 - Gift cards can't buy gift cards: gift card lines are excluded from what cards may pay (and from discounts and taxes, as before).
 - Refunds go back onto the gift card first (refund engine order), crediting the card in the same transaction with a CREDIT ledger row linked to the refund.
 - Buying a gift card product: each order line has `isGiftCard`; once the order is fully paid, `recomputeOrder` enqueues GIFT_CARD_ISSUE (unique per order). The job issues one card per remaining unit that has no card yet (order row lock, idempotent), links it to the order, line item and customer, emails it (GIFT_CARD_CREATED) and fulfills the gift card lines. Recipient delivery (send to someone else on a date) is not built yet.
@@ -1984,7 +1985,7 @@ Recorded after the Phase 2 engine audit (2026-09-14) so later phases know what i
 
 **Customer accounts and staff (Phase 3 as built)**
 - Customers log in on the store's own host with an emailed 6-digit code (Better Auth email OTP). The code endpoints refuse the platform host; the session cookie is host-only, so a login never reaches another store or the admin. A session only counts for the store whose host it arrived on, and only while the customer's email still equals the session user's verified email (staff changing the email disconnects the account).
-- Settings › Customer accounts (also in Settings › Checkout): Don't use accounts (no Account links on the store, no login at checkout), optional, or required (checkout sends guests to the code login and back). Checkout follows the login: the cart gets the customer (their email is then fixed, their default address fills an empty shipping address, customer-only discount codes apply) and loses it again on logout. Known gap: "required" is enforced by the checkout page; the checkout service itself does not re-check it yet.
+- Settings › Customer accounts (also in Settings › Checkout): Don't use accounts (no Account links on the store, no login at checkout), optional, or required (checkout sends guests to the code login and back). Checkout follows the login: the cart gets the customer (their email is then fixed, their default address fills an empty shipping address, customer-only discount codes apply) and loses it again on logout. ~~Known gap: "required" is enforced by the checkout page; the checkout service itself does not re-check it yet.~~ — closed in Phase 6, see Appendix U: `assertReadyToPay` refuses a cart with no linked customer on a REQUIRED store, and the storefront logout now unlinks the cart, which is what makes the guard hold against a surviving cart cookie.
 - Staff: invitations, built-in roles (owner, admin, staff, limited) and custom roles (Better Auth dynamic access control) with rules on top (at least one owner; only owners grant owner; nobody grants more than they hold). Better Auth's /organization/* endpoints are refused over HTTP: store and staff changes only go through the app's server actions, which enforce those rules.
 - Platform: password reset by email link (/forgot-password → /reset-password); ?next redirects only accept same-site paths. People who first became customers through a code login have no password: they set one through the reset link.
 - E2E layout: specs named settings-*.spec.ts run after the buying suites (project chrome-settings); exclusive-*.spec.ts run last and alone (project chrome-exclusive), for settings that would stop other suites while on.
@@ -2083,7 +2084,7 @@ anything else is `404 unknown_api_version`.
 - `GET /inventory-levels` looks its `locationId` up store-scoped and answers 404 for anything else. `listInventoryRows` scopes variants by store but filters levels with `where: { locationId }` alone, so a foreign or bogus id would otherwise have answered 200 with every tracked variant at `available: 0` — "your stock is zero everywhere" rather than "no such location". No cross-tenant row was ever returned; this is the contract, not a leak.
 - The failed-auth window keys on the address the *platform* reports (`x-real-ip`), falling back to the **last** `X-Forwarded-For` entry rather than the first. A proxy that appends to that header leaves the caller in control of every hop but the last, so keying on the first entry would have handed a token-hunter a fresh 60-per-minute window per request. Behind no proxy at all there is nothing trustworthy to read and every anonymous caller shares one window.
 - Storefront tokens are hashed and shown once, as above.
-- **API writes are attributed to the person who created the token.** The route passes `token.createdByUserId` as the `userId` the services take, so the activity log names a person rather than bucketing the write as "system" alongside checkout and jobs. The groundwork's convention — `Event.attributeToApp` + `appTitle` for non-human writers — is the right answer and is **not done here**: it needs the actor argument of the shared product, collection, customer and order services widened from `userId: string | null` to an actor union, which is a change to files this area does not own. Follow-up: widen that argument, then set `attributeToApp: true` and `appTitle: "<token name> (Admin API)"` on the API path, and show the token in the activity log row.
+- ~~**API writes are attributed to the person who created the token.** The route passes `token.createdByUserId` as the `userId` the services take, so the activity log names a person rather than bucketing the write as "system" alongside checkout and jobs. The groundwork's convention — `Event.attributeToApp` + `appTitle` for non-human writers — is the right answer and is **not done here**: it needs the actor argument of the shared product, collection, customer and order services widened from `userId: string | null` to an actor union, which is a change to files this area does not own. Follow-up: widen that argument, then set `attributeToApp: true` and `appTitle: "<token name> (Admin API)"` on the API path, and show the token in the activity log row.~~ — done in Phase 6, see Appendix U, exactly as the follow-up described. **An Admin API write is now recorded as an app**: `Event.userId` null, `attributeToUser` false, `attributeToApp` true, `appTitle` `"<token name> (Admin API)"`, and the activity log renders it with an "App" tag and can filter by it. `ApiActor.userId` still carries `AccessToken.createdByUserId` — it is what the token screens show. Staff attribution is unchanged and webhook payloads are unaffected.
 - Market-aware pricing is not here either. The Storefront API returns base prices straight from the cached storefront queries; per the reconciliation, markets owns adding a market pass to these serializers and to `/api/storefront/search` when it lands, because `/api` is outside `src/proxy.ts` and must resolve a market explicitly rather than inheriting one.
 
 **Out of scope in v1**
@@ -2672,11 +2673,14 @@ APIs, and order editing in the Admin API — when that grows write endpoints, `e
   `closedAt`) and creates a new fulfillment order, which moves it back out of the Closed tab.
 - Two rows for the same variant after an increase will look like a bug to anyone comparing with
   Shopify's merged line. The "Added by an edit" marker is the mitigation.
-- An attempt that dies between the transactions leaves the added items on the order with the edit
+- ~~An attempt that dies between the transactions leaves the added items on the order with the edit
   unapplied and nothing on the timeline. Saving again from the same screen finishes it, because the
   screen still holds the id — but a merchant who navigates away first has no way back to that edit,
   and their next one adds the items again. A "resume this edit" affordance on the order page is the
-  missing piece; the added lines are at least visible there in the meantime.
+  missing piece; the added lines are at least visible there in the meantime.~~ — built in Phase 6,
+  see Appendix U: the order page carries an "Unfinished edit" banner describing the order as it
+  stands, and `?edit=<id>` on the edit screen adopts that edit so saving writes only the half that
+  is missing.
 - Analytics are not pinned by a test after an edit. Added lines carry `originalTotal`,
   `totalDiscount: 0` and their own `TaxLine` rows with `orderId`, so the SQL and `orderSumsOf` agree
   by construction — but that is reasoning, not coverage.
@@ -3119,17 +3123,23 @@ not about an order, so there is no order timeline to write to.
 
 ### Known gaps, said out loud
 
-- **The submission event shows as a System event.** It is written with `attributeToApp: true` and
+- ~~**The submission event shows as a System event.** It is written with `attributeToApp: true` and
   `appTitle: "Online Store"`, which is where the schema keeps "an app did this" — but
   `listActivity()` selects only `userId` and maps a null one to the system bucket, so the activity
   log says "System" until that query and its row renderer learn the two columns. `activity.ts` is not
-  this area's file; the data is right and the label is pending.
+  this area's file; the data is right and the label is pending.~~ — closed in Phase 6, see Appendix
+  U: `listActivity()` selects both columns, the column is headed "Made by", and the row prints
+  "Online Store" with an "App" tag.
 - **One email per stored review.** A burst of spam that gets past the limiter is a burst of email.
   Settings › Notifications can turn `STAFF_NEW_REVIEW` off, and that is the only control; digesting
   and throttling are not built.
-- **`Review.email` is personal data with no retention rule.** It is stored in full, shown only in the
+- ~~**`Review.email` is personal data with no retention rule.** It is stored in full, shown only in the
   admin, and deleting the review is the only way to remove it. Deleting a customer sets
-  `Review.customerId` to null and leaves the row, with its email, in place.
+  `Review.customerId` to null and leaves the row, with its email, in place.~~ — closed in Phase 6,
+  see Appendix U: `redactCustomer()` nulls `Review.email` and renames the author to "Deleted
+  customer", matching on `customerId` **or** `lower(email)` in raw SQL so a review left while signed
+  out — the row the SET NULL foreign key cannot reach — is covered too. The rating, title and body
+  are kept. `Review.email` is nullable from this wave's groundwork.
 - **A customer cannot revise their own review.** One per product is enforced in the database; the
   escape is staff deleting the old row. Editing your own review, and a "my reviews" area, are not
   built.
@@ -3480,19 +3490,23 @@ because the convention is explicit enough that silence would look like an oversi
 
 ### Known gaps, in the words of what they are
 
-- **Checkout does not write consent the way the other three surfaces do.** The admin's consent
+- ~~**Checkout does not write consent the way the other three surfaces do.** The admin's consent
   control, the customer's account page and this unsubscribe page all go through
   `updateMarketingConsent()` and all appear on the customer's timeline. Checkout still writes
   `emailMarketingState: "SUBSCRIBED"` inline in `findOrCreateCustomer` (`orders/core.ts`) with no
   Event and no `customers/update`. Out of this area's scope by the wave's reconcile decision; the fix
-  is a single call site, and the sentence "all four agree" is not yet true.
-- **`updateCustomerProfile()` was not refactored onto the shared helper.** The design asked for it;
+  is a single call site, and the sentence "all four agree" is not yet true.~~ — closed in Phase 6,
+  see Appendix U. All four surfaces now go through `src/server/modules/customers/consent.ts`, which
+  runs inside the caller's transaction, writes the timeline entry and queues `customers/update`.
+- ~~**`updateCustomerProfile()` was not refactored onto the shared helper.** The design asked for it;
   as written it deadlocks, because the profile write already holds the customer row inside its own
   `db.$transaction` while `updateMarketingConsent` opens a second one and takes `SELECT … FOR UPDATE`
   on the same row. Doing it properly means either splitting the profile save into two transactions
   (costing it its atomicity) or giving `updateMarketingConsent` an optional `tx`. Deferred, on
   purpose, rather than attempted at the end of a wave. The account page therefore still writes the
-  Event without the webhook.
+  Event without the webhook.~~ — closed in Phase 6 by the same module, which takes the caller's `tx`
+  rather than opening one of its own: the deadlock the paragraph describes is what forced that
+  signature. The account page now queues `customers/update` as well as writing the Event.
 - **The test-send budget is doubled.** The campaign test send counts `CampaignDelivery` rows with
   `test = true`; the notification editor counts `NotificationDelivery` rows by subject prefix. Same
   limit (`TEST_SENDS_PER_MINUTE`, 3 a minute per address), two counters, so a merchant switching
@@ -3510,13 +3524,17 @@ because the convention is explicit enough that silence would look like an oversi
   row saying SENT for a customer who received nothing, and no retry will notice. It is the price of
   never duplicating a whole in-flight batch, and it costs one recipient in a window measured in
   milliseconds rather than the batch of twenty a stale-recovery used to re-mail.
-- **A campaign abandoned after partial delivery cannot be resumed.** `canSendCampaign` allows DRAFT
+- ~~**A campaign abandoned after partial delivery cannot be resumed.** `canSendCampaign` allows DRAFT
   and SCHEDULED only, so a campaign that lands CANCELLED halfway — a segment deleted mid-send, or a
   batch that burned the job's last attempt — has no way forward but a new campaign, whose delivery
   rows live under a different `campaignId`, so the `@@unique([campaignId, customerId])` does not help
   and everyone already reached gets a second copy. `canDeleteCampaign` also allows CANCELLED, so the
   delivery log — the only record of who was mailed — can be deleted with it. A resume would be a
-  status transition plus reusing the same campaign row; it is not a schema change, just not built.
+  status transition plus reusing the same campaign row; it is not a schema change, just not built.~~
+  — built in Phase 6, see Appendix U, and exactly as this paragraph predicted: a status transition
+  reusing the same campaign row, no schema change. `canDeleteCampaign(status, resumable)` now refuses
+  a CANCELLED campaign that could still be resumed, so the delivery log cannot be deleted out from
+  under a resume.
 - **Campaigns widen what `customers:write` can read.** The block picker's two searches are
   campaign-owned and gated on `customers:write` (the picker's own actions want `discounts:write` and
   `products:read`, which a campaigns member has no reason to hold), and they return every product and
@@ -3801,3 +3819,820 @@ Standing rules for the wave, in the shape Phase 5b left them:
 - **A new test file is named for the item, not for the area**, whenever the natural home is a suite another item in the same group owns — hence `consent`, `free-shipping`, `notifications`, `sitemap`, `retention`, `best-selling`, `email-webhook` and `uploads` as their own integration files. `checkout.test.ts` is held by `customer-accounts-required` in group 1 and `deny-multi-location-split` in group 3 and by nobody else.
 - **Docs are the closing item's alone.** No code item touches `README.md`, `docs/DEPLOY.md`, `docs/PLAN.md` or `.env.example` — including striking its own known-gap line, which the docs item does on its behalf. The forcing function is that item's `env-documented` test, which fails until every variable this wave introduces (`PLATFORM_SIGNUP_MODE`, `RESEND_WEBHOOK_SECRET`, `EMAIL_FROM_MARKETING`, and the already-undocumented `GIFT_CARD_SECRET`) is in `.env.example`.
 - **Three soft dependencies are invisible to the grouping** and need a word between builders rather than a file lock: `robots-and-sitemap` imports `classifyHost` from `src/lib/hosts.ts`, which `platform-hardening` changes in the same group; `error-boundaries-and-404` would like to hang `onRequestError` off the `src/instrumentation.ts` that `platform-hardening` creates, and does not own that file, so it asks; and the docs item's env test depends on all four variables above existing first.
+
+## Appendix U — Phase 6 as built: hardening tail
+
+All 24 work items shipped, in the five groups the section above lays out. This appendix records what
+each one actually does, the decisions that are not obvious from the code, and — at the end — what the
+wave knowingly left open. Nothing here is a feature the roadmap promised and skipped; every item was
+something the app already claimed, in a screen or a comment or a doc, and did not do.
+
+Six new environment variables and meanings came out of the wave: `RESEND_WEBHOOK_SECRET`,
+`EMAIL_FROM_MARKETING`, `AUTH_RATE_LIMIT`, `ALLOW_PRODUCTION_SEED`, the already-undocumented
+`GIFT_CARD_SECRET`, and a changed meaning for `PLATFORM_SIGNUP_MODE`. All six are in `.env.example`
+and `docs/DEPLOY.md`, and `tests/unit/docs.test.ts` fails when a file under `src/` reads a literal
+`process.env.NAME` that `.env.example` does not declare. Two blind spots are worth stating rather
+than discovering: a dynamic read (`process.env[name]`, which is how `src/server/modules/webhooks/url.ts`
+reads `WEBHOOK_ALLOW_HTTP` and `WEBHOOK_ALLOW_PRIVATE_HOSTS`) is invisible to the scan, and so is
+anything outside `src/` — `prisma/`, `scripts/` and the config files. `.env.example` is the file the
+scan compares against; a variable documented only in `docs/DEPLOY.md`'s table (the `VERCEL_*` ones,
+`PLATFORM_IP`) has to be excused by the allowlist there, with its reason written next to it.
+
+### Group 1 — the front door
+
+**`platform-hardening`.** `checkEnv()` (`src/lib/env.ts`) is pure: it takes the environment as an
+argument and returns `{ fatal, warnings }`, so `src/instrumentation.ts` decides what to do with it and
+a test can ask about a production environment without becoming one. Under `NODE_ENV=production` four
+values are fatal and the server refuses to start — `DATABASE_URL`, `BETTER_AUTH_SECRET`,
+`BETTER_AUTH_URL`, `ROOT_DOMAIN` — and the rest are warnings that name the fallback and its cost:
+`CRON_SECRET`, `RESEND_WEBHOOK_SECRET`, the three secrets that derive from `BETTER_AUTH_SECRET`, and
+the s3 driver without `S3_BUCKET` or `S3_PUBLIC_URL`. **Timing, corrected against an earlier
+assumption:** this Next does *not* run the instrumentation hook during `next build`
+(`registerInstrumentation` returns early on `NEXT_PHASE=phase-production-build`), so a build reports
+nothing and a misconfigured deployment fails when its server boots. The hook is log-only under the
+test runner.
+
+`ROOT_DOMAIN` is now required in production for a specific reason worth keeping: without it
+`classifyHost()` made every host look like an unknown store's custom domain, so the whole platform —
+`/login` included — rendered "this store is currently unavailable", with nothing in any log. Outside
+production the fallback moved from `localhost:3000` to `localhost:3210`, which is what everything
+else has used since Phase 0.
+
+`PLATFORM_SIGNUP_MODE=invite` is now enforced **server-side**: `POST /api/auth/sign-up/email` answers
+403 unless a pending, unexpired `Invitation` exists for that address. The match is a case fold and
+nothing more — `lower("email") = lower($1)` in raw SQL, deliberately not Prisma's
+`mode: "insensitive"`, which compiles to ILIKE and would make `_` and `%` in the caller's own address
+into wildcards. **Do not reintroduce `mode: "insensitive"` on an authorization decision anywhere in
+this codebase**; it is a pattern match, not an equality test. Staff invitations are unaffected (the
+accept-invitation page signs up through the same endpoint and the invitation is what lets it
+through), and storefront customers use email OTP.
+
+Rate limiting grew two users of the existing `ApiRateWindow` table. Better Auth's own limiter now
+stores its windows there under an `auth:` prefix, keyed on `auth:{ip}|w{window}m{max}` — the *address*
+and the matched *rule*, deliberately not Better Auth's own `{ip}|{path}`: its limiter runs in
+`onRequest`, before the router matches, so the path in its key is the caller's text and 404s mint
+keys too. Storing it verbatim made every made-up path a new durable row with a fresh budget, which is
+both a write amplifier for an unauthenticated flood and a way to buy unlimited sign-in attempts by
+varying the path. The consequence: `/sign-in` and `/sign-up` share one 3-per-10s window per address,
+stricter than Better Auth's default and never looser. `AUTH_RATE_LIMIT=1` turns the limiter on outside
+production — it must stay off on the dev server, because Better Auth resolves every caller to
+127.0.0.1 in development and the e2e suite signs in dozens of times a minute. The storefront beacon
+(`POST /api/events`) is capped at `EVENTS_LIMIT_PER_MINUTE = 600` per store per anonymous key; each
+request carries up to 20 events, so it caps rows rather than page views, and a refused beacon is still
+204 with no body so the browser never retries. Auth also now reads `x-real-ip` first and
+`X-Forwarded-For` second for the address a window belongs to. Both prefixes are swept by the existing
+`sweepRateWindows()` pass: no new model, no new maintenance pass.
+
+`prisma/seed.ts` refuses to run when `NODE_ENV=production` or when the host of `DIRECT_URL` (else
+`DATABASE_URL`) is not local, and prints the host it refused; `ALLOW_PRODUCTION_SEED=1` overrides. It
+exists because the seed writes `owner@example.com / password123` with role `admin` — the one role that
+may create stores even in invite mode.
+
+Deliberately unchanged: `stores/new/create-store-form.tsx` is the one place outside `src/lib/hosts.ts`
+that resolves a root domain, and it stays that way. It is a client component, so it can only read
+`NEXT_PUBLIC_ROOT_DOMAIN`, while `hosts.ts` prefers the server-only `ROOT_DOMAIN` — importing the
+helper there would render one value during SSR and another in the browser whenever the two differ,
+which is a hydration mismatch rather than a fix.
+
+**`security-headers`.** `next.config.ts` alone. Every response carries `X-Content-Type-Options:
+nosniff`, `Referrer-Policy: strict-origin-when-cross-origin`, `Permissions-Policy: camera=(),
+microphone=(), geolocation=(), browsing-topics=()` and an enforced `Content-Security-Policy:
+frame-ancestors 'self'`; `x-powered-by` is gone. `Strict-Transport-Security: max-age=63072000;
+includeSubDomains` is production-only and deliberately carries **no `preload` token**: preloading is
+irreversible for two years and would cover every subdomain of `ROOT_DOMAIN`, so a merchant who wants
+it must add it themselves once every store subdomain is HTTPS-only.
+
+A second header, `Content-Security-Policy-Report-Only`, ships the policy we would like to enforce
+(`default-src 'self'`, `object-src 'none'`, `form-action 'self'`, `img-src` with the bucket origin,
+`script-src`/`connect-src`/`frame-src` with Stripe). It is report-only because a real `script-src`
+needs a per-request nonce and a nonce cannot be prerendered under `cacheComponents`. Anyone adding a
+new external origin — analytics, a font CDN, a second payment provider — adds it there, and
+`tests/unit/next-config.test.ts` fails if an origin appears that nothing loads.
+
+`/api/files/(.*)` gets a stricter CSP of its own, and both halves are load-bearing. A header set in
+`next.config.ts` overrides one a route handler set on the same response, so without this rule the
+site-wide CSP would erase the `default-src 'none'` the files route puts on an uploaded SVG. What it
+does, said honestly: it **widens** that policy rather than restating it. The route applies its own
+header only to `.svg`; the config rule cannot be conditioned on the extension, so it now covers every
+type `/api/files` serves. That widening was checked in Chrome — a `.png` still renders as an image
+document, a `.pdf` still opens in the built-in viewer — but it is a widening.
+
+`next/image` is now limited to the bucket named by `S3_PUBLIC_URL` (plus the two local Supabase
+hosts) instead of a `**.supabase.co` wildcard that would have let anyone use this deployment as a free
+image CDN. `S3_PUBLIC_URL` is read when the config module loads, so changing it needs a redeploy, and
+a value that is not an absolute URL now fails with `S3_PUBLIC_URL is not a valid absolute URL:
+<value>` instead of a bare `TypeError` naming neither the variable nor the file. Because
+`next.config.ts` is evaluated first, that failure arrives before `checkEnv()` ever gets to speak.
+
+**`robots-and-sitemap`.** `/robots.txt` and `/sitemap.xml` exist as request-time metadata routes
+(`src/app/robots.ts`, `src/app/sitemap.ts`), reading the Host header so one deployment answers
+correctly for the platform host, for `{handle}.ROOT_DOMAIN` and for a connected domain. `src/proxy.ts`
+was not changed: its matcher already excluded both paths. `getSitemapEntries()` had been complete,
+cached and callerless since Phase 1.
+
+The platform host allows `/` and disallows `/store/`, `/stores`, `/login`, `/signup`,
+`/forgot-password`, `/reset-password`, `/accept-invitation`, `/theme-preview` and `/api`, and has **no
+sitemap** — its `/sitemap.xml` is a valid empty `<urlset>`, not a 404. A store host allows `/` and
+disallows `/cart`, `/checkout`, `/checkouts/recover`, `/account`, `/orders/`, `/invoices/`,
+`/password`, `/search` and `/unsubscribe/`, and names its own sitemap. `/search` is on that list for a
+different reason from the eight buyer pages: it carries no `robots:{index:false}` of its own, its
+query string is unbounded, and the header search form GETs it from every page, so it was the one
+storefront path a crawler could mine forever. A password-protected store disallows everything and
+serves an empty sitemap, matching the `robots:{index:false}` the locked-store layout already sets; a
+subdomain or connected domain no store answers to is closed too.
+
+Canonical URLs name the store's **primary verified domain** when it has one, not the host that asked —
+the same rule `primaryRedirect()` enforces on visitors, so the sitemap never advertises an address
+that 301s away. A connected domain with `redirectToPrimary=false` keeps its own sitemap; with no
+primary domain the asking host is used. Scheme is https except for `localhost`/`*.localhost`/`127.*`.
+Security note worth keeping: **the Host header is never echoed into these URLs.** It is rebuilt from
+what was resolved, and the asking header is kept only when it matches `/^[a-z0-9.-]+(:\d{1,5})?$/` and
+names the same hostname, which is what preserves the local port. Without that, a Host of
+`demo.localhost:3210"><x>&` produced a `<loc>` no XML parser accepts (Next does not escape it), and a
+port on the primary domain gave one store two canonical origins.
+
+Three content rules a merchant may notice: a blog is listed only when it has a published article (a
+blog has no published flag of its own, and an all-drafts blog renders an empty listing); a policy page
+is listed only when its body is non-empty, the same condition the storefront footer uses to link it;
+and a merchant collection whose handle is literally `all` is left out, because `/collections/all` is
+already the pseudo-collection's URL. Nothing reserves `all` as a collection handle —
+`RESERVED_HANDLES` guards store handles only. Appendix L's "hidden pages and posts … are not in the
+sitemap" is true for the first time, and `tests/integration/sitemap.test.ts` proves it against the
+real database.
+
+**`best-selling-sort`.** `BEST_SELLING` is the schema default for a collection, the zod default, what
+the `all` pseudo-collection uses and the default of both storefront HTTP API routes — and until now
+all of those silently meant "newest", because the sort switch had no case for it. It does now, and the
+`default:` arm is only for an unmapped value.
+
+The ranking is `bestSellerRank(storeId)`: units of `LineItem.currentQuantity` per product, over orders
+of that store with `test = false` processed within a rolling `BEST_SELLING_WINDOW_DAYS = 90` days.
+"Which orders count" is the analytics module's `orderScope`, copied deliberately so the shopper's
+best-seller list and the admin's Top-products card never disagree about **which orders are sales**.
+Only that clause is shared and the two should not be described as the same measure: the storefront
+ranks by net units (`currentQuantity`), the admin card by net sales value over `quantity` with
+refunded units counted separately. A cancelled order, or a line removed by an edit, zeroes
+`currentQuantity` without touching `quantity`, so it leaves this ranking while the admin card still
+counts its units.
+
+No job, no cron pass, no enum value, no schema change: the ranking is computed inside
+`getCollectionProducts`, which is `"use cache"` tagged `tags.products(storeId)`, and `place.ts`
+already invalidates that tag after every order — so each sale expires the ranking it changed.
+`JobType.BEST_SELLING_RECOMPUTE` stays a reserved enum value with no handler, by design.
+`tests/e2e/phase1-catalog.spec.ts` was deliberately not changed: the demo store is seeded with no
+orders, so a page-level assertion there would be vacuous.
+
+**`customer-accounts-required`.** `assertReadyToPay` rejects a cart with no linked customer with
+"Log in to complete this order" when `Store.customerAccounts = REQUIRED`, on both
+`completeWithManualPayment` and `beginCardPayment`. It is a storefront-checkout rule only:
+draft-order invoices and admin/draft placement call `placeOrder` directly and are unaffected. **Do not
+over-claim it** — the guard tests "this cart is linked to a customer", not "a session is live". What
+makes it hold against a surviving cart cookie is the logout change in group 2.
+
+### Group 2 — data lifetime and money ordering
+
+**`error-boundaries-and-404`.** `src/app/global-not-found.tsx`, enabled by
+`experimental.globalNotFound: true`, answers every URL that matches no route at all with the app's own
+404 page and HTTP 404. It exists because this app has **no `src/app/layout.tsx`** — `(platform)`,
+`(storefront)` and `(preview)` each carry their own root layout, so a plain `app/not-found.tsx` would
+have no layout to render inside. It renders its own `<html>`/`<body>`. The flag is experimental in
+Next 16.3.5; if it is ever removed the page goes inert and the framework's stock 404 comes back, which
+is what `tests/unit/next-config.test.ts` pins. The two storefront `not-found.tsx` files are unchanged
+and still do their own job — they are the `notFound()` targets on a *matched* storefront route, which
+is why a missing product still renders the store's shell with HTTP 200 and a noindex tag.
+
+Error boundaries now exist per route group: `(platform)`, `(storefront)`, `(preview)`, plus
+`global-error.tsx` for a failure in a root layout itself. All four print the error digest on screen,
+because for anything thrown on the server the message is deliberately generic and the digest is the
+only handle onto the server log — and the person who can quote it is the person looking at the screen.
+**The recovery prop in this Next is `retry`, not `reset`**; anyone copying these files from memory
+will get that wrong. The `(preview)` one is deliberately plainer: it renders inside the theme editor's
+iframe, where there is no "go home".
+
+`.gitignore` gained `src/app/**/e2e-error-probe*/`, because `tests/e2e/alone-error-pages.spec.ts`
+writes two deliberately throwing routes into `src/app` and its `afterAll` does not run when the
+process is killed; a new case in `tests/unit/next-config.test.ts` fails loudly if one is still on
+disk. **The `alone-` prefix is load-bearing, not decoration**: `playwright.config.ts` routes
+`/alone-.*\.spec\.ts/` to the `chrome-alone` project, which runs last, serially, after
+`chrome-exclusive` — writing a route into `src/app` makes the dev server rebuild its route tree and
+full-reload every open page, another worker's half-submitted form included. Rename the file without
+the prefix and it silently joins the parallel `chrome` project and starts breaking its neighbours.
+`tests/unit/docs.test.ts` now checks every `tests/e2e/…` path these documents name against disk, so
+this particular drift cannot come back quietly.
+
+**`retention-sweeps`.** `runRetentionSweep()` is the last maintenance pass, with its own wall-clock
+budget, and every threshold is an exported named constant so docs cite rather than repeat them:
+`StorefrontEvent` 400 days; `Job` SUCCEEDED 7 days and FAILED 90 days, with PENDING and RUNNING never
+touched at any age; `NotificationDelivery` 90 days; `StripeWebhookEvent` 30 days and only status
+PROCESSED, keeping RECEIVED, FAILED and IGNORED and staying far above the three days Stripe retries
+for. Cart cleanup is its own `CART_CLEANUP` job: an ACTIVE cart goes after 60 days
+(`ABANDONED_CART_RETENTION_DAYS`) unless it became an order, its recovery link is younger than 30 days
+(`CART_RECOVERY_LINK_DAYS`), it carries a Stripe intent neither cancelled nor older than 90 days
+(`CART_PAYMENT_GRACE_DAYS`), or it still holds a live `GiftCardHold` or `InventoryReservation`.
+COMPLETED, MERGED and EXPIRED carts are never touched. `StorefrontEvent.cartId` is SET NULL so
+analytics survive; the cart's own `MailingAddress` snapshots go only when nothing else points at them.
+Volume caps: `SWEEP_LIMIT` 20,000 rows per statement, `CART_SWEEP_LIMIT` 2,000 carts,
+at most one cleanup in flight and one every `CART_CLEANUP_INTERVAL_MS` (6 hours).
+
+`CART_CLEANUP_BUDGET_MS` is 5 seconds, not the 20 first proposed: it has to stay under the smallest
+drain that can claim the job, because `kickJobs()` runs the queue inside `after()` on an ordinary
+request with a 15-second budget and checks its clock only between jobs — a cleanup killed mid-run
+leaves its `Job` row RUNNING until `recoverStale()` finds it and burns one of three attempts.
+
+**The `Event` table is swept by nothing, deliberately.** It is the merchant-visible timeline behind
+order, customer and gift-card history, and `tests/integration/retention.test.ts` pins the exclusion
+both with old rows that survive and with a source scan, so a later pass cannot add it by analogy with
+`StorefrontEvent`. The gap inventory's "StoreEvent" was this table and the claim was wrong.
+
+Two consequences worth stating. The **Abandoned checkouts** screen reads exactly the carts
+`CART_CLEANUP` deletes and has no date filter of its own, so it is now capped at 60 days — the one
+merchant-visible surface this sweep shortens, and deliberate: the recovery link dies at 30 days, so a
+checkout twice past that is a row nobody will act on. And the analytics **last 12 months vs the
+previous 12** comparison reaches past the 400-day floor, so the earlier period can show short; every
+preset's own primary window is inside the floor. `JobType.CART_CLEANUP` stops being a reserved enum
+value: it is registered and armed. `METAFIELD_CLEANUP` and `BEST_SELLING_RECOMPUTE` remain reserved
+with no handler, by design.
+
+**`gift-card-hold`.** Gift card money is taken at checkout freeze time, not at placement. A card
+applied to a CARD checkout is debited the moment the PaymentIntent is created — a `GiftCardHold` row
+plus a DEBIT `GiftCardTransaction` noted "Held for checkout" — and the order stamps that same DEBIT
+with "Used on order #…" instead of debiting again. The manual, free, draft-order and admin paths take
+no hold (`GiftCardHold.cartId` is required, there is no `draftOrderId`) and still spend the card at
+placement exactly as Appendix K describes. An abandoned or declined card checkout leaves the money
+held for `CHECKOUT_RESERVATION_MINUTES` (30) — the same window as the stock reservation, expiring at
+the same instant — and the maintenance pass gives it back with a matching CREDIT ("Checkout hold
+returned"), rewriting the returned DEBIT's note to "Held for checkout (returned)". Those four strings
+are merchant-visible in the gift card's ledger.
+
+"Used on order #N" is stamped only for the cards the order actually pays with. A hold claimed by an
+order that then does not spend that card — a card deactivated between the price freeze and a manual
+completion — has its DEBIT marked returned and its money credited back, so the ledger never claims a
+card paid for an order with no gift card transaction. **Known and deliberate:** a hold's DEBIT is
+found by content (newest unclaimed hold DEBIT on that card for that amount), because
+`GiftCardTransaction` has no hold id. When one card carries two live holds of the *same* amount, a
+release or a consume may rename the interchangeable row rather than "its own". The aggregate ledger
+and the balance are exact either way. Keying the DEBIT to the hold row wants a `giftCardHoldId`
+column, i.e. a migration — a later wave, not a defect.
+
+The cron's `maintenance` pass gains a third key, `giftCardHoldsReleased`, beside `released` and
+`emails`; monitoring that reads only `released` keeps working. No new environment variable, no new
+maintenance task, no new `JobType`. The "count the cart's own gift card holds as spendable" add-back
+now lives inside `loadCheckoutContext`, directly beside the identical add-back for the cart's own
+stock reservations, so any future caller gets both halves of "what this cart already holds" or
+neither. `CART_CLEANUP` must keep skipping a cart with a live hold: a deleted cart cascades its holds
+away, and after that the only trail of the money is the DEBIT/CREDIT pair.
+
+**`customer-write-path`.** `src/server/modules/customers/consent.ts` is now the single
+email-marketing consent write for all four surfaces — the admin control, the campaign unsubscribe
+link, the customer account page and the checkout opt-in. It runs inside the caller's transaction and
+neither opens one nor kicks the queue, which is exactly what unblocked the `updateCustomerProfile`
+deadlock Appendix T recorded. It lives beside `mutations.ts` rather than inside it because
+`mutations.ts` imports from `orders/core.ts`, so `core.ts` calling back into `mutations.ts` would
+close an import cycle.
+
+The checkout opt-in is written by `recordCheckoutOptIn` (exported from `orders/core.ts`), called by
+`placeOrder` **after** the customer's order statistics are incremented. Two consequences: the
+`customers/update` it queues carries the counters *including* that order (it used to say 0 orders, 0
+spent for a customer created at checkout, forever), and the customer row lock is taken after the stock
+locks, so a signed-in checkout cannot deadlock against a guest one. `findOrCreateCustomer` is now only
+find/create plus the "created" timeline entry plus `customers/create` — and that last emission is new:
+before it, a receiver subscribed to `customers/create`, the usual way a store syncs new customers into
+an email tool, never learned the customer existed and got an update for an id it had no record of.
+
+Behaviour a webhook receiver or a merchant will see: the customer's own account page now queues
+`customers/update` when they change their consent (it previously wrote the Event and sent nothing); a
+customer created by checkout gets a "created" timeline entry and, when the box was ticked, an
+`email_marketing_consent` one, the same pair the admin's new-customer form writes; checkout consent
+entries carry no `userId`; the message ends with ", from the opt-in at checkout" or ", from the
+customer's own account page" depending on the surface. A signed-in buyer's opt-in is recorded at all
+now — it was silently dropped. An already-SUBSCRIBED buyer is never re-announced and a
+CONFIRMED_OPT_IN is never downgraded by ticking a box.
+
+`Customer.email` carries **two** unique indexes and both are load-bearing: the Prisma-managed
+case-sensitive one, whose compound selector the generated client is built from, and the groundwork's
+`Customer_storeId_email_lower_key` on `(storeId, lower(email))`, partial on `email IS NOT NULL`
+because a redacted customer's email is nulled. `uniqueViolationField` maps both to the email field so
+the admin message is the same whichever fires, and `normalizeEmail()` is the one fold every writer
+goes through. Worth repeating wherever the ILIKE hazard is already documented: Prisma's
+`{ equals, mode: 'insensitive' }` compiles to ILIKE with the *searched* value as the pattern, so `_`
+and `%` in a buyer's own address match a different customer. The customer write path no longer uses
+it; `customer-accounts/session.ts`, `draft-orders/index.ts`, `checkout/context.ts`, `orders/place.ts`
+and `notifications/index.tsx` still do on equals-on-email lookups, and are candidates for a later
+pass. The `contains` search lookups are fine — a search box is allowed to be fuzzy.
+
+Logging out of a storefront account now unlinks the cart. `endCustomerSession` takes an explicit
+`{ unlinkCart: true }` and **only the storefront logout action passes it**, because the unlink is a
+write — it clears `Cart.customerId`, cancels the open Stripe PaymentIntent and releases the cart's
+reservations and gift card holds — and the function's two other callers are a page render that met a
+disabled customer and a failed login, neither of which may move money from a GET or fail a render.
+This is what makes "customer accounts REQUIRED" actually hold: the guard reads `Cart.customerId`, not
+whether a session is live, so before this a buyer who logged in once and out again could still
+complete an order with the surviving cart cookie. The cart is not emptied and a COMPLETED cart is
+never touched.
+
+**`metafield-orphan-cleanup`.** `deleteOwnerMetafields` had zero callers; it now has them. Owner
+deletes covered: products, product variants (both paths — removing a variant by editing the product
+sweeps that variant's metafields in the same transaction, not only `deleteProducts`), collections,
+draft orders and discounts. `deleteCustomer` was moved onto the same helper so every owner type does
+it the same way. Metafields have a polymorphic owner and therefore no FK and no cascade, so the
+contract is the one the schema already stated — **deleting an owner removes its metafields in the same
+service call** — not Appendix I's "orphan cleanup is a job".
+
+The activity log deliberately outlives its subject for products, collections and everything except
+customers, and `tests/integration/products.test.ts` asserts both halves so a later sweep cannot
+quietly reverse it. Measured consequence, recorded rather than fixed: about 190 of 198 PRODUCT events
+in the dev database point at products that no longer exist, and the activity log links each row to a
+subject page, so those are dead links. Whether to sweep them is a separate decision, not an accident.
+
+### Group 3 — money and people
+
+**`stripe-webhook-resilience`.** The endpoint must now be subscribed to **thirteen** events, which is
+exactly what `handleStripeEvent` switches on (listed in `docs/DEPLOY.md` §5). Two things about that
+list are worth saying rather than folding in silently: the five `charge.dispute.*` events are new, and
+the three `refund.*` events have been *handled* since Phase 4 but were never in the doc, so a merchant
+who followed it exactly never received them — `charge.refunded` covered most of the same ground, which
+is why nobody noticed.
+
+A disputed order stays PAID on purpose and `OrderFinancialStatus` gains no DISPUTED value: the status
+is derived from `OrderTransaction` rows (Appendix B.1) and a chargeback moves none of them. The order
+page shows the dispute beside the financial badge instead — amount, reason, when it was recorded, the
+response deadline, and a note that evidence is submitted in the Stripe dashboard, because this app
+never writes to Stripe on the merchant's behalf for a dispute. A dispute the store wins disappears
+from the card; the timeline keeps every transition. When an order carries several, the card prefers an
+OPEN one over a LOST one, because the open one still has a deadline the merchant can act on.
+
+**Inquiries are not chargebacks, and the admin now says so.** Stripe's `warning_*` statuses are a bank
+asking before anything is charged back, and Stripe withdraws nothing during one, so the card reads
+"The buyer's bank is asking about a payment of X … Nothing has been taken back yet" and a
+`warning_closed` reads "closed without becoming a chargeback". Only a real chargeback claims money is
+being held. `charge.dispute.created` fires for inquiries too — Amex and Discover reach this first — so
+this is the common case, not the corner. A `created` redelivered after the dispute closed is dropped
+rather than walking the row backwards, and the webhook row's error column records why instead of a
+silent success. Smaller fact: the card says "Recorded <date>", not "Opened", because `Dispute.createdAt`
+is when this app wrote the row and a redelivery or replay can put that days after the bank acted; a
+`stripeCreatedAt` column would fix it in a later wave.
+
+Reprocessing: failed and abandoned `StripeWebhookEvent` rows are re-armed by the `stripeEvents`
+maintenance pass, whose numbers are all exported constants — a 30-day scan window, a 15-minute floor
+before a RECEIVED row with no `processedAt` counts as abandoned, 3 queue retries per arming, 100 rows
+per scan, job priority 150 (behind customer-visible mail at 100, ahead of cart cleanup at 200). **At
+most 6 dispatches of one event over its whole lifetime**, route and jobs together, and that really is
+the ceiling: the scan refuses to arm a row carrying more than `STRIPE_EVENT_ARM_CEILING = MAX -
+JOB_MAX = 3` attempts, which is what stops one more arming spending its 3 job attempts past the cap.
+The replay needs no Stripe key of its own — the whole payload is stored, so a replay re-dispatches it
+without re-verifying a signature. A new activity-log action, `stripe_event_failed`, is a critical
+STORE event written **once** when an event can no longer be retried (past the ceiling *and* with no
+reprocess job pending or running, so "will not be retried" is true when it is written). It names the
+event, its type and the last error, and is the only surface `StripeWebhookEvent` has. A row the route
+could not attribute to a store — a `charge.dispute.*` payload carries the merchant's own metadata, not
+ours — is resolved from the stored payload back through the charge or intent to the
+`OrderTransaction`, and the resolved store is written onto the row; only a genuinely unresolvable row
+goes to the server console instead.
+
+**`personal-data-retention`.** `redactCustomer(storeId, customerId, userId)` is the erasure path for
+the customer `deleteCustomer` refuses — anyone who has ordered. No schema change, no new `JobType`, no
+new webhook topic, no new environment variable. It is reached at Customers › a customer › More actions
+› **Redact personal data**, behind `customers:write`, with a confirmation that lists Removed and Kept
+and says plainly which mail stops and which does not. Afterwards the menu item is disabled and reads
+"Personal data redacted", and the Delete dialog for a customer with orders ends with 'Use "Redact
+personal data" instead.'
+
+What it **removes** (the constants `REDACTION_REMOVES` / `REDACTION_KEEPS` hold the same sentence for
+the timeline entry): their name, email, phone, note, saved addresses, custom fields and customer
+timeline; the checkouts they abandoned — matched by `customerId` **or** `lower(email)`, so a checkout
+left while signed out is covered, since `Cart.customerId` is only ever written from a storefront
+session while the recovery sweep selects on the email column alone; the address kept in every past
+`CampaignDelivery.recipient` (the delivery row stays, still pointing at the customer, as the record
+that they were mailed — the campaign report prints "Redacted"); and their name and email on every
+review they left. What it **keeps**: their orders — line items, name/address snapshots and
+`Order.email`, the address that order was placed with — the order's own timeline, which quotes that
+address, and the rating, title and body of every review. Reviews match on `customerId` or
+`lower(email)` in raw SQL for the same ILIKE reason as everywhere else, and the author becomes
+`REDACTED_AUTHOR_NAME` ("Deleted customer").
+
+`CustomerEmailMarketingState.REDACTED` has a writer for the first time, and REDACTED beside a null
+email is what takes the person out of the campaign audience. `EmailSuppression` is deliberately **not**
+written by redaction — that table is for addresses that bounced, and a redacted customer has no
+address to put on it. Consent cannot be written back over a redaction (`updateMarketingConsent`
+returns `{ changed: false }`, so an old unsubscribe link is a no-op rather than an error) and neither
+can the details: `updateCustomer` refuses a change to name, email, phone or note, and the address
+mutations refuse outright — otherwise a staff member could leave a row with an email, an order
+history, a REDACTED badge and no way to redact it again. Tags, the tax exemption and comments stay
+editable: they are the store's notes about the row, not the person.
+
+Two corrections that went out with an earlier draft of this item and must not be inherited. First, it
+is **not** true that "every other mailer resolves a null address and logs SUPPRESSED" — that holds for
+campaigns and abandoned-checkout recovery, not for the seven transactional order mailers, which
+address `Order.email`. The handoff that fixed it properly is in group 4 below, and the dialog now
+promises what actually happens. Second, `deleteReviews`' doc comment no longer claims to be "the only
+way to take a person's email out of the store": `redactCustomer` is, and it keeps what was written.
+
+Known warts in files this item did not own: the orders list falls back to `customer.email` for a
+customer with no name, so an order whose customer was redacted shows a blank buyer name (the order's
+own email snapshot is intact and the order is still searchable by it), and `DiscountUsage.email` also
+keeps the address after a redaction.
+
+**`deny-multi-location-split`.** A cart line can now be routed to more than one location. The line
+stays **one** `LineItem`, priced once and whole; it gains one `FulfillmentOrder` (and one
+`FulfillmentOrderLineItem`) per location it draws from. No schema change — the unique is per
+(fulfillmentOrder, lineItem), so one line item legally appears in two fulfillment orders. The splitting
+rule, for anyone who has to explain an assignment: a whole-line assignment is preferred, then a line
+that fits one location whole is kept whole, and only the remainder is taken in location rank order
+(`fulfillmentPriority`, then default, then id). A line the locations cannot cover even together is
+**not** partially split — it stays whole and flagged, exactly as before.
+
+Merchant-visible consequence: a split line ships as two parcels, so the buyer is quoted the delivery
+rate of each location group. Price-based rate conditions are unaffected, because the line's discounted
+total is prorated over its parts (round down, last part takes the remainder) so a "free over $50"
+threshold still measures the real cart total. Behaviour changed under CONTINUE as well as DENY: a
+CONTINUE line the locations cover only together used to go to the top location whole and flagged —
+driving `available` negative and opening the order with an `INVENTORY_OUT_OF_STOCK` hold — and is now
+two ordinary parts, so that case no longer oversells and no longer opens with a hold. A CONTINUE line
+the locations cannot cover even together still oversells the top location and still opens a hold.
+
+One limit worth a line because it is invisible from routing: **a split is given up when the delivery
+engine cannot price it.** Routing knows nothing about delivery profiles, and a profile's location
+groups need not list every location, so a part sent to an excluded location would leave that (profile,
+location) pair with no rate and make the *whole cart* unshippable, taking every other line's rate with
+it. `priceCart` re-routes such a cart with `splitLines: false` and keeps that answer when it can be
+priced, so the buyer sees "this line is out of stock" rather than "we don't ship to your address".
+Ship mode only; a pickup cart is unaffected. Two callers deliberately never split: local pickup (one
+handover at one counter) and order editing — an added line only two locations could cover together is
+still refused, because an addition is written as one line item in one fulfillment order.
+
+Behaviour this wave introduces, and so not a pre-existing quirk: when a refund restocks
+**already-shipped** units of a split line and the merchant picks no location, all of them go back to
+the first shipment's location, because the refund screen offers exactly one location per line.
+Unfulfilled units are always restocked at their own shipment's location. Follow-up: the refund screen
+should offer a location per shipment for a line that shipped from more than one place.
+
+The suite now has **zero expected failures**: the `it.fails` KNOWN GAP case in
+`tests/unit/commerce/pricing.test.ts` is an ordinary passing test.
+
+**`campaign-resume`.** `canResumeCampaign(status, logged)` and `resumeCampaign()` reuse SENDING, as
+Appendix T predicted, with no schema change. The contract: CANCELLED → SENDING with `sendCursor`,
+`audienceSize` and the three counts left alone (`startSending()` resets them; resume must not),
+CANCELLED delivery rows back to PENDING while SENT rows stay SENT, the job armed under
+`campaignJobKey(id)` in the same transaction, and `assertSendable()` run before the claim so a deleted
+segment refuses with the segment's own words instead of resuming into nothing. Resume also requires at
+least one real (non-test) delivery row: a campaign cancelled straight from SCHEDULED never walked its
+audience, so "resuming" it would mail the whole list — it is refused with "there is nothing to carry on
+from" and the button is not rendered. New activity-log action: `campaign_send_resumed`.
+
+Deleting a campaign changed with it. `canDeleteCampaign` now takes `(status, resumable = false)` and
+is DRAFT || (CANCELLED && !resumable): a stopped campaign that could still be resumed cannot be
+deleted, because its delivery log is the only record of who was mailed and it cascades on Campaign —
+but one that can *never* be resumed (segment deleted, featured product unpublished, nobody subscribed)
+**can** be, because it is otherwise a row the merchant can do nothing with: not editable, not
+resumable, not deletable. `deleteCampaign` takes the store context rather than the store id now,
+because deciding that means asking `assertSendable`. The report screen grew a Delete action for
+exactly that case, and shows the reason Resume is unavailable instead of the "carries on from here"
+promise.
+
+**`verify-email-page`.** Phase 0's fifth platform page exists: `/verify-email`. The verification
+email's link carries `callbackURL=/verify-email`, so Better Auth redirects there instead of answering
+a browser with JSON; the page reads `?error` to tell TOKEN_EXPIRED and INVALID_TOKEN from success, and
+`autoSignInAfterVerification` means a successful click arrives already signed in. Verification stays
+optional (`requireEmailVerification: false`) and the copy says so.
+
+The resend is a server action spending its own window under the namespace `verify-email`: **3 a minute
+per caller where forwarding headers are trusted, 30 a minute where they are not**, because
+`anonKeyFromHeaders` then hashes every anonymous caller to one "unknown" bucket and a limit of 3 would
+let one visitor lock out everybody else. `anonKeysArePerCaller()` is exported from
+`src/server/api/rate-limit.ts` so the next caller with the same problem picks its number the same way
+rather than guessing. The action never rethrows a transport failure — it logs and returns the same
+neutral answer for every address — because Better Auth only reaches the transport for an address that
+exists and is unverified.
+
+### Group 4 — what the admin already advertised
+
+**`notifications-never-sent`.** Settings › Notifications no longer shows "Not sent yet" for six rows:
+Order picked up, Shipping update, Out for delivery, Delivered, Customer account welcome, and the staff
+Payment failed alert. The only remaining "Not sent yet" is Payment instructions, which is part of the
+order confirmation by design. No schema change — all six were already `NotificationKind` values.
+
+Marking delivery progress on the order page now opens a dialog with "Send a '<Status>' email to the
+customer", checked by default and disabled when the order has no email address; the status is recorded
+either way and the checkbox only decides the email. Attempted delivery and delivery failure are
+accepted by the service but not offered in the menu, and send nothing. **Emails are deduplicated on
+the change, not on the status**: recording a status the fulfillment is already in changes nothing and
+sends nothing (a double click), while marking a status the parcel had already left — a parcel back at
+the depot marked "in transit" again — is a new change and sends another email. The three new job
+unique keys are armed at most once *ever*, never re-armed: `delivery-update:<fulfillmentEventId>`,
+`customer-welcome:<customerId>`, `staff-payment-failed:<stripeEventId>`. So a buyer declined on a
+second card raises a second alert even though Stripe reuses the PaymentIntent, while a redelivery or a
+replay raises none. The staff Payment failed email goes to Settings › Checkout › staff notification
+recipients, falling back to the store's own address, exactly like New order and New product review.
+The welcome is sent the first time someone signs in and an account is created for them.
+
+This item also closed the handoff group 3 left: `prepare()` now answers SUPPRESSED with "The
+customer's personal data was redacted" for every customer-facing order and draft-order notification of
+a REDACTED customer, staff mail about the same order being unaffected. It covers gift cards too — a
+card whose address resolves to the order email of a redacted customer is suppressed, the admin's
+Resend refuses to fall through to that address and asks for one instead, and a card bought *for
+somebody else* is unaffected, because the erasure is the buyer's. The redaction dialog and timeline
+entry now say the stop is total, and it is.
+
+**`health-and-queue-visibility`.** `GET /api/health` is the post-deploy probe: `{"ok":true}` or 503
+`{"ok":false}`, `Cache-Control: no-store`, one `SELECT 1` and nothing else — no maintenance pass, no
+job claimed, no job enqueued, which `tests/integration/jobs.test.ts` asserts by counting rows either
+side of a call. That is the whole point: the old probe was a GET of the cron route, which does real
+work on every ping, and a probe that does work cannot tell you whether the app is healthy — only
+whether the work succeeded. With `Authorization: Bearer $CRON_SECRET` (compared in constant time, no
+new variable) it adds `{ db, pendingJobs, oldestPendingAgeMs, failedJobs24h }`. `oldestPendingAgeMs`
+is how many milliseconds late the oldest **due** job is, and null when nothing is due — that is the
+number that says the drain has stopped, while a backlog scheduled for tomorrow is not a problem. A
+wrong or stale token is not an error: it gets the public body, so a rotated monitor secret never reads
+as an outage. The cron route keeps its own job and is documented as the scheduled drain and a way to
+kick the queue by hand, never as a monitor.
+
+New screen: **Settings › Jobs**, behind `settings:read`, with Retry on failed rows behind
+`settings:write`. It lists this store's unfinished and failed background work (kind, status, attempts,
+age, when, last error) and filters by status and kind. The time column is headed "When" and each row
+says which kind of time it is — "Runs 4:20 pm" for work still ahead, "Gave up"/"Finished" for work
+that is over. Documented decision: `Job.storeId` is nullable, and a job with no store id is
+platform-level work that is never shown to a store's staff and cannot be retried by them; the
+deployment's own view of those rows is the health probe, which counts every job of every store.
+
+**`rest-of-world-free-shipping`.** Discounts › Free shipping › Countries › Selected countries now has
+an "Include the rest of the world" checkbox, and the Summary card says so ("Free shipping to 2
+countries and the rest of the world"), in the editor and in the list. It is only offered — and only
+ever stored true — for a FREE_SHIPPING discount restricted to selected countries; choosing "All
+countries" or another kind forces it off, both in the zod schema and in `saveDiscount`.
+
+What "rest of the world" means, so the docs match the code: the destination matched the **default
+delivery profile's catch-all zone** rather than a zone naming its country, which is the same decision
+`matchZone` makes when it prices rates (`destinationIsRestOfWorld`, called from `priceCart`). Three
+consequences: a country a zone names for only some of its provinces is *not* rest of world for the
+other provinces (that address is simply unshippable); a store with no rest-of-world zone never
+triggers the flag; and **only the default profile decides it**, so in a store with custom delivery
+profiles the flag can differ from the zone that actually priced a line's rate. That is a deliberate
+scope decision — the destination belongs to the cart, not to one line's profile — and this sentence is
+its only record. Discounts are not exposed by the Admin API at all, so nothing was added there and no
+new API version was needed; if they are ever exposed, `includeRestOfWorld` belongs beside
+`destinationSelectionType`/`destinationCountryCodes`.
+
+**`activity-log-attribution`.** An Admin API write is recorded as an app, not as the person who
+created the token: `Event.userId` null, `attributeToUser` false, `attributeToApp` true, `appTitle`
+`"<token name> (Admin API)"`. `ApiActor.userId` still exists and still holds
+`AccessToken.createdByUserId` — it is what the token screens show — and its comment now says exactly
+that. Nothing about staff attribution changed and webhook payloads are unaffected. The activity log's
+fourth column and its filter are now **"Made by"** rather than "Staff", because the column holds apps
+as well as staff: an app row prints the app's name with a small "App" tag, and a row with no actor at
+all (a checkout, a scheduled job, an incoming webhook) still shows an em dash. The filter keeps its
+"Customers and apps" bucket and adds an **Apps** group listing every app that has written to this
+store's log, by the title recorded at the time of the write. This is also what closed Appendix S's
+"the submission event shows as a System event".
+
+**`order-edit-resume`.** Pure TypeScript over the `OrderEdit` columns that already existed. An edit
+that died between its transactions — an `OrderEdit` row whose `appliedAt` is still null — is shown on
+the order page as an **Unfinished edit** banner: what it already put on the order, how much of the
+balance that accounts for, and whether its refund half went through, with a "Resume the edit" button
+linking to `…/edit?edit={orderEditId}`. The banner describes the order **as it stands**: if a later
+edit or refund has taken the added units back off, it says so rather than repeating what the first
+transaction wrote. The edit screen adopts `?edit=<uuid>` as its submission id **only** when the
+service confirms it names a live unapplied edit of that order, so saving finishes the existing edit
+instead of starting a second one that would put the same items on twice; a stale or invented id is
+ignored. A resumed edit can be saved with nothing selected — that records the edit as it stands,
+stamping `appliedAt` and writing the timeline entry, and moves neither money nor stock; it is how a
+merchant who decides not to take anything off clears the banner, and when neither half wrote anything
+the entry reads "Order edited: nothing was added or removed". The banner is shown only to staff with
+orders `write` and never on a cancelled or archived order, because the edit screen refuses to open on
+those.
+
+### Group 5 — the tail
+
+**`fulfillment-holds`.** The order page's shipment card has "Hold fulfillment" (reason plus optional
+note) and a Release button per hold. No new environment variable, no schema change, no migration:
+`FulfillmentHold` and the HOLD/RELEASE_HOLD half of the state machine already existed and were
+unreachable, while the fulfill screen actively instructed the merchant to "release the hold on the
+order page".
+
+Staff may place only three of the five `FulfillmentHoldReason` values — INCORRECT_ADDRESS,
+HIGH_RISK_OF_FRAUD, OTHER (`MANUAL_FULFILLMENT_HOLD_REASONS` in `src/lib/commerce/order-status.ts`).
+AWAITING_PAYMENT and INVENTORY_OUT_OF_STOCK stay the order writer's. An AWAITING_PAYMENT hold cannot
+be released by hand while the order still owes money — marking it paid is what clears it, unchanged
+`markAsPaid` behaviour — but "marked as paid" is only the way out *while there is a balance*: if the
+balance reaches zero another way (an edit takes the priced line off an unpaid order), `markAsPaid`
+refuses and the order page offers the Release button instead. An INVENTORY_OUT_OF_STOCK hold has no
+automatic release and is cleared from the card like any manual one.
+
+A hold is **per fulfillment order**: on a line routed to two locations (group 3), holding one shipment
+leaves the other fulfillable, and the order only reads "On hold" when every open shipment is held. Two
+new timeline actions, `fulfillment_hold` and `fulfillment_hold_released`, both attributed to the staff
+member or app that did it. No new webhook topic: a hold or release emits `orders/updated` through
+`recomputeOrder` when the order's fulfillment status changes, which is what every other
+fulfillment-order change has always emitted. `tests/e2e/orders-fulfill.spec.ts` now cleans up after
+its hold test — the order it places is deleted and the stock it consumed is put back, both the units
+taken out of `available` at placement and any still `committed` when cleanup runs — so the demo store
+is left as it was found even when an assertion fails mid-test.
+
+**`email-bounce-suppression`.** `POST /api/email/webhook` is the Resend endpoint, Svix-signed, and the
+signature is the only door: with `RESEND_WEBHOOK_SECRET` unset every request is refused with a bare
+401, so bounce handling is simply off until it is set and the endpoint is never open. The tempting
+alternative — skip verification when unconfigured — turns a forgotten variable into an endpoint any
+stranger can use to silence a store's mail. Verification is HMAC-SHA256 over
+`${svix-id}.${svix-timestamp}.${raw body}` keyed with the base64 body of the secret, compared in
+constant time against **every** `v1` entry of the space-separated header (Svix rotates by signing with
+both for a while), with the `webhook-*` spelling accepted too and a timestamp more than five minutes
+out in either direction refused as a replay. No `svix` or `standardwebhooks` dependency was added —
+`node:crypto` does it. Answers: 401 for any signature/secret/timestamp failure, 400 for a body that
+passed the signature but is not JSON, 200 `{received, ignored}` for an event type we do not act on or
+a message id this platform never sent, 200 `{received, channel, suppressed}` on success, 500 so the
+provider redelivers if applying it throws. Applying the same event twice changes nothing. Subscribe to
+exactly `email.bounced` and `email.complained`; every other event is answered 200 and ignored.
+
+**What suppresses:** only a bounce whose `data.bounce.type` is `Permanent`, and any complaint.
+Transient (full mailbox, greylisting, autoresponder) and Undetermined bounces mark the delivery row
+BOUNCED and suppress nobody, so a full inbox never costs a store a customer. The bounce arrives with
+the provider's message id, joined against `NotificationDelivery.providerMessageId` and
+`CampaignDelivery.providerMessageId`, and **the store is taken from that row** — so a suppression is
+per store and one merchant's bounce never silences another's mail to the same address. Interaction
+with the group-2 retention sweep, intended: once a `NotificationDelivery` row is swept, a late bounce
+naming it is ignored.
+
+Statuses now written in production: `NotificationDeliveryStatus` and `CampaignDeliveryStatus`
+BOUNCED/COMPLAINED (the groundwork enum values are no longer unused), plus `EmailSuppression` rows
+with reason BOUNCED, COMPLAINED or MANUAL. A hard bounce for an address already suppressed as
+COMPLAINED **upgrades** that row to BOUNCED, keeping its original `createdAt`: the two reasons no
+longer have the same effect, and a mailbox that has died outranks a spam report. New activity-log
+actions: `email_bounced` and `email_complained`, written by the webhook, attributed to the app
+"Email", and flagged critical whenever the event itself is final — a permanent bounce or a complaint —
+whether or not this particular delivery was the one that created the suppression row; and
+`email_suppression_removed`, written by staff. They land on the customer's timeline when the address
+belongs to a known customer, otherwise on the store's activity log.
+
+**Two documented exceptions to "the list stops everything".** The customer login code
+(CUSTOMER_LOGIN_CODE) is sent even to a suppressed address, so a spam complaint cannot lock somebody
+out of their own account. And a complaint *alone* does not stop the other `control: "always"` kinds —
+the gift card email, the refund notice and the draft order invoice — because COMPLAINED means a
+working mailbox pressed "spam", almost always on a campaign, while those three are the only place the
+customer gets something they have already paid for. Treating the two reasons the same meant a customer
+who reported a campaign and later bought a gift card was charged for a code that was never sent, with
+nothing on any screen saying so. A permanent BOUNCED stops them too (there is nobody there to read
+them), and so does a MANUAL entry, which is a person's own decision. Everything else — order
+confirmations, shipping, cancellations, welcome, staff alerts and every campaign — is stopped by any
+entry on the list.
+
+Two merchant-facing screens. On the **customer page, Marketing card**, a suppressed address shows as
+"No email is being sent to this address" with the reason and the date, and staff with
+`customers:write` can lift it with "Allow email again". In **Settings › Notifications**, "Addresses
+this store has stopped emailing" is the same list keyed on the address rather than the customer,
+newest first, linking to the customer where there is one, with the same control behind
+`settings:write`. The second screen exists because the address most likely to bounce in a working
+store — the one the store's own staff alerts go to — belongs to no customer and so appears on no
+customer's page; without it that suppression was invisible in the admin and could only be undone with
+SQL.
+
+Delivery-log behaviour worth a line: when an email names several addresses (a staff notification) and
+only some are suppressed, it is still sent to the others, and the `NotificationDelivery` row keeps
+every address it was addressed to in `recipient` while naming the dropped ones in its reason column —
+"ops@shop.com was not emailed: The address bounced permanently…". Settings › Notifications shows that
+under the SENT badge. The order timeline entry names only who actually received it.
+
+`EMAIL_FROM_MARKETING` (optional) is the `From:` campaigns send from, falling back to `EMAIL_FROM`; it
+must be on the same verified sending domain. The point is two reputations: bulk mail is opened less,
+reported more and unsubscribed from, and sharing one address lets a campaign push order confirmations
+into spam. Transactional mail (`fromHeader()` in `notifications/index.tsx`) stays on `EMAIL_FROM`.
+
+**`media-url-rewrite`.** A file's public URL is computed once, at upload, and frozen into
+`MediaFile.url`; nothing ever recomputed it, so every image uploaded under one driver broke the moment
+`STORAGE_DRIVER` flipped. `scripts/rewrite-media-urls.ts` repairs the stored strings — dry run by
+default, `--apply` to write, `--store=`, `--batch=`, `--examples=`, `--to-local`. It introduces no
+environment variable, needs no dev server and no running app, and is idempotent: a second `--apply`
+reports zero changes. The operator runbook is `docs/DEPLOY.md` §7; what belongs here is why each
+decision was made.
+
+**It moves no bytes.** It rewrites strings only, so a flip from local to s3 is two steps and doing
+only this one turns a 404 at `/api/files/<key>` into a 404 at `<S3_PUBLIC_URL>/<key>` while the repair
+reports success. The dry run prints the keys it will write, so it doubles as the list of objects that
+must exist. It repairs `MediaFile.url` (recomputed from `storageKey`), `LineItem.imageUrl` and the six
+theme JSON documents, where the logo, favicon and section images live as bare URL strings. Everything
+that points at a file by id follows `MediaFile.url` through the relation and needs nothing. It
+deliberately does not touch merchant-authored HTML or hand-typed links — the admin's editor has no
+image node, so those exist only if someone posted HTML through the Admin API — nor audit records that
+are meant to say what was true at the time (`Event.arguments`, `Job.payload`, webhook payloads,
+`Cart.pricingSnapshot`), nor email already delivered, whose body is rendered at send time and never
+stored.
+
+Two refusals, both about the same failure. With `STORAGE_DRIVER=s3` and no `S3_PUBLIC_URL` it refuses
+to run at all rather than rewriting every URL to a bare path. With the driver resolving to `local` it
+refuses `--apply` unless `--to-local` is passed, because the CLI loads this repo's `.env.local` (which
+pins `STORAGE_DRIVER=local`) and dotenv never overrides an exported variable — so an operator who
+exported only `DATABASE_URL` would otherwise rewrite a production database's URLs back to
+`/api/files/...` in one command. Every flag is strict for the same reason: `--store=` with no value
+used to mean *every store*, `--apply=false` used to mean apply, and `--batch=abc` used to mean 200,
+and each of those turns a narrow intention into a platform-wide write. The one value that is *not*
+refused is a batch size above `MAX_BATCH` (1000): it is clamped, silently, because an oversized
+transaction is a slower repair rather than a wider one. Both documents say "default 200, capped at
+1000" rather than leaving an operator to wonder why `--batch=5000` behaved like 1000.
+
+Two counts in the closing line mean "this wants a human". A `MediaFile` row whose URL does not name
+its own `storageKey` — an import, a hand-edit, an external CDN — is left alone and reported. Separately
+a derived value that still looks like one of this platform's objects (the key layout is always
+`stores/<storeId>/<file>`) but sits under a base this run could not learn is counted as skipped: the
+bases are learned from `MediaFile` rows that still exist, so a thumbnail whose media file was deleted
+before an earlier bucket move cannot be repaired automatically. "0 to change" and "I did not recognise
+these" are different answers, and only one of them wants a human.
+
+**`docs-reconciliation`.** This appendix, the Roadmap entry above, the struck known-gap lines in
+Appendices I, J, K, N, Q, S and T, a rewritten `docs/DEPLOY.md` and `README.md`, a `.env.example` that
+names every variable the code reads, and `tests/unit/docs.test.ts`, which is the part that stops this
+drifting again: it fails if `README.md` mentions `localhost:3000` or names a `src/app/…` path that
+does not exist, if any of the four documents names a `tests/e2e/…` spec that is not on disk, if
+`docs/DEPLOY.md` or `.env.example` claims Vercel sets `TRUSTED_PROXY_HEADERS`, or if a file under
+`src/` reads a literal `process.env.NAME` that `.env.example` does not declare and a short, justified
+allowlist does not excuse. The spec-path case was added after a review caught this appendix naming
+the error-pages spec without its `alone-` prefix — the prefix that routes it to the serial
+`chrome-alone` project, so the stale name also pointed a reader at the wrong way to run it. Exactly
+the shape of drift prose cannot catch. (The case is why no document may write that stale path again,
+this sentence included.) Three errors it
+corrected rather than extended: the README's ports and
+storefront path (3000 and `src/app/(storefront)/s/[store]`, neither of which has been true since Phase
+0 — the dev server is 3210 and `src/proxy.ts` rewrites into `/sf/{mode}/{key}`); the
+`TRUSTED_PROXY_HEADERS` sentence, which said Vercel sets the variable when in fact the code detects
+Vercel itself and nothing sets that name, leaving a self-hoster behind a proxy to share one rate
+window between every anonymous caller; and DEPLOY.md's Hobby-cron paragraph, which promised that
+queued work "waits until the next request kicks the queue" — true for the Job queue, false for the
+maintenance passes nothing but the cron route calls.
+
+A second reading pass against the code caught one more class of error, the kind where a sentence is
+*nearly* true: an instruction that cannot be followed as written. `README.md` said to switch
+`EMAIL_TRANSPORT` to `smtp` and watch mail arrive in Mailpit, but `supabase/config.toml` ships
+`[local_smtp]` with only the web UI on 54324 and `# smtp_port = 54325` commented out, so nothing is
+listening where `src/server/email/index.ts` connects — the README and `.env.example` now carry the
+uncomment-and-restart step that makes the sentence true. `.env.example` said `ROOT_DOMAIN` /
+`NEXT_PUBLIC_ROOT_DOMAIN` were required as a pair "with neither name set", when `checkEnv()` reads
+only `ROOT_DOMAIN` even though `src/lib/hosts.ts` would accept the public name alone; it now names
+the one variable the check reads. It also said the seed writes "the password below", which is in
+`prisma/seed.ts` and `README.md` and nowhere in `.env.example`. And both `docs/DEPLOY.md` and
+`.env.example` called `S3_PUBLIC_URL` the *only* host `next/image` optimizes, where `next.config.ts`
+keeps two unguarded local-Supabase patterns beside it — this appendix had it right and the other two
+now agree with it.
+
+### Known gaps, said out loud
+
+Deferred with a reason, and none of them blocking:
+
+- **`reconcile-counters`** — confirmed and unblocked, but a detector with no observed drift. Only
+  `Customer.numberOfOrders/amountSpent`, `Discount.usageCount/totalSales`,
+  `DiscountRedeemCode.usageCount` and `LineItem.fulfilledQuantity` genuinely accumulate by increment
+  (`Collection.productsCount` is recomputed from source, and the payment half of `Order.total*` is
+  re-derived by `recomputeOrder` on every write), and those writes share a transaction with their
+  sources — so the drift source is a future code path that forgets a counter, not a crash. Next wave,
+  beside `retention.ts`.
+- **Fulfillment scheduling and re-routing** — the other two thirds of the holds cluster. Nothing
+  writes `FulfillmentOrder.fulfillAt`, so SCHEDULED is unreachable and two banners (the "Fulfillment
+  is scheduled" one on the fulfill screen, the scheduled line on the card) are dead code; and a
+  wrongly-routed fulfillment order cannot be moved to another location. The release path already
+  honours `fulfillAt` — a release returns a shipment to SCHEDULED when the date is still ahead — and
+  an integration test pins that against a hand-written date so the branch cannot rot before the screen
+  exists.
+- **Signed direct-to-bucket uploads** — `/api/upload` parses the whole multipart body before the size
+  check and buffers it, so the advertised 25 MB limit is enforced after the body is accepted. The
+  honest first step is checking the platform's own request-body ceiling before writing a number into
+  docs, and the remedy is a presigned PUT plus a trimmed metadata route. The storage-URL rewrite
+  shipped first because it is a one-way trap; this follows.
+- **Three-valued `CheckoutView.accountsEnabled`** — so the checkout page can say "required" rather
+  than inferring it. UX polish on top of a server invariant that is now enforced.
+- **Dropping `JobType.METAFIELD_CLEANUP` and `BEST_SELLING_RECOMPUTE`** — a Postgres enum migration
+  for zero behaviour change, and a dropped enum value is awkward to reverse. Both are recorded here as
+  reserved values with no producer and no handler, **by design**.
+- **Webhook DNS rebinding** — `url.ts` documents the residual TOCTOU itself, and the gap between
+  `assertDeliverableUrl`'s resolve and `deliver.ts`'s fetch is real. The threat model does not hold
+  today: registering an endpoint needs `settings:write` on a store, signup is invite-only, and there is
+  no HTTP surface for it, so the only actors are the owner and staff the owner personally invited.
+  Revisit the moment the owner invites staff with `settings:write` or sets `PLATFORM_SIGNUP_MODE` back
+  to `open`. One correction for whoever builds it: `undici` is not installed and Node 24 exports no
+  `undici` builtin, so Node's own `lookup` option does the job with no new dependency.
+
+Unverified, or true but unproven:
+
+- **The report-only CSP has never seen a Stripe Payment Element.** It has been observed clean on the
+  storefront and the admin login only; the one page that loads third-party script cannot be reached
+  locally, because this checkout has empty Stripe keys. Whoever promotes the policy to enforcing must
+  first watch a real Payment Element render with Stripe test keys and add whatever origins the reports
+  name. The same caveat has stood since Phase 2 for the card path generally.
+- **The sitemap is one flat document with no pagination and no cap.** The protocol rejects a file over
+  50,000 URLs or 50 MB, and `getSitemapEntries` has no `take`, so a store past that limit would serve a
+  file crawlers discard whole with nothing in any log. Recorded rather than built, deliberately: the
+  fix is `generateSitemaps()` paging in ~40k chunks, which is the only supported way to split, and it
+  should be built when a real catalogue approaches the limit. Path mode
+  (`ROOT_DOMAIN/s/{handle}/sitemap.xml`) is not served at all, on purpose — production storefronts
+  live on subdomains and connected domains, and path mode is the local convenience.
+- **`src/instrumentation.ts` still has no `onRequestError`.** An uncaught server error is not logged
+  with its digest anywhere, so the digest printed on the error page is currently the only way to
+  correlate a user's report with a log line. `error-boundaries-and-404` wanted to add it and did not
+  own that file. It is one function, and it closes the loop.
+- **One loose end from the wave's production smoke that nobody closed.** The lead reported an unknown
+  host rendering an empty body on a `next start` run, while the dev server streams the real "store
+  unavailable" page for the same request. If that difference is real it is a UX defect, not an SEO
+  one — every `notFound()` response already carries `<meta name="robots" content="noindex">` — and
+  confirming it needs a `next start` run this wave was not allowed to make.
+- **Follow-ups named by their own items, collected here so they are not lost:** the refund screen
+  should offer a location per shipment for a line that shipped from more than one place; `Dispute`
+  wants a `stripeCreatedAt` column so the card can say "Opened" rather than "Recorded"; `GiftCardHold`
+  wants a `giftCardHoldId` on `GiftCardTransaction` so a release picks its own DEBIT rather than an
+  interchangeable one; the five remaining `mode: "insensitive"` equals-on-email lookups want the same
+  raw-SQL fold the rest of the codebase now uses; and the ~190 PRODUCT activity-log rows pointing at
+  deleted products are dead links whose sweep is a decision nobody has made.

@@ -6,8 +6,16 @@ import path from "node:path";
  * File storage. STORAGE_DRIVER:
  *  - "s3":    Supabase Storage (or any S3) via S3_ENDPOINT / keys; public URLs from S3_PUBLIC_URL
  *  - "local": files under .data/uploads, served by /api/files/[...key] (default in development)
+ *
+ * The driver is resolved per call, never cached: `scripts/rewrite-media-urls.ts` reads it to repair
+ * the URLs frozen into rows by an earlier driver, and has to be able to say which one it resolved.
  */
-const driver = (): "s3" | "local" => (process.env.STORAGE_DRIVER === "s3" || (process.env.NODE_ENV === "production" && process.env.STORAGE_DRIVER !== "local") ? "s3" : "local");
+export const storageDriver = (): "s3" | "local" => (process.env.STORAGE_DRIVER === "s3" || (process.env.NODE_ENV === "production" && process.env.STORAGE_DRIVER !== "local") ? "s3" : "local");
+
+const driver = storageDriver;
+
+/** Where the local driver serves files from; the prefix of every URL minted while it was on. */
+export const LOCAL_PUBLIC_BASE = "/api/files";
 
 export const LOCAL_UPLOAD_DIR = path.join(process.cwd(), ".data", "uploads");
 
@@ -29,10 +37,17 @@ function s3() {
 
 const bucket = () => process.env.S3_BUCKET ?? "media";
 
+/**
+ * The prefix `publicUrl` puts in front of a storage key. Empty only when the s3 driver is on and
+ * S3_PUBLIC_URL is unset — a misconfiguration the rewrite script refuses to act on.
+ */
+export function publicBase() {
+  if (driver() === "local") return LOCAL_PUBLIC_BASE;
+  return (process.env.S3_PUBLIC_URL ?? "").replace(/\/$/, "");
+}
+
 export function publicUrl(key: string) {
-  if (driver() === "local") return `/api/files/${key}`;
-  const base = (process.env.S3_PUBLIC_URL ?? "").replace(/\/$/, "");
-  return `${base}/${key}`;
+  return `${publicBase()}/${key}`;
 }
 
 export function storageKeyFor(storeId: string, filename: string) {

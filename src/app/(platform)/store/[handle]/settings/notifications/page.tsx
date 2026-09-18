@@ -1,7 +1,8 @@
 import Link from "next/link";
 import { ChevronRight } from "lucide-react";
 import { requireStore, requireStoreOrRedirect } from "@/server/session";
-import { listNotificationTemplates, listRecentDeliveries, type DeliveryView } from "@/server/modules/notifications";
+import { listEmailSuppressions, listNotificationTemplates, listRecentDeliveries, suppressionReasonText, type DeliveryView } from "@/server/modules/notifications";
+import { SuppressionList } from "./suppression-list";
 import { NOTIFICATIONS, NOTIFICATION_GROUPS, notificationInfo, notificationSlug, type NotificationInfo } from "@/server/modules/notifications/catalog";
 import { AdminPage, Card } from "@/components/admin/page";
 import { StatusBadge } from "@/components/admin/fields";
@@ -73,14 +74,16 @@ function DeliveryRow({ handle, delivery, zone }: { handle: string; delivery: Del
 export default suspended(async function NotificationsSettingsPage({ params }: PageProps<"/store/[handle]/settings/notifications">) {
   const { handle } = await params;
   const { store } = await requireStoreOrRedirect(handle, { settings: ["read"] });
-  const [templates, deliveries, canWrite] = await Promise.all([
+  const [templates, deliveries, suppressions, canWrite] = await Promise.all([
     listNotificationTemplates(store.id),
     listRecentDeliveries(store.id),
+    listEmailSuppressions(store.id),
     requireStore(handle, { settings: ["write"] }).then(
       () => true,
       () => false,
     ),
   ]);
+  const suppressed = suppressions.map((s) => ({ email: s.email, reasonLabel: suppressionReasonText(s.reason), sinceLabel: shortDateLabel(s.createdAt, store.ianaTimezone), customerId: s.customerId }));
   const byKind = new Map(templates.map((t) => [t.kind, t]));
   const stateOf = (info: NotificationInfo) => {
     const row = byKind.get(info.kind);
@@ -104,6 +107,12 @@ export default suspended(async function NotificationsSettingsPage({ params }: Pa
             </Card>
           );
         })}
+
+        {/* keyed on the address, because the ones that matter most — a staff alert address that
+            started bouncing — belong to no customer and so appear on no customer's page */}
+        <Card title="Addresses this store has stopped emailing" padded={false}>
+          <SuppressionList handle={handle} rows={suppressed} canWrite={canWrite} />
+        </Card>
 
         <Card title="Recent emails" padded={false}>
           {deliveries.length === 0 ? (

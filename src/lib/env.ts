@@ -59,6 +59,11 @@ export function checkEnv(env: Env = process.env): EnvReport {
     if (!isSet(env, "CRON_SECRET")) {
       warnings.push("CRON_SECRET is not set: /api/cron/jobs refuses every call, so the job queue (emails, webhook retries, campaign sends) never drains.");
     }
+    if (!isSet(env, "RESEND_WEBHOOK_SECRET")) {
+      warnings.push(
+        "RESEND_WEBHOOK_SECRET is not set: /api/email/webhook refuses every call (correctly — it is the only door), so every bounce and spam complaint is discarded and dead addresses keep being mailed.",
+      );
+    }
     for (const [name, cost] of DERIVED_SECRETS) {
       if (!isSet(env, name)) warnings.push(`${name} is not set and falls back to BETTER_AUTH_SECRET: ${cost}.`);
     }

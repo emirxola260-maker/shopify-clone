@@ -4,7 +4,21 @@ import { db } from "@/server/db";
 import { UserError } from "@/lib/action";
 import { saveProduct } from "@/server/modules/products";
 import { orderTotals, placeOrder, type PlaceOrderDiscountApplication, type PlaceOrderInput, type PlaceOrderLine, type PlaceOrderShipping, type PlaceOrderTaxLine } from "@/server/modules/orders/place";
-import { cancelFulfillment, cancelOrder, capturePayment, createFulfillment, createRefund, markAsPaid, previewRefund, updateTracking } from "@/server/modules/orders/operations";
+import {
+  cancelFulfillment,
+  cancelOrder,
+  capturePayment,
+  createFulfillment,
+  createRefund,
+  holdFulfillmentOrder,
+  markAsPaid,
+  previewRefund,
+  releaseFulfillmentHold,
+  updateTracking,
+} from "@/server/modules/orders/operations";
+import { editOrder } from "@/server/modules/orders/edit";
+import { getOrderDetail } from "@/server/modules/orders/queries";
+import { buildOrderView, loadOrderExtras } from "@/app/(platform)/store/[handle]/orders/[id]/_components/order-view";
 import type { ProductInput, VariantInput } from "@/lib/schemas/product";
 import { createTestStore } from "../support/fixtures";
 import { handleStripeEvent } from "@/server/modules/checkout";
@@ -1237,5 +1251,268 @@ describe("review fixes", () => {
     const order = await loadOrder(placed.orderId);
     expect([order.currentSubtotalPrice, order.currentShippingPrice, order.currentTotalTax, order.currentTotalPrice]).toEqual([0, 0, 0, 0]);
     expect(order.totalRefunded).toBe(500);
+  });
+});
+
+// ───────────── fulfillment holds ─────────────
+
+/**
+ * A hold belongs to one fulfillment order, not to the order and not to a line item — which is what
+ * makes holding one shipment of a line that ships from two locations leave the other fulfillable.
+ * The transitions themselves are the engine's (Appendix B.2, unit-tested); what is pinned here is
+ * that the service applies them against the real rows: the status a release returns to, the holds
+ * the order writer places automatically, and the createFulfillment guard that made this screen
+ * necessary in the first place.
+ */
+describe("fulfillment holds", () => {
+  /** Every fulfillment order of an order, highest-priority location first, with all its holds. */
+  const shipmentsOf = (orderId: string) =>
+    db.fulfillmentOrder.findMany({
+      where: { orderId },
+      orderBy: [{ assignedLocation: { fulfillmentPriority: "asc" } }, { createdAt: "asc" }],
+      include: { lineItems: true, holds: { orderBy: { createdAt: "asc" } } },
+    });
+
+  /** Fulfill units of one named fulfillment order (the shared `fulfill` picks the only open one). */
+  async function fulfillFrom(orderId: string, fulfillmentOrderId: string, lines: { lineItemId: string; quantity: number }[]) {
+    const fo = await db.fulfillmentOrder.findUniqueOrThrow({ where: { id: fulfillmentOrderId }, include: { lineItems: true } });
+    return createFulfillment(
+      ctx.store.id,
+      orderId,
+      { fulfillmentOrderId, lines: lines.map((l) => ({ fulfillmentOrderLineItemId: fo.lineItems.find((x) => x.lineItemId === l.lineItemId)!.id, quantity: l.quantity })), notifyCustomer: false },
+      null,
+    );
+  }
+
+  /** A single-variant product stocked at more than one location, so routing has something to split. */
+  async function makeStockedVariant(title: string, inventory: { locationId: string; available: number }[]) {
+    const { id } = await saveProduct(ctx.store.id, null, product({ title, variants: [variant({ inventory })] }));
+    return db.productVariant.findFirstOrThrow({ where: { productId: id }, include: { product: true, inventoryItem: true } });
+  }
+
+  const holdsOf = (fo: { holds: { reason: string; reasonNotes: string | null; releasedAt: Date | null }[] }) =>
+    fo.holds.map((h) => [h.reason, h.reasonNotes, h.releasedAt === null] as const);
+
+  const messagesOf = async (orderId: string, action: string) => (await orderEvents(orderId)).filter((e) => e.action === action).map((e) => e.message);
+
+  /** The order page's own view model, built the way the page builds it — the card reads this, not the rows. */
+  async function orderView(orderId: string) {
+    const detail = await getOrderDetail(ctx.store.id, orderId);
+    if (!detail) throw new Error(`no order ${orderId}`);
+    const extras = await loadOrderExtras(ctx.store.id, detail.order);
+    return buildOrderView(detail, { handle: "demo", timeZone: "UTC", imageFor: extras.imageFor, customerOrdinal: extras.customerOrdinal, draftOrder: extras.draftOrder, disputes: extras.disputes });
+  }
+
+  it("holds a shipment by hand, refuses to fulfill it, and releases it back to where it was", async () => {
+    const v = await makeVariant("Hold Tee", { available: 10 });
+    const placed = await place(orderInput({ lines: [line(v, 3)], payment: PAID }));
+    let order = await loadOrder(placed.orderId);
+    const li = order.lineItems[0];
+    const foId = order.fulfillmentOrders[0].id;
+
+    await holdFulfillmentOrder(ctx.store.id, foId, "INCORRECT_ADDRESS", "Buyer moved house", null);
+    order = await loadOrder(placed.orderId);
+    expect(order.fulfillmentOrders[0].status).toBe("ON_HOLD");
+    expect(order.fulfillmentStatus).toBe("ON_HOLD");
+    expect(holdsOf(order.fulfillmentOrders[0])).toEqual([["INCORRECT_ADDRESS", "Buyer moved house", true]]);
+    // a hold moves no stock: the units stay committed for this order
+    expect(await stock(v.inventoryItemId)).toEqual({ available: 7, committed: 3 });
+    expect(await messagesOf(placed.orderId, "fulfillment_hold")).toEqual(["Fulfillment put on hold: Incorrect address — Buyer moved house"]);
+
+    // the guard the fulfill screen has always had, now with a control that can clear it
+    expect(await userError(fulfillFrom(placed.orderId, foId, [{ lineItemId: li.id, quantity: 1 }]))).toMatch(/Release the hold/);
+
+    const first = (await shipmentsOf(placed.orderId))[0].holds[0];
+    await releaseFulfillmentHold(ctx.store.id, first.id, null);
+    order = await loadOrder(placed.orderId);
+    expect(order.fulfillmentOrders[0].status).toBe("OPEN");
+    expect(order.fulfillmentStatus).toBe("UNFULFILLED");
+    expect(holdsOf(order.fulfillmentOrders[0])).toEqual([["INCORRECT_ADDRESS", "Buyer moved house", false]]);
+    expect(await messagesOf(placed.orderId, "fulfillment_hold_released")).toEqual(["Hold released: Incorrect address"]);
+
+    // a partly shipped fulfillment order resumes as IN_PROGRESS, not OPEN
+    await fulfillFrom(placed.orderId, foId, [{ lineItemId: li.id, quantity: 1 }]);
+    await holdFulfillmentOrder(ctx.store.id, foId, "HIGH_RISK_OF_FRAUD", null, null);
+    await holdFulfillmentOrder(ctx.store.id, foId, "OTHER", "Waiting for the buyer to call back", null);
+    order = await loadOrder(placed.orderId);
+    expect(order.fulfillmentOrders[0].status).toBe("ON_HOLD");
+    // shipped units outrank the hold in the order's own status
+    expect(order.fulfillmentStatus).toBe("PARTIALLY_FULFILLED");
+
+    const stacked = (await shipmentsOf(placed.orderId))[0].holds.filter((h) => h.releasedAt === null);
+    expect(stacked.map((h) => h.reason)).toEqual(["HIGH_RISK_OF_FRAUD", "OTHER"]);
+    // one of two released: the second hold still holds the shipment
+    await releaseFulfillmentHold(ctx.store.id, stacked[0].id, null);
+    expect((await shipmentsOf(placed.orderId))[0].status).toBe("ON_HOLD");
+    await releaseFulfillmentHold(ctx.store.id, stacked[1].id, null);
+    order = await loadOrder(placed.orderId);
+    expect(order.fulfillmentOrders[0].status).toBe("IN_PROGRESS");
+
+    await fulfillFrom(placed.orderId, foId, [{ lineItemId: li.id, quantity: 2 }]);
+    order = await loadOrder(placed.orderId);
+    expect([order.fulfillmentOrders[0].status, order.fulfillmentStatus]).toEqual(["CLOSED", "FULFILLED"]);
+    expect(await stock(v.inventoryItemId)).toEqual({ available: 7, committed: 0 });
+  });
+
+  it("holds one shipment of a split line and leaves the other one fulfillable", async () => {
+    const annex = await db.location.create({ data: { storeId: ctx.store.id, name: "Hold Annex", countryCode: "US", fulfillmentPriority: 1 } });
+    const v = await makeStockedVariant("Split Hold Tee", [
+      { locationId: ctx.location.id, available: 3 },
+      { locationId: annex.id, available: 2 },
+    ]);
+    const placed = await place(orderInput({ lines: [line(v, 4)], payment: PAID }));
+    const li = (await loadOrder(placed.orderId)).lineItems[0];
+    let fos = await shipmentsOf(placed.orderId);
+    // one line item, two shipments: three units here, the fourth from the annex
+    expect(fos.map((f) => [f.assignedLocationId, f.lineItems[0].lineItemId, f.lineItems[0].remainingQuantity, f.status])).toEqual([
+      [ctx.location.id, li.id, 3, "OPEN"],
+      [annex.id, li.id, 1, "OPEN"],
+    ]);
+
+    await holdFulfillmentOrder(ctx.store.id, fos[0].id, "HIGH_RISK_OF_FRAUD", null, null);
+    let order = await loadOrder(placed.orderId);
+    fos = await shipmentsOf(placed.orderId);
+    expect(fos.map((f) => f.status)).toEqual(["ON_HOLD", "OPEN"]);
+    // only one of the two open shipments is held, so the order is not "On hold"
+    expect(order.fulfillmentStatus).toBe("UNFULFILLED");
+
+    // the other shipment goes out while the first is still held
+    await fulfillFrom(placed.orderId, fos[1].id, [{ lineItemId: li.id, quantity: 1 }]);
+    order = await loadOrder(placed.orderId);
+    fos = await shipmentsOf(placed.orderId);
+    expect(fos.map((f) => f.status)).toEqual(["ON_HOLD", "CLOSED"]);
+    expect([order.fulfillmentStatus, order.lineItems[0].fulfilledQuantity]).toEqual(["PARTIALLY_FULFILLED", 1]);
+    expect(await userError(fulfillFrom(placed.orderId, fos[0].id, [{ lineItemId: li.id, quantity: 3 }]))).toMatch(/Release the hold/);
+
+    await releaseFulfillmentHold(ctx.store.id, fos[0].holds[0].id, null);
+    expect((await shipmentsOf(placed.orderId))[0].status).toBe("OPEN");
+    await fulfillFrom(placed.orderId, fos[0].id, [{ lineItemId: li.id, quantity: 3 }]);
+    order = await loadOrder(placed.orderId);
+    expect(order.fulfillmentStatus).toBe("FULFILLED");
+    expect(order.lineItems[0].fulfilledQuantity).toBe(4);
+  });
+
+  it("refuses a hold on a fulfilled shipment, on a cancelled order and from another store", async () => {
+    const v = await makeVariant("Closed Hold Tee", { available: 10 });
+    const shipped = await place(orderInput({ lines: [line(v, 1)], payment: PAID }));
+    const li = (await loadOrder(shipped.orderId)).lineItems[0];
+    await fulfill(shipped.orderId, [{ lineItemId: li.id, quantity: 1 }]);
+    const closed = (await shipmentsOf(shipped.orderId))[0];
+    expect(closed.status).toBe("CLOSED");
+    expect(await userError(holdFulfillmentOrder(ctx.store.id, closed.id, "OTHER", null, null))).toMatch(/already been fulfilled/);
+
+    const cancelled = await place(orderInput({ lines: [line(v, 1)] }));
+    const cancelledFo = (await shipmentsOf(cancelled.orderId))[0];
+    await cancelOrder(ctx.store.id, cancelled.orderId, { reason: "CUSTOMER", refund: false, restock: true, notifyCustomer: false }, null);
+    expect(await userError(holdFulfillmentOrder(ctx.store.id, cancelledFo.id, "OTHER", null, null))).toMatch(/Cancelled orders/);
+
+    // another tenant cannot reach it at all
+    const open = await place(orderInput({ lines: [line(v, 1)], payment: PAID }));
+    const openFo = (await shipmentsOf(open.orderId))[0];
+    expect(await userError(holdFulfillmentOrder(other.store.id, openFo.id, "OTHER", null, null))).toMatch(/not found/);
+    // and the system's own reasons are not staff's to write
+    await expect(holdFulfillmentOrder(ctx.store.id, openFo.id, "AWAITING_PAYMENT" as never, null, null)).rejects.toThrow();
+    expect((await shipmentsOf(open.orderId))[0].holds).toEqual([]);
+  });
+
+  it("keeps the automatic holds automatic: payment holds wait for the money, stock holds can be released", async () => {
+    const v = await makeVariant("Automatic Hold Tee", { available: 1, policy: "DENY" });
+    const unpaid = await place(orderInput({ lines: [line(v, 1)], holdUnpaid: true }));
+    const payHold = (await shipmentsOf(unpaid.orderId))[0].holds[0];
+    expect(payHold.reason).toBe("AWAITING_PAYMENT");
+    // staff cannot hand-release an order into a shipment nobody has paid for
+    expect(await userError(releaseFulfillmentHold(ctx.store.id, payHold.id, null))).toMatch(/marked as paid/);
+    await markAsPaid(ctx.store.id, unpaid.orderId, null);
+    expect((await shipmentsOf(unpaid.orderId))[0].status).toBe("OPEN");
+    expect(await userError(releaseFulfillmentHold(ctx.store.id, payHold.id, null))).toMatch(/already been released/);
+
+    // the out-of-stock hold the order writer places on the Stripe path has no automatic release, so
+    // staff clear it themselves once the stock is found
+    const oversold = await place(orderInput({ lines: [line(v, 2)], payment: card(5000), paymentTaken: true }));
+    const stockHold = (await shipmentsOf(oversold.orderId))[0];
+    expect([stockHold.status, stockHold.holds[0].reason]).toEqual(["ON_HOLD", "INVENTORY_OUT_OF_STOCK"]);
+    await releaseFulfillmentHold(ctx.store.id, stockHold.holds[0].id, null);
+    const order = await loadOrder(oversold.orderId);
+    expect([order.fulfillmentOrders[0].status, order.fulfillmentStatus]).toEqual(["OPEN", "UNFULFILLED"]);
+    expect(await messagesOf(oversold.orderId, "fulfillment_hold_released")).toEqual(["Hold released: Inventory out of stock"]);
+  });
+
+  it("releases back to SCHEDULED while the fulfil date is still ahead, and to OPEN once it has passed", async () => {
+    const v = await makeVariant("Scheduled Hold Tee", { available: 5 });
+    const placed = await place(orderInput({ lines: [line(v, 1)], payment: PAID }));
+    const foId = (await shipmentsOf(placed.orderId))[0].id;
+    // Nothing writes fulfillAt yet — scheduling is the deferred half of this cluster — so the branch
+    // in statusAfterHoldReleased is pinned here against a date written by hand, and a release that
+    // stopped honouring it would be caught before the scheduling screen exists to notice.
+    await db.fulfillmentOrder.update({ where: { id: foId }, data: { fulfillAt: new Date(Date.now() + 7 * 86_400_000) } });
+    await holdFulfillmentOrder(ctx.store.id, foId, "OTHER", null, null);
+    await releaseFulfillmentHold(ctx.store.id, (await shipmentsOf(placed.orderId))[0].holds[0].id, null);
+    let order = await loadOrder(placed.orderId);
+    expect([order.fulfillmentOrders[0].status, order.fulfillmentStatus]).toEqual(["SCHEDULED", "SCHEDULED"]);
+
+    await db.fulfillmentOrder.update({ where: { id: foId }, data: { fulfillAt: new Date(Date.now() - 86_400_000) } });
+    await holdFulfillmentOrder(ctx.store.id, foId, "OTHER", null, null);
+    const held = (await shipmentsOf(placed.orderId))[0].holds.filter((h) => h.releasedAt === null);
+    await releaseFulfillmentHold(ctx.store.id, held[0].id, null);
+    order = await loadOrder(placed.orderId);
+    expect([order.fulfillmentOrders[0].status, order.fulfillmentStatus]).toEqual(["OPEN", "UNFULFILLED"]);
+  });
+
+  /**
+   * A payment hold on an order that owes nothing.
+   *
+   * `markAsPaid` releases AWAITING_PAYMENT holds, and refuses an order with no outstanding balance —
+   * so a balance that reaches zero any other way (here: an edit takes the priced line off an unpaid
+   * order) leaves a hold that the automatic path can no longer clear. The order page's card hides
+   * the Release button for every hold it thinks the payment owns, so the flag it reads has to mean
+   * "the payment will clear this", not "the payment path placed it", or the shipment is ON_HOLD for
+   * ever with no control anywhere that can move it.
+   */
+  it("offers a hand release for a payment hold once the order owes nothing", async () => {
+    const priced = await makeVariant("Zero Balance Tee", { available: 5 });
+    const free = await makeVariant("Free Gift", { price: 0, available: 5 });
+    const placed = await place(orderInput({ email: "zero-balance@example.com", lines: [line(priced, 1), line(free, 1)], holdUnpaid: true }));
+    let fo = (await shipmentsOf(placed.orderId))[0];
+    expect([fo.status, fo.holds[0].reason, fo.holds[0].releasedAt]).toEqual(["ON_HOLD", "AWAITING_PAYMENT", null]);
+    // while there is a balance the card points at Mark as paid, and the hold refuses a hand release
+    expect((await orderView(placed.orderId)).fulfillmentOrders[0].holds.map((h) => h.releasedByPayment)).toEqual([true]);
+    expect(await userError(releaseFulfillmentHold(ctx.store.id, fo.holds[0].id, null))).toMatch(/marked as paid/);
+
+    const pricedLine = (await loadOrder(placed.orderId)).lineItems.find((l) => l.variantId === priced.id)!;
+    await editOrder(ctx.store.id, placed.orderId, { id: randomUUID(), additions: [], removals: [{ lineItemId: pricedLine.id, quantity: 1 }] }, null);
+
+    const order = await loadOrder(placed.orderId);
+    expect(order.totalOutstanding).toBe(0);
+    fo = (await shipmentsOf(placed.orderId))[0];
+    expect([fo.status, fo.holds.filter((h) => h.releasedAt === null).map((h) => h.reason)]).toEqual(["ON_HOLD", ["AWAITING_PAYMENT"]]);
+    // the automatic release has nothing left to do, so it is not the way out any more
+    expect(await userError(markAsPaid(ctx.store.id, placed.orderId, null))).toMatch(/no outstanding balance/);
+
+    // …and the card now offers Release, which is exactly what the service will allow
+    expect((await orderView(placed.orderId)).fulfillmentOrders[0].holds.map((h) => [h.reason, h.releasedByPayment])).toEqual([["Awaiting payment", false]]);
+    await releaseFulfillmentHold(ctx.store.id, fo.holds[0].id, null);
+    expect((await shipmentsOf(placed.orderId))[0].status).toBe("OPEN");
+    expect(await messagesOf(placed.orderId, "fulfillment_hold_released")).toEqual(["Hold released: Awaiting payment"]);
+  });
+
+  it("says who held the shipment and who released it, staff member or app", async () => {
+    const v = await makeVariant("Attributed Hold Tee", { available: 4 });
+    const placed = await place(orderInput({ lines: [line(v, 1)], payment: PAID }));
+    const foId = (await shipmentsOf(placed.orderId))[0].id;
+
+    await holdFulfillmentOrder(ctx.store.id, foId, "OTHER", "Buyer asked us to wait", { kind: "user", id: "staff-dana", name: "Dana Reed" });
+    // a bare user id is an actor too (staff/actor.ts), and it is what the Admin API's services pass
+    await releaseFulfillmentHold(ctx.store.id, (await shipmentsOf(placed.orderId))[0].holds[0].id, "staff-morgan");
+
+    const rows = (await orderEvents(placed.orderId)).filter((e) => e.action.startsWith("fulfillment_hold"));
+    expect(rows.map((e) => [e.action, e.userId, e.attributeToUser, e.attributeToApp])).toEqual([
+      ["fulfillment_hold", "staff-dana", true, false],
+      ["fulfillment_hold_released", "staff-morgan", true, false],
+    ]);
+
+    // and an app acting through the Admin API is named as the app, not as whoever made its token
+    await holdFulfillmentOrder(ctx.store.id, foId, "HIGH_RISK_OF_FRAUD", null, { kind: "app", title: "Fraud Watch" });
+    const byApp = (await orderEvents(placed.orderId)).filter((e) => e.action === "fulfillment_hold").at(-1)!;
+    expect([byApp.userId, byApp.attributeToUser, byApp.attributeToApp, byApp.appTitle]).toEqual([null, false, true, "Fraud Watch"]);
   });
 });

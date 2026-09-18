@@ -18,9 +18,12 @@ import {
   OrderStatusInputError,
   financialAggregates,
   fulfillEventFor,
+  fulfillmentHoldReasonLabel,
   fulfillmentStatus as deriveFulfillmentStatus,
+  isManualHoldReason,
   nextFulfillmentOrderStatus,
   orderShouldClose,
+  type ManualFulfillmentHoldReason,
 } from "@/lib/commerce/order-status";
 import { distributeRefundAcrossTransactions, suggestRefund, type RefundRequest } from "@/lib/commerce/refunds";
 import { refundedFulfilledUnits, restockableFulfilledUnits, type ReturnState } from "@/lib/commerce/returns";
@@ -457,6 +460,94 @@ export async function addFulfillmentEvent(storeId: string, fulfillmentId: string
     }
   });
   return done(storeId, f.orderId);
+}
+
+// ───────────────────────── fulfillment holds ─────────────────────────
+
+/**
+ * Put one shipment on hold (Shopify "Hold fulfillment").
+ *
+ * A hold belongs to a fulfillment order, not to the order and not to a line: a line that ships from
+ * two locations has two of them, and holding the one with the wrong address on it must leave the
+ * other free to go out. Nothing moves — the units stay committed exactly where they were — and the
+ * only consequence is the status, which `createFulfillment` above already refuses to ship from.
+ *
+ * `reason` is one of the three staff reasons (MANUAL_FULFILLMENT_HOLD_REASONS); the other two
+ * values of the enum are the order writer's and markAsPaid's, which releases AWAITING_PAYMENT by
+ * itself. `actor` is the staff member or app (a bare user id is one, see staff/actor.ts).
+ */
+export async function holdFulfillmentOrder(storeId: string, fulfillmentOrderId: string, reason: ManualFulfillmentHoldReason, notes: string | null, actor: ActorInput) {
+  // the action layer parses its input, so this is the guard for anything that does not
+  if (!isManualHoldReason(reason)) throw new UserError("Choose a reason for the hold");
+  const reasonNotes = notes?.trim().slice(0, 500) || null;
+  const found = await db.fulfillmentOrder.findFirst({ where: { id: fulfillmentOrderId, storeId }, select: { orderId: true } });
+  if (!found) throw new UserError("Fulfillment not found");
+  await db.$transaction(async (tx) => {
+    await lockOrder(tx, storeId, found.orderId);
+    // re-read under the lock: a fulfillment or a cancellation may have closed it a moment ago
+    const fo = await tx.fulfillmentOrder.findUniqueOrThrow({ where: { id: fulfillmentOrderId }, include: { order: { select: { cancelledAt: true } } } });
+    if (fo.order.cancelledAt) throw new UserError("Cancelled orders can't be put on hold");
+    let status;
+    try {
+      // several holds may stack on one shipment (the engine allows HOLD from ON_HOLD), and each is
+      // released on its own: the shipment leaves ON_HOLD when the last of them goes
+      status = nextFulfillmentOrderStatus(fo.status, "HOLD");
+    } catch (e) {
+      if (e instanceof IllegalFulfillmentOrderTransitionError) {
+        throw new UserError(fo.status === "CLOSED" ? "These items have already been fulfilled, so they can't be put on hold" : "These items can't be put on hold right now");
+      }
+      throw e;
+    }
+    await tx.fulfillmentHold.create({ data: { storeId, fulfillmentOrderId: fo.id, reason, reasonNotes } });
+    await tx.fulfillmentOrder.update({ where: { id: fo.id }, data: { status } });
+    await logOrderEvent(tx, storeId, found.orderId, "fulfillment_hold", `Fulfillment put on hold: ${fulfillmentHoldReasonLabel(reason)}${reasonNotes ? ` — ${reasonNotes}` : ""}`, { actor });
+    // the order's own fulfillment status follows (ON_HOLD once every open shipment is held), and
+    // with it the orders/updated a receiver hears: a fulfillment-order change has no topic of its own
+    await recomputeOrder(tx, found.orderId);
+  }, TX_OPTIONS);
+  return done(storeId, found.orderId);
+}
+
+/**
+ * Release one hold. The shipment goes back to the status it would have had without it (Appendix B.2
+ * `statusAfterHoldReleased`): ON_HOLD while another hold remains, IN_PROGRESS when part of it has
+ * already shipped, SCHEDULED while its fulfillAt is still ahead, OPEN otherwise.
+ *
+ * The payment hold is the payment's to release. `markAsPaid` clears it the moment the money is
+ * recorded, so clearing it by hand would be the one way to push an unpaid order back into the fulfil
+ * queue behind that path's back — and the merchant's own control for it is "Mark as paid".
+ */
+export async function releaseFulfillmentHold(storeId: string, holdId: string, actor: ActorInput) {
+  const found = await db.fulfillmentHold.findFirst({ where: { id: holdId, storeId }, select: { fulfillmentOrder: { select: { orderId: true } } } });
+  if (!found) throw new UserError("Hold not found");
+  const orderId = found.fulfillmentOrder.orderId;
+  await db.$transaction(async (tx) => {
+    await lockOrder(tx, storeId, orderId);
+    // re-read under the lock: marking the order as paid may have released this very hold meanwhile
+    const hold = await tx.fulfillmentHold.findUniqueOrThrow({
+      where: { id: holdId },
+      include: { fulfillmentOrder: { include: { order: { select: { cancelledAt: true, totalOutstanding: true } }, holds: { where: { releasedAt: null }, select: { id: true } } } } },
+    });
+    const fo = hold.fulfillmentOrder;
+    if (hold.releasedAt) throw new UserError("This hold has already been released");
+    if (fo.order.cancelledAt) throw new UserError("This order was cancelled");
+    if (hold.reason === "AWAITING_PAYMENT" && fo.order.totalOutstanding > 0) throw new UserError("This hold is released when the order is marked as paid");
+    await tx.fulfillmentHold.update({ where: { id: holdId }, data: { releasedAt: new Date() } });
+    // a shipment that was closed or cancelled while it was held keeps the status it has: there is
+    // nothing to release it into, and RELEASE_HOLD is legal from ON_HOLD only (markAsPaid, above,
+    // guards the same way)
+    if (fo.status === "ON_HOLD") {
+      const hasFulfillments = (await tx.fulfillment.count({ where: { fulfillmentOrderId: fo.id, status: "SUCCESS" } })) > 0;
+      const activeHoldsAfter = fo.holds.filter((h) => h.id !== holdId).length;
+      await tx.fulfillmentOrder.update({
+        where: { id: fo.id },
+        data: { status: nextFulfillmentOrderStatus("ON_HOLD", "RELEASE_HOLD", { activeHoldsAfter, hasFulfillments, fulfillAt: fo.fulfillAt, now: new Date() }) },
+      });
+    }
+    await logOrderEvent(tx, storeId, orderId, "fulfillment_hold_released", `Hold released: ${fulfillmentHoldReasonLabel(hold.reason)}`, { actor });
+    await recomputeOrder(tx, orderId);
+  }, TX_OPTIONS);
+  return done(storeId, orderId);
 }
 
 // ───────────────────────── refunds ─────────────────────────

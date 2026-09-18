@@ -1,7 +1,8 @@
 import { notFound } from "next/navigation";
 import { requireStoreOrRedirect } from "@/server/session";
 import { customerTagSuggestions, getCustomerProfile } from "@/server/modules/customers";
-import { dateLabel } from "@/lib/customers/format";
+import { emailSuppression, suppressionReasonText } from "@/server/modules/notifications/suppression";
+import { dateLabel, longDateLabel } from "@/lib/customers/format";
 import { MetafieldsCard } from "@/components/admin/metafields/metafields-card";
 import { loadMetafieldCard } from "@/server/modules/metafields/card";
 import { suspended } from "@/components/suspended";
@@ -24,10 +25,17 @@ export default suspended(async function CustomerPage({ params }: PageProps<"/sto
   const profile = await getCustomerProfile(store.id, id);
   if (!profile) notFound();
 
-  const [{ canWrite }, tagSuggestions, metafields] = await Promise.all([customerPermissions(handle), customerTagSuggestions(store.id), loadMetafieldCard(store.id, "CUSTOMER", id)]);
+  const [{ canWrite }, tagSuggestions, metafields, suppressed] = await Promise.all([
+    customerPermissions(handle),
+    customerTagSuggestions(store.id),
+    loadMetafieldCard(store.id, "CUSTOMER", id),
+    // why none of this store's email reaches them, when that is the answer (src/server/modules/notifications/suppression.ts)
+    emailSuppression(store.id, profile.customer.email),
+  ]);
   // request-time (the session check above made this render dynamic): relative labels
   const now = new Date();
   const view = buildProfileView(profile, { handle, timeZone: store.ianaTimezone, now });
+  const suppression = suppressed ? { reasonLabel: suppressionReasonText(suppressed.reason), sinceLabel: longDateLabel(suppressed.createdAt, store.ianaTimezone) } : null;
   const todayLabel = dateLabel(now, store.ianaTimezone);
   const yesterdayLabel = dateLabel(new Date(now.getTime() - 86_400_000), store.ianaTimezone);
   const currency = store.currencyCode;
@@ -51,7 +59,7 @@ export default suspended(async function CustomerPage({ params }: PageProps<"/sto
             custom fields stay editable: they are the store's own notes about the row, not the person.
           */}
           <ContactCard handle={handle} customerId={view.id} contact={view.contact} canWrite={canWrite && !view.marketing.redacted} />
-          <MarketingCard handle={handle} customerId={view.id} marketing={view.marketing} canWrite={canWrite} />
+          <MarketingCard handle={handle} customerId={view.id} marketing={view.marketing} suppression={suppression} canWrite={canWrite} />
           <AddressesCard
             handle={handle}
             customerId={view.id}

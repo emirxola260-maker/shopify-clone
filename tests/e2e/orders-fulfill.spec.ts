@@ -63,6 +63,70 @@ function holdFulfillmentOrders(orderId: string, notes: string) {
     }`);
 }
 
+type Shipment = { inventoryItemId: string; locationId: string; quantity: number; available: number; committed: number };
+
+/** The stock levels an order's shipments draw on, as they stand right now. */
+function shipmentStock(orderId: string): Shipment[] {
+  return JSON.parse(
+    withDb(`
+      const rows = await db.fulfillmentOrderLineItem.findMany({
+        where: { fulfillmentOrder: { orderId: ${JSON.stringify(orderId)} } },
+        select: { inventoryItemId: true, totalQuantity: true, fulfillmentOrder: { select: { assignedLocationId: true } } },
+      });
+      const out = [];
+      for (const r of rows) {
+        if (!r.inventoryItemId) continue;
+        const locationId = r.fulfillmentOrder.assignedLocationId;
+        const level = await db.inventoryLevel.findUnique({
+          where: { inventoryItemId_locationId: { inventoryItemId: r.inventoryItemId, locationId } },
+          select: { available: true, committed: true },
+        });
+        out.push({ inventoryItemId: r.inventoryItemId, locationId, quantity: r.totalQuantity, ...level });
+      }
+      console.log(JSON.stringify(out));`),
+  ) as Shipment[];
+}
+
+/**
+ * Put the demo store back: the order goes (its fulfillment orders, holds and fulfillments with it)
+ * and the units it took out of `available` at placement go back on the shelf. Stock is asserted as
+ * deltas rather than absolutes because the order fixture tops the demo catalogue up as it goes.
+ *
+ * Both halves matter, because deleting an order moves no stock at all — every movement in this app
+ * goes through `moveInventory`. Placement did `available -q, committed +q`; only a fulfillment moves
+ * the `committed` half back. So the units still committed when cleanup runs — every unit, if an
+ * assertion failed before the shipment went out — have to be handed back too, or the demo store is
+ * left holding stock committed to an order that no longer exists and `available + committed` quietly
+ * exceeds what is on the shelf for that variant.
+ */
+function removeOrder(orderId: string, shipments: Shipment[]) {
+  withDb(`
+    const open = await db.fulfillmentOrderLineItem.findMany({
+      where: { fulfillmentOrder: { orderId: ${JSON.stringify(orderId)} } },
+      select: { inventoryItemId: true, remainingQuantity: true, fulfillmentOrder: { select: { assignedLocationId: true } } },
+    });
+    const stillCommitted = new Map();
+    for (const l of open) {
+      if (!l.inventoryItemId || !l.remainingQuantity) continue;
+      const key = l.inventoryItemId + "@" + l.fulfillmentOrder.assignedLocationId;
+      stillCommitted.set(key, (stillCommitted.get(key) ?? 0) + l.remainingQuantity);
+    }
+    const back = new Map();
+    for (const s of ${JSON.stringify(shipments)}) {
+      const key = s.inventoryItemId + "@" + s.locationId;
+      back.set(key, (back.get(key) ?? 0) + s.quantity);
+    }
+
+    await db.order.delete({ where: { id: ${JSON.stringify(orderId)} } });
+    for (const [key, quantity] of back) {
+      const [inventoryItemId, locationId] = key.split("@");
+      await db.inventoryLevel.update({
+        where: { inventoryItemId_locationId: { inventoryItemId, locationId } },
+        data: { available: { increment: quantity }, committed: { decrement: stillCommitted.get(key) ?? 0 } },
+      });
+    }`);
+}
+
 /** Turn an order's fulfillment orders into local pickup, as checkout does for a pickup rate. */
 function makePickup(orderId: string, methodName: string) {
   withDb(`await db.fulfillmentOrder.updateMany({ where: { orderId: ${JSON.stringify(orderId)} }, data: { deliveryMethodType: "PICK_UP", deliveryMethodName: ${JSON.stringify(methodName)}, destinationId: null } });`);
@@ -255,6 +319,66 @@ test("fulfill items: a held fulfillment shows the hold reason and can't be fulfi
   // an unknown fulfillment order id is a 404, not somebody else's items
   await page.goto(`${APP_URL}/store/demo/orders/${order.orderId}/fulfill?fo=00000000-0000-0000-0000-000000000000`);
   await expect(page.getByText("This page could not be found.")).toBeVisible();
+});
+
+test("fulfill items: a merchant holds a shipment with a reason and a note, then releases it and fulfills", async ({ page }) => {
+  test.setTimeout(180_000);
+  const order = createOrder({ payment: "paid", lines: 1, quantity: 1 });
+  const orderPath = `/store/demo/orders/${order.orderId}`;
+  const onOrderPage = new RegExp(`${orderPath}$`);
+  // right after placement: the unit is committed to this order, and only the fulfillment below moves it
+  const before = shipmentStock(order.orderId);
+  expect(before).toHaveLength(1);
+
+  try {
+    await login(page);
+    await page.goto(`${APP_URL}${orderPath}`);
+
+    // ── the hold, from the order page ──
+    await page.getByRole("button", { name: "Hold fulfillment", exact: true }).click();
+    const dialog = page.getByRole("dialog");
+    await expect(dialog.getByRole("heading", { name: "Hold fulfillment" })).toBeVisible();
+    await dialog.getByLabel("Reason for the hold").selectOption("HIGH_RISK_OF_FRAUD");
+    await dialog.getByLabel("Note", { exact: true }).fill("Bank asked us to wait");
+    await dialog.getByRole("button", { name: "Hold fulfillment", exact: true }).click();
+
+    await expect(visibleText(page, "Fulfillment put on hold", true)).toBeVisible(); // toast
+    await expect(visibleText(page, "On hold: High risk of fraud (Bank asked us to wait)", true)).toBeVisible();
+    await expect(visibleText(page, "On hold", true)).toBeVisible(); // the order's own status
+    await expect(page.getByRole("button", { name: "Fulfill items", exact: true })).toBeDisabled();
+    await page.reload();
+    await expect(visibleText(page, "On hold: High risk of fraud (Bank asked us to wait)", true)).toBeVisible();
+    // and it is on the timeline (whose rows carry the staff member's name after the message)
+    await expect(visibleText(page, "Fulfillment put on hold: High risk of fraud — Bank asked us to wait")).toBeVisible();
+
+    // ── the fulfill screen refuses, and says where the control is ──
+    await page.goto(`${APP_URL}${orderPath}/fulfill`);
+    await expect(visibleText(page, "This fulfillment is on hold", true)).toBeVisible();
+    await expect(visibleText(page, "Reason: High risk of fraud — Bank asked us to wait", true)).toBeVisible();
+    await expect(visibleText(page, "Release the hold on the order page before fulfilling these items.", true)).toBeVisible();
+    await expect(page.getByRole("button", { name: "Fulfill items", exact: true })).toBeDisabled();
+
+    // ── the release, and then the shipment goes out ──
+    await page.goto(`${APP_URL}${orderPath}`);
+    await page.getByRole("button", { name: "Release the hold for High risk of fraud" }).click();
+    await expect(visibleText(page, "Hold released", true)).toBeVisible(); // toast
+    await expect(page.getByText("On hold: High risk of fraud (Bank asked us to wait)", { exact: true })).toHaveCount(0);
+    await expect(visibleText(page, "Unfulfilled", true)).toBeVisible();
+    await expect(visibleText(page, "Hold released: High risk of fraud")).toBeVisible(); // timeline
+
+    await page.getByRole("link", { name: "Fulfill items", exact: true }).click();
+    await expect(page.getByRole("heading", { level: 1, name: "Fulfill items" })).toBeVisible();
+    await page.getByRole("checkbox", { name: "Send a notification to the customer" }).uncheck();
+    await page.getByRole("button", { name: "Fulfill items", exact: true }).click();
+    await expect(page).toHaveURL(onOrderPage);
+    await expectOrderFulfilled(page);
+
+    // the hold moved no stock; only the fulfillment did, and only out of committed
+    const after = shipmentStock(order.orderId);
+    expect(after.map((s) => [s.available - before[0].available, s.committed - before[0].committed])).toEqual([[0, -before[0].quantity]]);
+  } finally {
+    removeOrder(order.orderId, before);
+  }
 });
 
 test("fulfill items: a pickup order is marked as ready for pickup, without tracking or a notification", async ({ page }) => {

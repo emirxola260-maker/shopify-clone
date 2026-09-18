@@ -14,6 +14,7 @@ const PRODUCTION = {
   BETTER_AUTH_URL: "https://shopcraft.example",
   ROOT_DOMAIN: "shopcraft.example",
   CRON_SECRET: "cron",
+  RESEND_WEBHOOK_SECRET: "whsec_c2lnbmluZw==",
   WEBHOOK_SECRET: "webhook",
   CAMPAIGN_SECRET: "campaign",
   GIFT_CARD_SECRET: "gift",
@@ -70,6 +71,19 @@ describe("checkEnv", () => {
     const { fatal, warnings } = checkEnv(without("CRON_SECRET"));
     expect(fatal).toEqual([]);
     expect(warnings.join(" ")).toMatch(/CRON_SECRET/);
+  });
+
+  /**
+   * The webhook refuses everything without its secret, which is the right default and completely
+   * silent: the deployment looks healthy while every bounce and complaint is thrown away and the
+   * store keeps mailing addresses that no longer exist. Only Resend's own dashboard would say so.
+   */
+  it("warns that a missing RESEND_WEBHOOK_SECRET means bounces are discarded", () => {
+    const { fatal, warnings } = checkEnv(without("RESEND_WEBHOOK_SECRET"));
+    expect(fatal).toEqual([]);
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain("RESEND_WEBHOOK_SECRET");
+    expect(warnings[0]).toMatch(/bounce/i);
   });
 
   it("warns when the s3 driver has nowhere to put or serve files", () => {
