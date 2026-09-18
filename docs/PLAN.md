@@ -153,6 +153,10 @@ Markets (multi-currency pricing per market, country routing), Admin API + Storef
 **Built:** the first five — webhooks (Appendix M), the Admin and Storefront APIs (N), markets (O), returns (P) and order editing (Q). Then, in a second pass, inventory transfers (Appendix R), product reviews (S) and basic email campaigns (T). **Not built:** Stripe-based subscriptions — deferred until real Stripe test keys exist, because without them the area reduces to an unpaid-order scheduler and a test suite that asserts our own assumptions about Stripe back to us; the design is kept with the other Phase 5 specs and nothing later depends on it. It stays on this list rather than moving to Appendix I, because it is still wanted.
 **Done when:** a merchant can register a webhook endpoint and watch signed deliveries arrive and retry, read and write the store over both HTTP APIs with a scoped token, sell the same catalogue at a market's own prices, take items back through a return that restocks and refunds, and add or remove items on a placed order with the money on both sides landing to the cent.
 
+### Phase 6 — Hardening tail
+Not new surface area: the gaps between what the app claims and what it does, found by building it for production and reading the whole tree against that build. Four kinds of work — the deployment itself (env validation that fails loudly, security headers, an error boundary, a health route, robots and sitemap), data lifetime (retention sweeps, cart cleanup, a real deletion path for a person's data), money and delivery correctness (gift cards held rather than charged last, chargebacks recorded, multi-location stock, campaigns that cannot mail a list twice, bounced addresses suppressed), and the features an admin screen already advertises but never sends (shipping notifications, fulfillment holds, best-selling sort, rest-of-world free shipping). Every item is provable against the local database or a unit test; each is small enough to build and verify on its own, and 24 of them run in five parallel groups after one schema pass.
+**Done when:** `pnpm build` completes with no error on a tree where a missing `ROOT_DOMAIN` under `NODE_ENV=production` refuses to boot rather than serving a dead site; the wave's tests pass — `pnpm typecheck`, `pnpm test` (the suite's one `it.fails` in `tests/unit/commerce/pricing.test.ts` now passing, plus the new retention, consent, notifications, sitemap, gift-card-hold, dispute and email-webhook cases) and the Playwright specs each item touched; and a store left running for a simulated year does not grow its analytics, job and delivery tables without bound.
+
 ## Phase 0 in detail
 
 Commands run from this folder (the folder name has spaces, so the app is scaffolded under a valid package name and moved to the root):
@@ -3644,3 +3648,156 @@ nothing references, on top of ten older ones in the same house pattern — every
 `raw: unknown` and parses with the schema value, so none of them ever had a consumer. All twenty are
 deleted, repo-wide in one pass rather than only in the new files, since the pattern is older than
 this wave.
+
+## Phase 6 — hardening tail: groundwork and build rules (2026-09-18)
+
+Phases 0–5 built the store. This wave asks the other question: what would break if somebody deployed
+it and then left it alone for a year. It started from a production build and a read-only inventory of
+the whole tree, which recorded **156 gaps**, deduplicated to **88 clusters**; **35** were shortlisted
+against a bar of "a real store hits this, and the fix is provable locally", and **31** survived
+verification against the code — the other four were refuted by reading the files they accused. Of the
+31, **24** are work items below, one (`cron-budget-and-hobby-docs`) is split between groundwork and
+the closing docs item, and one (`reconcile-counters`) is deferred with a reason. Nothing here is a
+feature the roadmap promised and skipped; every item is something the app already claims, in a screen
+or a comment or a doc, and does not do.
+
+Three groundwork items land first, in one pass by one hand, for the same reason Phase 5 and 5b did it:
+**no build item may edit `prisma/schema.prisma`, `prisma/migrations/`, the cron route's shape or the
+actor plumbing.** If a builder discovers it needs a column, it stops and asks rather than racing a
+second migration against the first.
+
+- **One schema pass, three migrations.** Enum *values* first and alone
+  (`20260918090000_phase6_enum_values`: `BOUNCED` and `COMPLAINED` on both `NotificationDeliveryStatus`
+  and `CampaignDeliveryStatus`), because Postgres refuses to use a value in the transaction that added
+  it and `migrate deploy` wraps each file in one — the same shape as the two enum-value migrations
+  before it. Then `20260918090100_phase6_groundwork` carries the rest: `GiftCardHold` (the money twin
+  of `InventoryReservation`, `@@unique([cartId, giftCardId])`), `Dispute` (store-scoped, keyed on
+  `stripeDisputeId` so a webhook redelivery is an upsert) plus `@@index([stripeChargeId])` on
+  `OrderTransaction` — a dispute names a charge, not always an intent — `EmailSuppression`
+  (`@@unique([storeId, email])` plus the folded unique below, reason `BOUNCED|COMPLAINED|MANUAL`), `Discount.includeRestOfWorld`
+  exactly as A.11 drafts it, `Review.email` made nullable, and three retention indexes
+  (`StorefrontEvent.occurredAt`, `NotificationDelivery.createdAt`, `Job(status, finishedAt)`) because
+  every existing index on those tables leads with `storeId` while the sweeps delete by a bare
+  timestamp. **No new `JobType` values**: every confirmed approach reuses `CART_CLEANUP` and
+  `STRIPE_EVENT_REPROCESS`, which are already in the enum. Then the one-statement
+  `20260918090200_phase6_email_suppression_fold`, for the reason the next bullet gives.
+- **Both new relations are required, which constrains the builder that uses them.** `Dispute.orderId`
+  is `String` with `onDelete: Cascade`, not nullable — so `stripe-webhook-resilience` must resolve the
+  order from the charge (`OrderTransaction.stripeChargeId`, indexed here for exactly that) or the
+  payment intent *before* it writes, and return `IGNORED` when it cannot, the way `syncRefund` already
+  does at `src/server/modules/checkout/stripe-orders.ts:196`. A dispute against no order is not a row
+  this schema can hold. `GiftCardHold.cartId` is required and cascades too: a hold belongs to a cart
+  and to nothing else, there is no `draftOrderId`, so the manual-adjustment and draft-order paths take
+  no hold at all. The consequence crosses two group-2 items and needs a word between their builders:
+  when `retention-sweeps`' `CART_CLEANUP` deletes a swept cart, the cart's holds go with it, and the
+  only surviving trail of the money is the `DEBIT`/`CREDIT` `GiftCardTransaction` pair — so the sweep
+  releases an unconsumed hold before it deletes the cart, not after.
+- **The customer email fold is a second index, not a replacement.** The design said to drop
+  `Customer_storeId_email_key` and recreate it over `lower("email")`. That is wrong here: Prisma
+  manages that unique, the generated client's `storeId_email` compound selector is built from it, and
+  every future `migrate diff` would try to put it back. So the plain unique **stays** and a hand-written
+  `Customer_storeId_email_lower_key` sits beside it — `("storeId", lower("email")) WHERE "email" IS NOT
+  NULL`, partial because a redacted customer's email is nulled and many such rows must coexist. The
+  precedent is one file over: `AccessToken_live_name_per_store_kind`
+  (`20260916130100_phase5_groundwork/migration.sql:341`). The `@@unique` keeps the
+  `// -- migration SQL:` comment the schema already uses for constraints Prisma cannot express. A SQL
+  check proved no store holds two customers whose emails differ only by case, and the migration opens
+  with a `DO` block that **raises with the store id and the folded address** if one ever does, rather
+  than letting Postgres fail on a ctid nobody can act on. `EmailSuppression` gets the identical
+  treatment in `20260918090200_phase6_email_suppression_fold`, and for the identical reason: its model
+  comment said "stored folded" while its `@@unique` was a plain case-sensitive btree, so two
+  suppressions for one address could coexist and a read that forgot to fold would miss the row that
+  says never to mail this person again. `EmailSuppression_storeId_email_lower_key` is not partial —
+  the column is `NOT NULL`, so there is no null row to exempt — and it needs no `DO` guard, because
+  the table was created empty one migration earlier and nothing writes to it yet. Both indexes are
+  invisible to `migrate diff` and are therefore pinned by
+  `tests/integration/phase6-groundwork.test.ts`, which is the only thing that would notice if a later
+  pass dropped one. `email-bounce-suppression` still calls `normalizeEmail()` on the upsert and both
+  read sites; the index is what makes forgetting loud instead of silent.
+- **`Review.email` going nullable is the one schema change with a code tail**, and it was paid here so
+  the retention builder inherits a green tree: `AdminReviewRow.email` and `ReviewRow.email` become
+  `string | null`, and the two new delivery-status values needed labels and tones in
+  `src/lib/marketing/campaign.ts`, the campaign report and the notifications settings page — total
+  five one-line edits, no behaviour moved.
+- **Actor and activity plumbing** hoists the seven private `type Actor` declarations into one
+  discriminated union in `src/server/modules/staff/actor.ts`, widens the ten shared service signatures
+  the Admin API calls, and adds `attributeToApp`/`appTitle` to `listActivity`'s select and the two
+  subject timelines. **Widened, not relaxed**: a service that already took an optional actor keeps its
+  `= null`, the three that required one (`createCustomer`, `updateCustomer`, `updateOrderNote`) still
+  require one, and the two notification-template writers that print the actor's name into the Event
+  message take `NamedActorInput` — the half of the union that always has a name, so their "Someone"
+  fallback is unreachable. Every existing caller compiles unchanged, and no future one can quietly
+  stop saying who did the write; `tests/unit/staff/actor.test.ts` pins both rules at compile time. It runs in
+  groundwork because `order-view.ts` is wanted by three later items and `operations.ts`,
+  `mutations.ts`, `core.ts`, `products/index.ts` and `collections/index.ts` by two each.
+- **The cron route gets its final shape once.** `maxDuration = 60`, a `startedAt` at the top, a drain
+  budget derived from the wall clock rather than a magic `50_000`, and the maintenance passes lifted
+  out of the route body altogether into `maintenanceTasks` in **`src/server/maintenance/tasks.ts`** —
+  an ordered list whose results the route spreads into the JSON, so a later item adds **one line to
+  that file** and never opens the route. `STALE_MS` drops from 10 minutes to 5, because `vercel.json` schedules the cron at `*/10` and
+  the stale window equalling the cadence means a function killed mid-drain leaves its job `RUNNING`
+  until the next run is already underway; a test pins `STALE_MS < the interval parsed out of
+  vercel.json` so the two can never silently converge again.
+
+The 24 work items, in five parallel groups. Within a group the files are disjoint; the group boundaries
+exist because three files are serializers — `orders/[id]/_components/order-view.ts` (wanted by four),
+`orders/operations.ts` (three) and `customers/mutations.ts` (three). A fourth,
+`api/cron/jobs/route.ts`, was wanted by five and drove the original numbering; it is not a serializer
+any more, because groundwork moved the list of maintenance passes out of it into
+`src/server/maintenance/tasks.ts`. The groups keep the shape the other three gave them.
+
+**Group 1 — the front door, provable without touching a service module.**
+
+- `platform-hardening` (L) — `checkEnv()` plus `src/instrumentation.ts`, auth and beacon rate limits, and invite-only signup; all three edit `src/server/auth.ts` and nothing else here does.
+- `security-headers` (S) — `next.config.ts` alone: `poweredByHeader: false` and one `headers()` entry.
+- `robots-and-sitemap` (M) — `getSitemapEntries()` has been complete, cached and callerless since Phase 1; the proxy matcher already excludes both paths.
+- `best-selling-sort` (M) — `BEST_SELLING` is the schema default, the zod default and the shopper's second option, and the sort switch has no case for it.
+- `customer-accounts-required` (S) — one guard in `assertReadyToPay`; the setting is enforced by a page redirect and nowhere server-side. **Needs no column, despite its flag** — if a builder starts writing a migration for it, something has gone wrong.
+
+**Group 2 — data lifetime and money ordering, which the new schema unlocks.**
+
+- `error-boundaries-and-404` (M) — there is no `src/app/layout.tsx` and exactly two error files, both under `(storefront)`. The recovery prop in this Next is `retry`, not `reset`.
+- `retention-sweeps` (L) — `runRetentionSweep()` over `StorefrontEvent`, `Job`, `NotificationDelivery` and `StripeWebhookEvent`, plus the `CART_CLEANUP` handler the enum has always had and never owned. **`Event` is swept by nothing.** The inventory called it `StoreEvent`; the model is `Event`, it is the merchant-visible timeline, and deleting it would take order, customer and gift-card history with it — the test pins that exclusion so a later pass cannot quietly reverse it.
+- `gift-card-hold` (L) — the card is charged at checkout and the gift card only when the order is placed, so two buyers can spend the same balance. `GiftCardHold` mirrors `InventoryReservation` end to end.
+- `customer-write-path` (L) — consent has four write surfaces and checkout is the one that writes `emailMarketingState` with no `Event` and no webhook; the email fold becomes explicit through one `normalizeEmail()`. Both rewrite `findOrCreateCustomer`.
+- `metafield-orphan-cleanup` (S) — `deleteOwnerMetafields` has zero callers and the schema comment already states the contract the code violates.
+
+**Group 3 — the remaining correctness on paths that touch real money or real people's data.**
+
+- `stripe-webhook-resilience` (L) — `charge.dispute.*` falls to `default: IGNORED`, so the admin keeps rendering PAID after the money is pulled back; plus reprocessing for events that failed. Both rewrite the same switch.
+- `personal-data-retention` (M) — `redactCustomer()` beside `deleteCustomer`, reaching the reviews a customer FK cannot (`customerId` is `SET NULL`), and making `REDACTED` more than a dead badge.
+- `deny-multi-location-split` (L) — the suite's one `it.fails`: a DENY variant no single location can cover is called out of stock while the store holds enough across two. The cause is in routing, not pricing.
+- `campaign-resume` (M) — two paths land a partially delivered campaign in `CANCELLED`, and the replacement mails everyone who already received it.
+- `verify-email-page` (S) — the first thing a new account sees is a JSON blob; there is no verify route at all.
+
+**Group 4 — the merchant-visible features the admin already advertises.**
+
+- `notifications-never-sent` (L) — six kinds carry `sent: false` and the settings screen says "Not sent yet"; "your order shipped" is the mail buyers expect most.
+- `health-and-queue-visibility` (M) — 25 API routes and no health route, so `DEPLOY.md`'s only probe is a GET of the cron route, which does real work on every ping.
+- `rest-of-world-free-shipping` (M) — `src/lib/commerce/discounts.ts` already declares and uses both flags, with a comment saying the column does not exist; now it does.
+- `activity-log-attribution` (M) — the one screen whose whole job is saying who did what, naming the wrong actor twice. Groundwork did the row shape; this is the rendering.
+- `order-edit-resume` (M) — the resume path is fully built in `orders/edit.ts`; the edit id lives in client state alone, so an interrupted save duplicates line items.
+
+**Group 5 — what depends on files the earlier groups held, plus the docs.**
+
+- `fulfillment-holds` (M) — only the holds third of its cluster. The fulfill screen instructs the merchant to "release the hold on the order page", pointing at a control that does not exist.
+- `email-bounce-suppression` (M) — the Svix-signed Resend webhook, `EmailSuppression` enforced at both send sites, and `EMAIL_FROM_MARKETING` so bulk mail stops spending the transactional reputation.
+- `media-url-rewrite` (S) — `publicUrl` is frozen into `MediaFile.url` at upload and never rewritten, so every image uploaded under one driver breaks when `STORAGE_DRIVER` flips.
+- `docs-reconciliation` (S) — runs last and **alone owns `README.md`, `docs/DEPLOY.md`, `docs/PLAN.md` and `.env.example`**, so twenty code items never fight over four files.
+
+Six things are deliberately not built, each for a reason worth keeping:
+
+- **`reconcile-counters`** — confirmed and unblocked, but a detector with no observed drift, and it wants the cron route that already serializes four waves. Only four counters genuinely accumulate by increment, and their writes share a transaction with their sources, so the drift source is a future code path that forgets a counter, not a crash. Next wave, beside `retention.ts`, once the route is free.
+- **Fulfillment scheduling and re-routing** — the other two thirds of that cluster. Both want `orders/operations.ts` (contested twice already) and scheduling wants a third claimant on the cron route. Holds earn the slot because the admin actively instructs the merchant to use them.
+- **Signed direct-to-bucket uploads** — the other half of the uploads cluster. Real work on a path nothing exercises until real uploads start, and the honest first step is checking the platform's own request-body ceiling before writing a number into docs. The storage-URL rewrite ships now because it is a one-way trap; this follows.
+- **Three-valued `CheckoutView.accountsEnabled`** — UX polish on top of a server invariant that will already be enforced, and it would pull `checkout/types.ts` into a group where `service.ts` and `snapshot.ts` are already spoken for.
+- **Dropping `JobType.METAFIELD_CLEANUP` and `BEST_SELLING_RECOMPUTE`** — a Postgres enum migration for zero behaviour change, and a dropped enum value is awkward to reverse. The docs item records them as reserved values with no handler by design.
+- **Webhook DNS rebinding** — the residual TOCTOU in `url.ts` is real and documented by the file itself, but registering an endpoint needs `settings:write` on a store, signup is invite-only, and there is no HTTP surface for it, so the only actors are the owner and staff the owner invited. Revisit the moment either of those changes. One correction for whoever builds it: `undici` is not installed and Node 24 exports no `undici` builtin, so Node's own `lookup` option does the job with no new dependency.
+
+Standing rules for the wave, in the shape Phase 5b left them:
+
+- **No build item edits `prisma/schema.prisma` or `prisma/migrations/`.** That is what this pass was for.
+- **A maintenance pass is one line appended to `src/server/maintenance/tasks.ts`**, and `src/app/api/cron/jobs/route.ts` is closed for the wave — nobody edits it. The route iterates `maintenanceTasks` and spreads the results, so a new pass needs no change there at all. Two items append: `retention-sweeps` in group 2 and `stripe-webhook-resilience` in group 3. `health-and-queue-visibility` in group 4 appends **nothing**: it owns `src/app/api/health/route.ts`, and a probe that ran the housekeeping on every ping is the thing it exists to replace. A pass's `name` is a public key of the cron response — `tests/integration/cron-route.test.ts` checks the real list for the four documented names and for duplicates, because a second pass called `maintenance` would silently overwrite the first one's result.
+- **A new test file is named for the item, not for the area**, whenever the natural home is a suite another item in the same group owns — hence `consent`, `free-shipping`, `notifications`, `sitemap`, `retention`, `best-selling`, `email-webhook` and `uploads` as their own integration files. `checkout.test.ts` is held by `customer-accounts-required` in group 1 and `deny-multi-location-split` in group 3 and by nobody else.
+- **Docs are the closing item's alone.** No code item touches `README.md`, `docs/DEPLOY.md`, `docs/PLAN.md` or `.env.example` — including striking its own known-gap line, which the docs item does on its behalf. The forcing function is that item's `env-documented` test, which fails until every variable this wave introduces (`PLATFORM_SIGNUP_MODE`, `RESEND_WEBHOOK_SECRET`, `EMAIL_FROM_MARKETING`, and the already-undocumented `GIFT_CARD_SECRET`) is in `.env.example`.
+- **Three soft dependencies are invisible to the grouping** and need a word between builders rather than a file lock: `robots-and-sitemap` imports `classifyHost` from `src/lib/hosts.ts`, which `platform-hardening` changes in the same group; `error-boundaries-and-404` would like to hang `onRequestError` off the `src/instrumentation.ts` that `platform-hardening` creates, and does not own that file, so it asks; and the docs item's env test depends on all four variables above existing first.

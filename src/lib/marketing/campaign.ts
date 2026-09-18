@@ -18,7 +18,7 @@ export const SCHEDULE_MAX_DAYS = 90;
 export type CampaignStatus = "DRAFT" | "SCHEDULED" | "SENDING" | "SENT" | "CANCELLED";
 export type CampaignAudience = "ALL_SUBSCRIBED" | "SEGMENT";
 export type CampaignBlock = "NONE" | "PRODUCT" | "COLLECTION";
-export type CampaignDeliveryStatus = "PENDING" | "SENT" | "FAILED" | "SKIPPED" | "CANCELLED";
+export type CampaignDeliveryStatus = "PENDING" | "SENT" | "FAILED" | "SKIPPED" | "CANCELLED" | "BOUNCED" | "COMPLAINED";
 
 /**
  * The placeholders a campaign may use. A subset of the notification catalogue's names on purpose:
@@ -46,6 +46,8 @@ export const DELIVERY_STATUS_LABELS: Readonly<Record<CampaignDeliveryStatus, str
   FAILED: "Failed",
   SKIPPED: "Skipped",
   CANCELLED: "Cancelled",
+  BOUNCED: "Bounced",
+  COMPLAINED: "Marked as spam",
 };
 
 // ───────────── the status machine ─────────────

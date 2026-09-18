@@ -8,6 +8,7 @@ import { addressInputSchema, type AddressInput } from "@/server/modules/orders/c
 import { customerDisplayName, joinWords, locationLabel, MARKETING_STATE_LABELS, OPT_IN_LEVEL_LABELS } from "@/lib/customers/format";
 import { COMMENT_MAX, dedupeTags, TAGS_MAX, type CustomerCreateInput, type CustomerUpdateInput, type MarketingConsentInput } from "@/lib/customers/schemas";
 import { CustomerFieldError, logCustomerEvent, uniqueViolationField } from "./events";
+import type { ActorInput } from "@/server/modules/staff/actor";
 import { emitWebhook } from "@/server/modules/webhooks/emit";
 import { kickWebhooks } from "@/server/modules/webhooks/kick";
 import { customerPayload, deletePayload } from "@/server/modules/webhooks/payloads";
@@ -98,7 +99,7 @@ function consentLabel(state: string, level: string) {
 
 // ───────────── create / update ─────────────
 
-export async function createCustomer(storeId: string, input: CustomerCreateInput, userId: string | null): Promise<{ id: string }> {
+export async function createCustomer(storeId: string, input: CustomerCreateInput, actor: ActorInput): Promise<{ id: string }> {
   const address = input.address ? parseCustomerAddress(input.address, "address.") : null;
   if (!hasIdentity(input)) throw new CustomerFieldError("firstName", NEEDS_IDENTITY);
   if (input.acceptsMarketing && !input.email) throw new CustomerFieldError("email", "Add an email address to subscribe this customer to email marketing");
@@ -125,10 +126,10 @@ export async function createCustomer(storeId: string, input: CustomerCreateInput
         const row = await tx.customerAddress.create({ data: { storeId, customerId: customer.id, ...address } });
         await tx.customer.update({ where: { id: customer.id }, data: { defaultAddressId: row.id } });
       }
-      await logCustomerEvent(tx, storeId, customer.id, "created", "Customer was created", { userId });
+      await logCustomerEvent(tx, storeId, customer.id, "created", "Customer was created", { actor });
       if (input.acceptsMarketing) {
         await logCustomerEvent(tx, storeId, customer.id, "email_marketing_consent", "Email marketing status set to Subscribed (single opt-in)", {
-          userId,
+          actor,
           arguments: { from: null, to: { state: "SUBSCRIBED", optInLevel: "SINGLE_OPT_IN" } },
         });
       }
@@ -143,7 +144,7 @@ export async function createCustomer(storeId: string, input: CustomerCreateInput
 const CONTACT_LABELS = { firstName: "first name", lastName: "last name", email: "email", phone: "phone number" } as const;
 
 /** Change any of the editable fields; keys that aren't in `patch` stay as they are. Returns whether anything changed. */
-export async function updateCustomer(storeId: string, customerId: string, patch: CustomerUpdateInput, userId: string | null): Promise<{ changed: boolean }> {
+export async function updateCustomer(storeId: string, customerId: string, patch: CustomerUpdateInput, actor: ActorInput): Promise<{ changed: boolean }> {
   let queued = 0;
   const result = await withUniqueErrors(() =>
     db.$transaction(async (tx) => {
@@ -188,7 +189,7 @@ export async function updateCustomer(storeId: string, customerId: string, patch:
       if (!Object.keys(data).length) return { changed: false };
       await tx.customer.update({ where: { id: customerId }, data });
 
-      const log = (action: string, message: string, args?: Prisma.InputJsonValue) => logCustomerEvent(tx, storeId, customerId, action, message, { userId, arguments: args });
+      const log = (action: string, message: string, args?: Prisma.InputJsonValue) => logCustomerEvent(tx, storeId, customerId, action, message, { actor, arguments: args });
       if (contactChanges.length) {
         await log("updated", `Edited the ${joinWords(contactChanges.map((c) => CONTACT_LABELS[c.field]))}`, contactChanges);
       }

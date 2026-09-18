@@ -4,6 +4,7 @@ import { db } from "@/server/db";
 import { UserError } from "@/lib/action";
 import { enqueue } from "@/server/jobs";
 import { webhookSubscriptionSchema, webhookUpdateSchema } from "@/lib/schemas/webhooks";
+import { actorEventColumns, actorLabel, actorUserId, type ActorInput } from "@/server/modules/staff/actor";
 import { EMITTED_TOPICS, sampleEnvelope, topicWire, WEBHOOK_API_VERSION } from "./topics";
 import { generateWebhookSecret, sealSecret, secretLast4 } from "./secret";
 import { assertDeliverableUrl } from "./url";
@@ -29,11 +30,10 @@ const MAX_SUBSCRIPTIONS = 25;
 /** The newest deliveries the admin lists. There is no pagination: this is a log, not an archive. */
 const LOG_PAGE = 50;
 
-type Actor = { id: string; name: string } | null;
 
-function logWebhookEvent(client: Prisma.TransactionClient | typeof db, storeId: string, action: string, message: string, actor: Actor) {
+function logWebhookEvent(client: Prisma.TransactionClient | typeof db, storeId: string, action: string, message: string, actor: ActorInput) {
   return client.event.create({
-    data: { storeId, subjectType: "STORE", subjectId: storeId, action, message, userId: actor?.id ?? null, attributeToUser: Boolean(actor) },
+    data: { storeId, subjectType: "STORE", subjectId: storeId, action, message, ...actorEventColumns(actor) },
   });
 }
 
@@ -67,7 +67,7 @@ export async function getSubscription(storeId: string, id: string): Promise<Subs
  * server-side (we sign with it), so "shown once" is a habit the screen encourages, not a promise
  * the crypto keeps.
  */
-export async function createSubscription(storeId: string, raw: unknown, actor: Actor = null) {
+export async function createSubscription(storeId: string, raw: unknown, actor: ActorInput = null) {
   const input = webhookSubscriptionSchema.parse(raw);
   const topic = input.topic as WebhookTopic;
   if (!EMITTED_TOPICS.includes(topic)) throw new UserError("Shopcraft doesn't send that topic yet");
@@ -81,15 +81,15 @@ export async function createSubscription(storeId: string, raw: unknown, actor: A
 
   const secret = generateWebhookSecret();
   const subscription = await db.webhookSubscription.create({
-    data: { storeId, topic, uri, apiVersion: WEBHOOK_API_VERSION, sharedSecret: sealSecret(secret), secretLast4: secretLast4(secret), enabled: input.enabled, createdByUserId: actor?.id ?? null },
+    data: { storeId, topic, uri, apiVersion: WEBHOOK_API_VERSION, sharedSecret: sealSecret(secret), secretLast4: secretLast4(secret), enabled: input.enabled, createdByUserId: actorUserId(actor) },
     select: SUBSCRIPTION_FIELDS,
   });
-  await logWebhookEvent(db, storeId, "webhook_created", `${actor?.name ?? "Someone"} sent ${topicWire(topic)} to ${uri}`, actor);
+  await logWebhookEvent(db, storeId, "webhook_created", `${actorLabel(actor) ?? "Someone"} sent ${topicWire(topic)} to ${uri}`, actor);
   bustWebhookCache(storeId);
   return { subscription, secret };
 }
 
-export async function updateSubscription(storeId: string, id: string, raw: unknown, actor: Actor = null) {
+export async function updateSubscription(storeId: string, id: string, raw: unknown, actor: ActorInput = null) {
   const input = webhookUpdateSchema.parse(raw);
   const existing = await db.webhookSubscription.findFirst({ where: { id, storeId } });
   if (!existing) throw new UserError("Endpoint not found");
@@ -105,12 +105,12 @@ export async function updateSubscription(storeId: string, id: string, raw: unkno
     data: { uri, enabled: input.enabled, ...(reEnabled ? { disabledReason: null, consecutiveFailures: 0 } : {}) },
     select: SUBSCRIPTION_FIELDS,
   });
-  await logWebhookEvent(db, storeId, "webhook_updated", `${actor?.name ?? "Someone"} edited the ${topicWire(existing.topic)} endpoint`, actor);
+  await logWebhookEvent(db, storeId, "webhook_updated", `${actorLabel(actor) ?? "Someone"} edited the ${topicWire(existing.topic)} endpoint`, actor);
   bustWebhookCache(storeId);
   return subscription;
 }
 
-export async function setSubscriptionEnabled(storeId: string, id: string, enabled: boolean, actor: Actor = null) {
+export async function setSubscriptionEnabled(storeId: string, id: string, enabled: boolean, actor: ActorInput = null) {
   const existing = await db.webhookSubscription.findFirst({ where: { id, storeId }, select: { id: true, topic: true, uri: true } });
   if (!existing) throw new UserError("Endpoint not found");
   const subscription = await db.webhookSubscription.update({
@@ -118,13 +118,13 @@ export async function setSubscriptionEnabled(storeId: string, id: string, enable
     data: { enabled, ...(enabled ? { disabledReason: null, consecutiveFailures: 0 } : { disabledReason: null }) },
     select: SUBSCRIPTION_FIELDS,
   });
-  await logWebhookEvent(db, storeId, enabled ? "webhook_enabled" : "webhook_disabled", `${actor?.name ?? "Someone"} turned ${enabled ? "on" : "off"} the ${topicWire(existing.topic)} endpoint`, actor);
+  await logWebhookEvent(db, storeId, enabled ? "webhook_enabled" : "webhook_disabled", `${actorLabel(actor) ?? "Someone"} turned ${enabled ? "on" : "off"} the ${topicWire(existing.topic)} endpoint`, actor);
   bustWebhookCache(storeId);
   return subscription;
 }
 
 /** A new secret takes effect at once: there is no window in which both the old and new one verify. */
-export async function rotateSecret(storeId: string, id: string, actor: Actor = null) {
+export async function rotateSecret(storeId: string, id: string, actor: ActorInput = null) {
   const existing = await db.webhookSubscription.findFirst({ where: { id, storeId }, select: { id: true, topic: true } });
   if (!existing) throw new UserError("Endpoint not found");
   const secret = generateWebhookSecret();
@@ -133,16 +133,16 @@ export async function rotateSecret(storeId: string, id: string, actor: Actor = n
     data: { sharedSecret: sealSecret(secret), secretLast4: secretLast4(secret), secretRotatedAt: new Date() },
     select: SUBSCRIPTION_FIELDS,
   });
-  await logWebhookEvent(db, storeId, "webhook_secret_rotated", `${actor?.name ?? "Someone"} rotated the signing secret of the ${topicWire(existing.topic)} endpoint`, actor);
+  await logWebhookEvent(db, storeId, "webhook_secret_rotated", `${actorLabel(actor) ?? "Someone"} rotated the signing secret of the ${topicWire(existing.topic)} endpoint`, actor);
   bustWebhookCache(storeId);
   return { subscription, secret };
 }
 
-export async function deleteSubscription(storeId: string, id: string, actor: Actor = null) {
+export async function deleteSubscription(storeId: string, id: string, actor: ActorInput = null) {
   const existing = await db.webhookSubscription.findFirst({ where: { id, storeId }, select: { id: true, topic: true, uri: true } });
   if (!existing) throw new UserError("Endpoint not found");
   await db.webhookSubscription.delete({ where: { id } });
-  await logWebhookEvent(db, storeId, "webhook_deleted", `${actor?.name ?? "Someone"} stopped sending ${topicWire(existing.topic)} to ${existing.uri}`, actor);
+  await logWebhookEvent(db, storeId, "webhook_deleted", `${actorLabel(actor) ?? "Someone"} stopped sending ${topicWire(existing.topic)} to ${existing.uri}`, actor);
   bustWebhookCache(storeId);
   return { uri: existing.uri };
 }

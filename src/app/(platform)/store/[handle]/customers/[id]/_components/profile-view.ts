@@ -3,6 +3,7 @@ import type { CustomerProfile } from "@/server/modules/customers";
 import { accountStatusLabel, addressLines, customerDisplayName, customerForLabel, dateLabel, locationLabel, longDateLabel, shortDateLabel, timeLabel } from "@/lib/customers/format";
 import { EMAIL_MARKETING_STATES, MARKETING_OPT_IN_LEVELS, type EditableMarketingState, type MarketingOptInLevel } from "@/lib/customers/schemas";
 import { provincesFor } from "@/lib/provinces";
+import { timelineActorName } from "@/server/modules/staff/actor";
 import type { AddressView, ContactView, LastOrderLineView, MarketingView, OrderSummaryView, TimelineEntryView } from "./types";
 
 const CHANNELS: Record<string, string> = { web: "Online Store", draft_order: "Draft Orders", admin: "Admin", pos: "Point of Sale" };
@@ -92,7 +93,7 @@ export function buildProfileView(profile: CustomerProfile, opts: { handle: strin
       href: null,
       dateLabel: dateLabel(e.createdAt, tz),
       timeLabel: timeLabel(e.createdAt, tz),
-      userName: e.attributeToUser || e.type === "COMMENT" ? e.userName : null,
+      userName: timelineActorName(e, e.type === "COMMENT"),
       critical: e.criticalAlert,
     })),
     ...orders.map((o) => ({

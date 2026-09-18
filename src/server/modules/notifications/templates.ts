@@ -2,6 +2,7 @@ import "server-only";
 import type { NotificationKind } from "@/generated/prisma/client";
 import { db } from "@/server/db";
 import { UserError } from "@/lib/action";
+import { actorEventColumns, actorLabel, type NamedActorInput } from "@/server/modules/staff/actor";
 import { canDisable, notificationInfo, type SendableKind } from "./catalog";
 import { cleanIntro, cleanSubject, interpolate, type PlaceholderValues } from "./placeholders";
 import { draftErrors, type SaveNotificationInput } from "./validation";
@@ -66,14 +67,13 @@ export class NotificationFieldError extends UserError {
   }
 }
 
-type Actor = { id: string; name: string };
 
 /**
  * Save a store's version of one notification. A subject equal to the default, an empty subject and
  * an empty intro all mean "built-in"; a row that is back to every default is deleted, so the list
  * page's "Customized" badge only shows real changes.
  */
-export async function saveNotificationTemplate(storeId: string, input: SaveNotificationInput, actor: Actor) {
+export async function saveNotificationTemplate(storeId: string, input: SaveNotificationInput, actor: NamedActorInput) {
   const info = notificationInfo(input.kind);
   const errors = draftErrors(input.kind, input);
   if (Object.keys(errors).length) throw new NotificationFieldError(errors);
@@ -106,9 +106,8 @@ export async function saveNotificationTemplate(storeId: string, input: SaveNotif
         subjectType: "STORE",
         subjectId: storeId,
         action: "notification_updated",
-        message: `${actor.name} ${what}${extra} the ${info.title} email notification`,
-        userId: actor.id,
-        attributeToUser: true,
+        message: `${actorLabel(actor) ?? "Someone"} ${what}${extra} the ${info.title} email notification`,
+        ...actorEventColumns(actor),
         arguments: { kind: input.kind },
       },
     });
@@ -117,7 +116,7 @@ export async function saveNotificationTemplate(storeId: string, input: SaveNotif
 }
 
 /** Back to the built-in email: enabled, default subject, no intro. */
-export async function revertNotificationTemplate(storeId: string, kind: SendableKind, actor: Actor) {
+export async function revertNotificationTemplate(storeId: string, kind: SendableKind, actor: NamedActorInput) {
   const info = notificationInfo(kind);
   return db.$transaction(async (tx) => {
     const { count } = await tx.notificationTemplate.deleteMany({ where: { storeId, kind, channel: "EMAIL" } });
@@ -128,9 +127,8 @@ export async function revertNotificationTemplate(storeId: string, kind: Sendable
           subjectType: "STORE",
           subjectId: storeId,
           action: "notification_reverted",
-          message: `${actor.name} reverted the ${info.title} email notification to its default`,
-          userId: actor.id,
-          attributeToUser: true,
+          message: `${actorLabel(actor) ?? "Someone"} reverted the ${info.title} email notification to its default`,
+          ...actorEventColumns(actor),
           arguments: { kind },
         },
       });

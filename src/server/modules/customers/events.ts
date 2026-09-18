@@ -1,6 +1,7 @@
 import "server-only";
 import type { Prisma } from "@/generated/prisma/client";
 import { UserError } from "@/lib/action";
+import { actorEventColumns, type ActorInput } from "@/server/modules/staff/actor";
 
 type Tx = Prisma.TransactionClient;
 
@@ -17,14 +18,19 @@ export class CustomerFieldError extends UserError {
   }
 }
 
-/** Customer timeline entry (same shape as logOrderEvent in the orders module, subject CUSTOMER). */
+/**
+ * Customer timeline entry (same shape as logOrderEvent in the orders module, subject CUSTOMER).
+ *
+ * `userId` is the staff user id most callers have; `actor` is for the callers that know whether a
+ * person or an app did it (see src/server/modules/staff/actor.ts). Pass one or the other.
+ */
 export function logCustomerEvent(
   tx: Tx,
   storeId: string,
   customerId: string,
   action: string,
   message: string,
-  opts: { userId?: string | null; critical?: boolean; arguments?: Prisma.InputJsonValue } = {},
+  opts: { userId?: string | null; actor?: ActorInput; critical?: boolean; arguments?: Prisma.InputJsonValue } = {},
 ) {
   return tx.event.create({
     data: {
@@ -33,8 +39,7 @@ export function logCustomerEvent(
       subjectId: customerId,
       action,
       message,
-      userId: opts.userId ?? null,
-      attributeToUser: Boolean(opts.userId),
+      ...actorEventColumns(opts.actor ?? opts.userId),
       criticalAlert: opts.critical ?? false,
       arguments: opts.arguments ?? [],
     },

@@ -85,8 +85,17 @@ async function claim(worker: string): Promise<JobRow | null> {
   return rows[0] ?? null;
 }
 
-/** Jobs stuck in RUNNING longer than this are assumed crashed and retried. */
-const STALE_MS = 10 * 60_000;
+/**
+ * Jobs stuck in RUNNING longer than this are assumed crashed and retried.
+ *
+ * It has to stay well under the cron cadence in vercel.json. At ten minutes against a ten-minute
+ * schedule the window equalled the cadence exactly, so a function killed mid-drain left its claimed
+ * job RUNNING until the next run was already underway — and if that run was killed too, the job
+ * could sit claimed indefinitely. Half the cadence recovers it on the very next run with margin.
+ * tests/integration/jobs.test.ts parses vercel.json and pins the relation so the two cannot
+ * silently converge again.
+ */
+export const STALE_MS = 5 * 60_000;
 
 async function recoverStale() {
   await db.$executeRaw`UPDATE "Job" SET "status" = 'PENDING', "lockedAt" = NULL, "lockedBy" = NULL WHERE "status" = 'RUNNING' AND "lockedAt" < (now() at time zone 'UTC') - (${STALE_MS} * interval '1 millisecond')`;

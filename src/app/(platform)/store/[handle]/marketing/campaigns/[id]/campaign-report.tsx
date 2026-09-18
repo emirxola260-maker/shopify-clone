@@ -19,6 +19,8 @@ const TONES: Record<CampaignDeliveryStatus, "neutral" | "info" | "success" | "wa
   FAILED: "critical",
   SKIPPED: "warning",
   CANCELLED: "neutral",
+  BOUNCED: "critical",
+  COMPLAINED: "critical",
 };
 
 /**

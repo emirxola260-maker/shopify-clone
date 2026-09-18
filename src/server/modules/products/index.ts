@@ -12,6 +12,7 @@ import { refreshCollectionCounts, syncSmartCollectionsForProduct } from "@/serve
 import { emitWebhook } from "@/server/modules/webhooks/emit";
 import { kickWebhooks } from "@/server/modules/webhooks/kick";
 import { deletePayload, productPayload } from "@/server/modules/webhooks/payloads";
+import { actorEventColumns, actorUserId, type ActorInput } from "@/server/modules/staff/actor";
 
 type Tx = Prisma.TransactionClient;
 
@@ -62,8 +63,10 @@ function dedupeTags(list: string[]) {
  * options/values are matched by id then name, variants by id then option combination,
  * so renames keep prices and stock. Everything happens in one transaction.
  */
-export async function saveProduct(storeId: string, productId: string | null, raw: ProductInput | unknown, userId?: string | null) {
+export async function saveProduct(storeId: string, productId: string | null, raw: ProductInput | unknown, actor: ActorInput = null) {
   const input = productInputSchema.parse(raw);
+  // the stock the editor sets goes through the inventory ledger, which records a user and has no app column
+  const userId = actorUserId(actor);
   const options = normalizeOptionInput(input.options);
   const combos = generateCombinations(options.map((o) => ({ name: o.name, values: o.values.map((v) => v.name) })));
   const store = await db.store.findUniqueOrThrow({ where: { id: storeId }, select: { currencyCode: true } });
@@ -260,8 +263,7 @@ export async function saveProduct(storeId: string, productId: string | null, raw
           subjectId: pid,
           action: productId ? "update" : "create",
           message: productId ? `Product "${product.title}" was updated` : `Product "${product.title}" was created`,
-          userId: userId ?? null,
-          attributeToUser: Boolean(userId),
+          ...actorEventColumns(actor),
         },
       });
 
@@ -433,14 +435,15 @@ export async function listProducts(storeId: string, query: ProductListQuery = {}
   return { total, page, pageSize, rows, statusCounts };
 }
 
-export async function setProductsStatus(storeId: string, ids: string[], status: "ACTIVE" | "DRAFT" | "ARCHIVED", userId?: string | null) {
+export async function setProductsStatus(storeId: string, ids: string[], status: "ACTIVE" | "DRAFT" | "ARCHIVED", actor: ActorInput = null) {
   if (ids.length === 0) return 0;
+  const who = actorEventColumns(actor);
   const now = new Date();
   const res = await db.$transaction(async (tx) => {
     const r = await tx.product.updateMany({ where: { storeId, id: { in: ids } }, data: { status } });
     if (status === "ACTIVE") await tx.product.updateMany({ where: { storeId, id: { in: ids }, publishedAt: null }, data: { publishedAt: now } });
     await tx.event.createMany({
-      data: ids.map((id) => ({ storeId, subjectType: "PRODUCT" as const, subjectId: id, action: "update", message: `Status set to ${status.toLowerCase()}`, userId: userId ?? null })),
+      data: ids.map((id) => ({ storeId, subjectType: "PRODUCT" as const, subjectId: id, action: "update", message: `Status set to ${status.toLowerCase()}`, userId: who.userId, attributeToApp: who.attributeToApp, appTitle: who.appTitle })),
     });
     let queued = 0;
     for (const id of ids) queued += await emitWebhook(tx, storeId, "PRODUCTS_UPDATE", () => productPayload(tx, storeId, id));
@@ -451,8 +454,9 @@ export async function setProductsStatus(storeId: string, ids: string[], status: 
   return res.count;
 }
 
-export async function deleteProducts(storeId: string, ids: string[], userId?: string | null) {
+export async function deleteProducts(storeId: string, ids: string[], actor: ActorInput = null) {
   if (ids.length === 0) return 0;
+  const who = actorEventColumns(actor);
   const result = await db.$transaction(async (tx) => {
     const products = await tx.product.findMany({
       where: { storeId, id: { in: ids } },
@@ -467,7 +471,7 @@ export async function deleteProducts(storeId: string, ids: string[], userId?: st
     if (itemIds.length) await tx.inventoryItem.deleteMany({ where: { id: { in: itemIds } } });
     await refreshCollectionCounts(tx, collectionIds);
     await tx.event.createMany({
-      data: products.map((p) => ({ storeId, subjectType: "PRODUCT" as const, subjectId: p.id, action: "destroy", message: `Product "${p.title}" was deleted`, userId: userId ?? null })),
+      data: products.map((p) => ({ storeId, subjectType: "PRODUCT" as const, subjectId: p.id, action: "destroy", message: `Product "${p.title}" was deleted`, userId: who.userId, attributeToApp: who.attributeToApp, appTitle: who.appTitle })),
     });
     return { count: products.length, queued };
   });

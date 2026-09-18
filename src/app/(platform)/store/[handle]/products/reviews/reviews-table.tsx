@@ -12,7 +12,7 @@ export type ReviewRow = {
   title: string | null;
   body: string;
   authorName: string;
-  email: string;
+  email: string | null;
   status: ReviewStatus;
   verifiedPurchase: boolean;
   reply: string | null;

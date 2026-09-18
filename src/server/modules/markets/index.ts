@@ -9,6 +9,7 @@ import { UserError } from "@/lib/action";
 import { countryName } from "@/lib/countries";
 import { marketPricing, pickCountry, pickMarket, type MarketPricing, type RoutableMarket } from "@/lib/commerce/markets";
 import { marketInputSchema, type MarketInput } from "@/lib/schemas/market";
+import { actorEventColumns, actorLabel, type ActorInput } from "@/server/modules/staff/actor";
 
 /**
  * Markets (docs/PLAN.md A.16): which countries a store prices differently, and what the storefront
@@ -26,7 +27,6 @@ import { marketInputSchema, type MarketInput } from "@/lib/schemas/market";
  */
 
 type Client = Prisma.TransactionClient | typeof db;
-type Actor = { id: string; name: string } | null;
 
 /** A store can have this many markets; the screen is a list, not a search. */
 const MAX_MARKETS = 20;
@@ -250,7 +250,7 @@ async function namingClashes<T>(storeId: string, input: MarketInput, exceptMarke
   }
 }
 
-export async function createMarket(storeId: string, raw: unknown, actor: Actor = null): Promise<MarketRow> {
+export async function createMarket(storeId: string, raw: unknown, actor: ActorInput = null): Promise<MarketRow> {
   const input: MarketInput = marketInputSchema.parse(raw);
   if ((await db.market.count({ where: { storeId } })) >= MAX_MARKETS) throw new UserError(`A store can have ${MAX_MARKETS} markets. Remove one you no longer use.`);
 
@@ -272,7 +272,7 @@ export async function createMarket(storeId: string, raw: unknown, actor: Actor =
         },
         select: { id: true },
       });
-      await logMarketEvent(tx, storeId, "market_created", `${actor?.name ?? "Someone"} created the ${input.name} market`, actor);
+      await logMarketEvent(tx, storeId, "market_created", `${actorLabel(actor) ?? "Someone"} created the ${input.name} market`, actor);
       return market.id;
     }),
   );
@@ -280,7 +280,7 @@ export async function createMarket(storeId: string, raw: unknown, actor: Actor =
   return (await listMarkets(storeId)).find((m) => m.id === id)!;
 }
 
-export async function updateMarket(storeId: string, id: string, raw: unknown, actor: Actor = null): Promise<MarketRow> {
+export async function updateMarket(storeId: string, id: string, raw: unknown, actor: ActorInput = null): Promise<MarketRow> {
   const market = await loadMarket(storeId, id);
   if (market.isPrimary) throw new UserError("Your primary market is every country no other market covers. It prices at your product prices and can't be changed.");
   const input: MarketInput = marketInputSchema.parse(raw);
@@ -304,7 +304,7 @@ export async function updateMarket(storeId: string, id: string, raw: unknown, ac
           displayRate: input.displayRate,
         },
       });
-      await logMarketEvent(tx, storeId, "market_updated", `${actor?.name ?? "Someone"} updated the ${input.name} market`, actor);
+      await logMarketEvent(tx, storeId, "market_updated", `${actorLabel(actor) ?? "Someone"} updated the ${input.name} market`, actor);
     }),
   );
   invalidate(tags.markets(storeId));
@@ -315,14 +315,14 @@ export async function updateMarket(storeId: string, id: string, raw: unknown, ac
  * Turn a market on or off. Worth its own Event row: activating one changes the price every buyer in
  * those countries sees, which is exactly the kind of thing a merchant later wants to date.
  */
-export async function setMarketStatus(storeId: string, id: string, status: MarketStatus, actor: Actor = null) {
+export async function setMarketStatus(storeId: string, id: string, status: MarketStatus, actor: ActorInput = null) {
   const market = await loadMarket(storeId, id);
   if (market.isPrimary) throw new UserError("Your primary market is the catch-all for every other country, so it can't be turned off.");
   if (market.status === status) return market;
   const updated = await db.$transaction(async (tx) => {
     const row = await tx.market.update({ where: { id }, data: { status } });
     const what = status === "ACTIVE" ? "activated" : "deactivated";
-    await logMarketEvent(tx, storeId, `market_${what}`, `${actor?.name ?? "Someone"} ${what} the ${market.name} market`, actor);
+    await logMarketEvent(tx, storeId, `market_${what}`, `${actorLabel(actor) ?? "Someone"} ${what} the ${market.name} market`, actor);
     return row;
   });
   invalidate(tags.markets(storeId));
@@ -335,19 +335,19 @@ export async function setMarketStatus(storeId: string, id: string, status: Marke
  * keep the adjustment and presentment they were bought at, which is why those columns are
  * denormalized onto Order.
  */
-export async function deleteMarket(storeId: string, id: string, actor: Actor = null) {
+export async function deleteMarket(storeId: string, id: string, actor: ActorInput = null) {
   const market = await loadMarket(storeId, id);
   if (market.isPrimary) throw new UserError("Your primary market can't be removed: it's the catch-all for every country your other markets don't cover.");
   await db.$transaction(async (tx) => {
     await tx.market.delete({ where: { id } });
-    await logMarketEvent(tx, storeId, "market_deleted", `${actor?.name ?? "Someone"} removed the ${market.name} market`, actor);
+    await logMarketEvent(tx, storeId, "market_deleted", `${actorLabel(actor) ?? "Someone"} removed the ${market.name} market`, actor);
   });
   invalidate(tags.markets(storeId));
   return { name: market.name, countryCodes: market.regions.map((r) => r.countryCode) };
 }
 
-function logMarketEvent(tx: Prisma.TransactionClient, storeId: string, action: string, message: string, actor: Actor) {
+function logMarketEvent(tx: Prisma.TransactionClient, storeId: string, action: string, message: string, actor: ActorInput) {
   return tx.event.create({
-    data: { storeId, subjectType: "STORE", subjectId: storeId, action, message, userId: actor?.id ?? null, attributeToUser: Boolean(actor) },
+    data: { storeId, subjectType: "STORE", subjectId: storeId, action, message, ...actorEventColumns(actor) },
   });
 }

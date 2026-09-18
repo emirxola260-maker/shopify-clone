@@ -5,6 +5,7 @@ import { UserError } from "@/lib/action";
 import { MetafieldFieldError, prismaCode } from "@/server/modules/metafields/errors";
 import { metaobjectsTag } from "@/server/modules/metafields/tags";
 import { checkReferenceValues } from "@/server/modules/metafields/values";
+import { actorEventColumns, actorLabel, actorUserId, type ActorInput } from "@/server/modules/staff/actor";
 import type { MetaobjectDefinitionInput, MetaobjectEntryInput } from "@/lib/metafields/schemas";
 import { normalizeValue, resolveType } from "@/lib/metafields/types";
 import { toValidationList, toValidationMap, type ValidationEntry } from "@/lib/metafields/validations";
@@ -18,7 +19,6 @@ import { toValidationList, toValidationMap, type ValidationEntry } from "@/lib/m
 export const MAX_FIELDS = 40;
 export const MAX_ENTRIES_PER_PAGE = 50;
 
-type Actor = { id: string; name: string } | null;
 
 export type FieldDefinitionView = { id: string; key: string; name: string; description: string | null; type: string; required: boolean; validations: ValidationEntry[]; position: number };
 export type DefinitionView = {
@@ -92,7 +92,7 @@ function checkFields(input: MetaobjectDefinitionInput) {
   if (Object.keys(errors).length) throw new MetafieldFieldError(errors);
 }
 
-export async function createMetaobjectDefinition(storeId: string, input: MetaobjectDefinitionInput, actor: Actor = null) {
+export async function createMetaobjectDefinition(storeId: string, input: MetaobjectDefinitionInput, actor: ActorInput = null) {
   checkFields(input);
   try {
     const created = await db.metaobjectDefinition.create({
@@ -102,7 +102,7 @@ export async function createMetaobjectDefinition(storeId: string, input: Metaobj
         name: input.name,
         description: input.description,
         displayNameKey: input.displayNameKey ?? input.fields[0]?.key ?? null,
-        createdByUserId: actor?.id ?? null,
+        createdByUserId: actorUserId(actor),
         fieldDefinitions: {
           create: input.fields.map((f, position) => ({
             storeId,
@@ -131,7 +131,7 @@ export async function createMetaobjectDefinition(storeId: string, input: Metaobj
  * (they can no longer be read), so the caller confirms first; changing a field's type is refused
  * once entries exist, for the same reason a metafield definition's type is fixed.
  */
-export async function updateMetaobjectDefinition(storeId: string, id: string, input: MetaobjectDefinitionInput, actor: Actor = null) {
+export async function updateMetaobjectDefinition(storeId: string, id: string, input: MetaobjectDefinitionInput, actor: ActorInput = null) {
   checkFields(input);
   const current = await db.metaobjectDefinition.findFirst({ where: { id, storeId }, include: { fieldDefinitions: true } });
   if (!current) throw new UserError("Definition not found");
@@ -176,7 +176,7 @@ export async function updateMetaobjectDefinition(storeId: string, id: string, in
     }
   });
   invalidate(metaobjectsTag(storeId));
-  if (actor) await db.event.create({ data: { storeId, subjectType: "STORE", subjectId: storeId, action: "metaobject_definition_updated", message: `${actor.name} updated the ${input.name} metaobject definition`, userId: actor.id, attributeToUser: true } });
+  if (actor) await db.event.create({ data: { storeId, subjectType: "STORE", subjectId: storeId, action: "metaobject_definition_updated", message: `${actorLabel(actor) ?? "Someone"} updated the ${input.name} metaobject definition`, ...actorEventColumns(actor) } });
   return { id };
 }
 
@@ -253,7 +253,7 @@ const handleFrom = (value: string) =>
  * store-scoped references), the display name follows the definition's chosen field, and the handle
  * is unique per definition.
  */
-export async function saveMetaobject(storeId: string, definitionId: string, entryId: string | null, input: MetaobjectEntryInput, actor: Actor = null) {
+export async function saveMetaobject(storeId: string, definitionId: string, entryId: string | null, input: MetaobjectEntryInput, actor: ActorInput = null) {
   const definition = await db.metaobjectDefinition.findFirst({ where: { id: definitionId, storeId }, include: { fieldDefinitions: { orderBy: { position: "asc" } } } });
   if (!definition) throw new UserError("Definition not found");
   const store = await db.store.findUniqueOrThrow({ where: { id: storeId }, select: { currencyCode: true } });
@@ -289,7 +289,7 @@ export async function saveMetaobject(storeId: string, definitionId: string, entr
   try {
     const saved = entryId
       ? await db.metaobject.update({ where: { id: entryId }, data: { handle, displayName, fields, publishStatus: input.publishStatus } })
-      : await db.metaobject.create({ data: { storeId, definitionId, handle, displayName, fields, publishStatus: input.publishStatus, createdByUserId: actor?.id ?? null } });
+      : await db.metaobject.create({ data: { storeId, definitionId, handle, displayName, fields, publishStatus: input.publishStatus, createdByUserId: actorUserId(actor) } });
     invalidate(metaobjectsTag(storeId));
     return { id: saved.id, handle: saved.handle };
   } catch (e) {

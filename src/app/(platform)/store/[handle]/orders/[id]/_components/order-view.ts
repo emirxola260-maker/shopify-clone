@@ -4,6 +4,7 @@ import type { OrderDetail } from "@/server/modules/orders/queries";
 import { formatAddressLines } from "@/server/modules/orders/core";
 import { outstandingUnits, refundableUnits, returnDeclineReasonLabel, returnReasonLabel } from "@/lib/commerce/returns";
 import { returnableUnits } from "@/server/modules/orders/returns";
+import { timelineActorName } from "@/server/modules/staff/actor";
 import { cancelReasonLabel, channelLabel, dateLabel, deliveryMethodLabel, holdReasonLabel, longDateLabel, timeLabel } from "../../_lib/format";
 import { lineItemImages } from "../../_lib/line-images";
 import type {
@@ -291,7 +292,7 @@ export function buildOrderView(
     message: e.message,
     dateLabel: dateLabel(e.createdAt, tz),
     timeLabel: timeLabel(e.createdAt, tz),
-    userName: e.attributeToUser || e.type === "COMMENT" ? e.userName : null,
+    userName: timelineActorName(e, e.type === "COMMENT"),
     critical: e.criticalAlert,
     comment: e.type === "COMMENT",
   }));

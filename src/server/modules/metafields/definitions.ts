@@ -7,6 +7,7 @@ import { ownerByType, OWNER_TYPES, type OwnerType } from "@/lib/metafields/owner
 import { checkValidations, normalizeValidations, resolveType, typeLabel } from "@/lib/metafields/types";
 import { toValidationList, toValidationMap, type ValidationEntry } from "@/lib/metafields/validations";
 import type { DefinitionInput } from "@/lib/metafields/schemas";
+import { actorEventColumns, actorLabel, type ActorInput } from "@/server/modules/staff/actor";
 import { MetafieldFieldError, prismaCode } from "./errors";
 import { definitionsTag } from "./tags";
 
@@ -18,7 +19,6 @@ import { definitionsTag } from "./tags";
  */
 
 type Tx = Prisma.TransactionClient;
-type Actor = { id: string; name: string } | null;
 
 const TX = { timeout: 30_000, maxWait: 10_000 };
 export const MAX_PINNED = 20;
@@ -138,11 +138,11 @@ async function compactPinned(tx: Tx, storeId: string, ownerType: OwnerType) {
   }
 }
 
-function logStoreEvent(tx: Tx, storeId: string, actor: Actor, action: string, message: string) {
-  return tx.event.create({ data: { storeId, subjectType: "STORE", subjectId: storeId, action, message, userId: actor?.id ?? null, attributeToUser: Boolean(actor) } });
+function logStoreEvent(tx: Tx, storeId: string, actor: ActorInput, action: string, message: string) {
+  return tx.event.create({ data: { storeId, subjectType: "STORE", subjectId: storeId, action, message, ...actorEventColumns(actor) } });
 }
 
-const who = (actor: Actor) => actor?.name ?? "Someone";
+const who = (actor: ActorInput) => actorLabel(actor) ?? "Someone";
 const ownerWord = (ownerType: OwnerType) => ownerByType(ownerType)?.singular ?? ownerType.toLowerCase();
 
 /** Unique violations from concurrent writes read the same as the pre-check. */
@@ -155,7 +155,7 @@ async function withUniqueErrors<T>(input: { namespace: string; key: string }, fn
   }
 }
 
-export async function createDefinition(storeId: string, ownerType: OwnerType, input: DefinitionInput, actor: Actor = null): Promise<{ id: string }> {
+export async function createDefinition(storeId: string, ownerType: OwnerType, input: DefinitionInput, actor: ActorInput = null): Promise<{ id: string }> {
   if (!resolveType(input.type)) throw new MetafieldFieldError({ type: "Choose a type" });
   const result = await withUniqueErrors(input, () =>
     db.$transaction(async (tx) => {
@@ -193,7 +193,7 @@ export async function createDefinition(storeId: string, ownerType: OwnerType, in
  * Edit a definition. The type, namespace and key can only change while no values exist (a stored
  * value would no longer match); pinning adds it at the end of the pinned list.
  */
-export async function updateDefinition(storeId: string, id: string, input: DefinitionInput, actor: Actor = null): Promise<{ id: string }> {
+export async function updateDefinition(storeId: string, id: string, input: DefinitionInput, actor: ActorInput = null): Promise<{ id: string }> {
   if (!resolveType(input.type)) throw new MetafieldFieldError({ type: "Choose a type" });
   await withUniqueErrors(input, () =>
     db.$transaction(async (tx) => {
@@ -227,7 +227,7 @@ export async function updateDefinition(storeId: string, id: string, input: Defin
 }
 
 /** Delete a definition and every value stored under it, in one transaction. Returns how many values went. */
-export async function deleteDefinition(storeId: string, id: string, actor: Actor = null): Promise<{ deletedValues: number; name: string }> {
+export async function deleteDefinition(storeId: string, id: string, actor: ActorInput = null): Promise<{ deletedValues: number; name: string }> {
   const result = await db.$transaction(async (tx) => {
     const def = await tx.metafieldDefinition.findFirst({ where: { id, storeId } });
     if (!def) throw new UserError("Definition not found");

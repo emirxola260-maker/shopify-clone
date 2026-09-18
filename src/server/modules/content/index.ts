@@ -5,6 +5,7 @@ import { UserError } from "@/lib/action";
 import { invalidate, tags } from "@/server/cache";
 import { sanitizeRichText } from "@/server/sanitize";
 import { toHandle } from "@/lib/handle";
+import { actorEventColumns, actorLabel, actorUserId, type ActorInput } from "@/server/modules/staff/actor";
 import { articleInputSchema, blogInputSchema, pageInputSchema, redirectInputSchema, type ArticleInput, type BlogInput, type PageInput, type RedirectInput } from "@/lib/schemas/content";
 
 /**
@@ -15,7 +16,6 @@ import { articleInputSchema, blogInputSchema, pageInputSchema, redirectInputSche
  */
 
 type Tx = Prisma.TransactionClient;
-type Actor = { id: string; name: string } | null;
 
 const PAGE_SIZE = 25;
 
@@ -27,8 +27,8 @@ async function uniqueHandle(tx: Tx, base: string, excludeId: string | null, exis
   }
 }
 
-function logContentEvent(tx: Tx, storeId: string, action: string, message: string, actor: Actor) {
-  return tx.event.create({ data: { storeId, subjectType: "STORE", subjectId: storeId, action, message, userId: actor?.id ?? null, attributeToUser: Boolean(actor) } });
+function logContentEvent(tx: Tx, storeId: string, action: string, message: string, actor: ActorInput) {
+  return tx.event.create({ data: { storeId, subjectType: "STORE", subjectId: storeId, action, message, ...actorEventColumns(actor) } });
 }
 
 // ───────────────────────── pages ─────────────────────────
@@ -46,7 +46,7 @@ export async function listPages(storeId: string, opts: { q?: string; page?: numb
 
 export const getPage = (storeId: string, id: string) => db.page.findFirst({ where: { id, storeId } });
 
-export async function savePage(storeId: string, pageId: string | null, raw: PageInput | unknown, actor: Actor = null) {
+export async function savePage(storeId: string, pageId: string | null, raw: PageInput | unknown, actor: ActorInput = null) {
   const input = pageInputSchema.parse(raw);
   const saved = await db.$transaction(async (tx) => {
     if (pageId && !(await tx.page.findFirst({ where: { id: pageId, storeId }, select: { id: true } }))) throw new UserError("Page not found");
@@ -66,19 +66,19 @@ export async function savePage(storeId: string, pageId: string | null, raw: Page
     const page = pageId
       ? await tx.page.update({ where: { id: pageId }, data: { ...data, publishedAt: input.isPublished ? ((await tx.page.findUniqueOrThrow({ where: { id: pageId }, select: { publishedAt: true } })).publishedAt ?? new Date()) : null } })
       : await tx.page.create({ data: { storeId, ...data } });
-    await logContentEvent(tx, storeId, pageId ? "page_updated" : "page_created", `${actor?.name ?? "Someone"} ${pageId ? "updated" : "created"} the page “${page.title}”`, actor);
+    await logContentEvent(tx, storeId, pageId ? "page_updated" : "page_created", `${actorLabel(actor) ?? "Someone"} ${pageId ? "updated" : "created"} the page “${page.title}”`, actor);
     return page;
   });
   invalidate(tags.pages(storeId), tags.menus(storeId));
   return saved;
 }
 
-export async function deletePage(storeId: string, id: string, actor: Actor = null) {
+export async function deletePage(storeId: string, id: string, actor: ActorInput = null) {
   const page = await db.page.findFirst({ where: { id, storeId }, select: { id: true, title: true } });
   if (!page) throw new UserError("Page not found");
   await db.$transaction(async (tx) => {
     await tx.page.delete({ where: { id } });
-    await logContentEvent(tx, storeId, "page_deleted", `${actor?.name ?? "Someone"} deleted the page “${page.title}”`, actor);
+    await logContentEvent(tx, storeId, "page_deleted", `${actorLabel(actor) ?? "Someone"} deleted the page “${page.title}”`, actor);
   });
   invalidate(tags.pages(storeId), tags.menus(storeId));
   return { title: page.title };
@@ -93,7 +93,7 @@ export async function listBlogs(storeId: string) {
 
 export const getBlog = (storeId: string, id: string) => db.blog.findFirst({ where: { id, storeId } });
 
-export async function saveBlog(storeId: string, blogId: string | null, raw: BlogInput | unknown, actor: Actor = null) {
+export async function saveBlog(storeId: string, blogId: string | null, raw: BlogInput | unknown, actor: ActorInput = null) {
   const input = blogInputSchema.parse(raw);
   const saved = await db.$transaction(async (tx) => {
     if (blogId && !(await tx.blog.findFirst({ where: { id: blogId, storeId }, select: { id: true } }))) throw new UserError("Blog not found");
@@ -102,7 +102,7 @@ export async function saveBlog(storeId: string, blogId: string | null, raw: Blog
     );
     const data = { title: input.title, handle, commentPolicy: input.commentPolicy, seoTitle: input.seoTitle, seoDescription: input.seoDescription };
     const blog = blogId ? await tx.blog.update({ where: { id: blogId }, data }) : await tx.blog.create({ data: { storeId, ...data } });
-    await logContentEvent(tx, storeId, blogId ? "blog_updated" : "blog_created", `${actor?.name ?? "Someone"} ${blogId ? "updated" : "created"} the blog “${blog.title}”`, actor);
+    await logContentEvent(tx, storeId, blogId ? "blog_updated" : "blog_created", `${actorLabel(actor) ?? "Someone"} ${blogId ? "updated" : "created"} the blog “${blog.title}”`, actor);
     return blog;
   });
   invalidate(tags.blogs(storeId), tags.menus(storeId));
@@ -110,12 +110,12 @@ export async function saveBlog(storeId: string, blogId: string | null, raw: Blog
 }
 
 /** Delete a blog. Its posts go with it, so the caller confirms with the number first. */
-export async function deleteBlog(storeId: string, id: string, actor: Actor = null) {
+export async function deleteBlog(storeId: string, id: string, actor: ActorInput = null) {
   const blog = await db.blog.findFirst({ where: { id, storeId }, select: { id: true, title: true, _count: { select: { articles: true } } } });
   if (!blog) throw new UserError("Blog not found");
   await db.$transaction(async (tx) => {
     await tx.blog.delete({ where: { id } });
-    await logContentEvent(tx, storeId, "blog_deleted", `${actor?.name ?? "Someone"} deleted the blog “${blog.title}” and its ${blog._count.articles} post(s)`, actor);
+    await logContentEvent(tx, storeId, "blog_deleted", `${actorLabel(actor) ?? "Someone"} deleted the blog “${blog.title}” and its ${blog._count.articles} post(s)`, actor);
   });
   invalidate(tags.blogs(storeId), tags.menus(storeId));
   return { title: blog.title, articles: blog._count.articles };
@@ -147,7 +147,7 @@ export async function listArticles(storeId: string, opts: { q?: string; blogId?:
 
 export const getArticle = (storeId: string, id: string) => db.article.findFirst({ where: { id, storeId }, include: { image: { select: { id: true, url: true, alt: true } } } });
 
-export async function saveArticle(storeId: string, articleId: string | null, raw: ArticleInput | unknown, actor: Actor = null) {
+export async function saveArticle(storeId: string, articleId: string | null, raw: ArticleInput | unknown, actor: ActorInput = null) {
   const input = articleInputSchema.parse(raw);
   const saved = await db.$transaction(async (tx) => {
     const blog = await tx.blog.findFirst({ where: { id: input.blogId, storeId }, select: { id: true } });
@@ -165,7 +165,7 @@ export async function saveArticle(storeId: string, articleId: string | null, raw
       body: sanitizeRichText(input.body),
       summary: input.summary,
       authorName: input.authorName,
-      authorUserId: actor?.id ?? null,
+      authorUserId: actorUserId(actor),
       imageFileId: image?.id ?? null,
       isPublished: input.isPublished,
       // a post keeps the date it was first published, or the one the merchant picked
@@ -176,19 +176,19 @@ export async function saveArticle(storeId: string, articleId: string | null, raw
       seoDescription: input.seoDescription,
     };
     const article = articleId ? await tx.article.update({ where: { id: articleId }, data }) : await tx.article.create({ data: { storeId, ...data } });
-    await logContentEvent(tx, storeId, articleId ? "article_updated" : "article_created", `${actor?.name ?? "Someone"} ${articleId ? "updated" : "created"} the blog post “${article.title}”`, actor);
+    await logContentEvent(tx, storeId, articleId ? "article_updated" : "article_created", `${actorLabel(actor) ?? "Someone"} ${articleId ? "updated" : "created"} the blog post “${article.title}”`, actor);
     return article;
   });
   invalidate(tags.blogs(storeId), tags.menus(storeId));
   return saved;
 }
 
-export async function deleteArticle(storeId: string, id: string, actor: Actor = null) {
+export async function deleteArticle(storeId: string, id: string, actor: ActorInput = null) {
   const article = await db.article.findFirst({ where: { id, storeId }, select: { id: true, title: true } });
   if (!article) throw new UserError("Blog post not found");
   await db.$transaction(async (tx) => {
     await tx.article.delete({ where: { id } });
-    await logContentEvent(tx, storeId, "article_deleted", `${actor?.name ?? "Someone"} deleted the blog post “${article.title}”`, actor);
+    await logContentEvent(tx, storeId, "article_deleted", `${actorLabel(actor) ?? "Someone"} deleted the blog post “${article.title}”`, actor);
   });
   invalidate(tags.blogs(storeId), tags.menus(storeId));
   return { title: article.title };
@@ -213,7 +213,7 @@ export async function listRedirects(storeId: string, opts: { q?: string; page?: 
   return { total, page, pageSize: PAGE_SIZE, rows };
 }
 
-export async function saveRedirect(storeId: string, redirectId: string | null, raw: RedirectInput | unknown, actor: Actor = null) {
+export async function saveRedirect(storeId: string, redirectId: string | null, raw: RedirectInput | unknown, actor: ActorInput = null) {
   const input = redirectInputSchema.parse(raw);
   const clash = await db.urlRedirect.findFirst({ where: { storeId, path: input.path, ...(redirectId ? { id: { not: redirectId } } : {}) }, select: { id: true } });
   if (clash) throw new UserError(`A redirect for ${input.path} already exists`);
@@ -221,7 +221,7 @@ export async function saveRedirect(storeId: string, redirectId: string | null, r
     ? await db.urlRedirect.update({ where: { id: redirectId }, data: { path: input.path, target: input.target } })
     : await db.urlRedirect.create({ data: { storeId, path: input.path, target: input.target } });
   await db.event.create({
-    data: { storeId, subjectType: "STORE", subjectId: storeId, action: "redirect_saved", message: `${actor?.name ?? "Someone"} pointed ${input.path} at ${input.target}`, userId: actor?.id ?? null, attributeToUser: Boolean(actor) },
+    data: { storeId, subjectType: "STORE", subjectId: storeId, action: "redirect_saved", message: `${actorLabel(actor) ?? "Someone"} pointed ${input.path} at ${input.target}`, ...actorEventColumns(actor) },
   });
   invalidate(tags.redirects(storeId));
   return saved;

@@ -6,6 +6,7 @@ import { UserError } from "@/lib/action";
 import { invalidate, tags } from "@/server/cache";
 import { emitWebhook } from "@/server/modules/webhooks/emit";
 import { inventoryLevelPayload } from "@/server/modules/webhooks/payloads";
+import { actorUserId, type ActorInput } from "@/server/modules/staff/actor";
 
 type Tx = Prisma.TransactionClient;
 
@@ -161,13 +162,21 @@ export async function setAvailable(
  * both rows belong to the store, records the difference, and expires the product caches. Callers that
  * run inside a request kick the job queue afterwards.
  */
-export async function setInventoryAvailable(storeId: string, input: { inventoryItemId: string; locationId: string; available: number; reason?: InventoryReason; userId?: string | null }) {
+export async function setInventoryAvailable(
+  storeId: string,
+  /**
+   * `userId` is the staff user id most callers pass; `actor` also carries the app case, which the
+   * ledger records as nobody — InventoryAdjustment has a user column and no app one.
+   */
+  input: { inventoryItemId: string; locationId: string; available: number; reason?: InventoryReason; userId?: string | null; actor?: ActorInput },
+) {
   const [item, location] = await Promise.all([
     db.inventoryItem.findFirst({ where: { id: input.inventoryItemId, storeId }, select: { id: true, variant: { select: { productId: true } } } }),
     db.location.findFirst({ where: { id: input.locationId, storeId }, select: { id: true } }),
   ]);
   if (!item || !location) throw new UserError("Inventory item not found");
-  await db.$transaction((tx) => setAvailable(tx, { storeId, inventoryItemId: item.id, locationId: location.id, available: input.available, reason: input.reason ?? "CORRECTION", userId: input.userId }));
+  const userId = actorUserId(input.actor ?? input.userId);
+  await db.$transaction((tx) => setAvailable(tx, { storeId, inventoryItemId: item.id, locationId: location.id, available: input.available, reason: input.reason ?? "CORRECTION", userId }));
   invalidate(tags.products(storeId), ...(item.variant ? [tags.product(item.variant.productId)] : []));
   return { productId: item.variant?.productId ?? null };
 }

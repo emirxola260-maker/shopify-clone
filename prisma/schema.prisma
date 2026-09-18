@@ -178,6 +178,10 @@ model Store {
   reviews                    Review[]
   campaigns                  Campaign[]
   campaignDeliveries         CampaignDelivery[]
+
+  giftCardHolds     GiftCardHold[]
+  disputes          Dispute[]
+  emailSuppressions EmailSuppression[]
 }
 
 model StaffMemberProfile {
@@ -414,6 +418,8 @@ model Job {
 
   @@index([status, runAt, priority])
   @@index([storeId, type, status])
+  /// the retention sweep deletes finished jobs by age, per status; neither index above answers that
+  @@index([status, finishedAt])
 }
 
 // ───────────────────────── Catalog ─────────────────────────
@@ -1160,6 +1166,7 @@ model Cart {
   referringSite              String?
   discountCodes              CartDiscountCode[]
   reservations               InventoryReservation[]
+  giftCardHolds              GiftCardHold[]
   order                      Order?
 
   @@index([storeId, status, lastActivityAt])
@@ -1250,6 +1257,8 @@ model Customer {
   reviews            Review[]
   campaignDeliveries CampaignDelivery[]
 
+  // -- migration SQL: one customer per store per email regardless of case (the @@unique below is
+  // case-sensitive and stays, because the client's storeId_email selector needs it)
   @@unique([storeId, email])
   @@unique([storeId, phone])
   @@unique([storeId, userId])
@@ -1375,6 +1384,33 @@ model StripeWebhookEvent {
   @@index([status, receivedAt])
   @@index([type, receivedAt])
   @@index([storeId])
+}
+
+/// A chargeback the buyer's bank opened against one of this store's charges. Stripe owns the money and
+/// the deadline; this row is the store-scoped copy the order screen reads, keyed by Stripe's dispute id
+/// so a webhook redelivery is an upsert onto the same row. Deliberately not an OrderFinancialStatus —
+/// a disputed order is still PAID until the refund or the loss actually moves money.
+model Dispute {
+  id                    String    @id @default(uuid(7))
+  storeId               String
+  store                 Store     @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  orderId               String
+  order                 Order     @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  stripeDisputeId       String    @unique
+  stripeChargeId        String?
+  stripePaymentIntentId String?
+  /// minor units held by Stripe while the dispute is open
+  amount                Int
+  currencyCode          String    @db.Char(3)
+  /// Stripe's reason ("fraudulent", "product_not_received", …) and status ("needs_response", "won", …)
+  reason                String
+  status                String
+  evidenceDueBy         DateTime?
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
+
+  @@index([storeId, createdAt(sort: Desc)])
+  @@index([orderId])
 }
 
 // ───────────────────────── Checkout extras on the cart ─────────────────────────
@@ -1600,6 +1636,7 @@ model Order {
   refunds              Refund[]
   discountUsages       DiscountUsage[]
   reviews              Review[]
+  disputes             Dispute[]
 
   @@unique([storeId, number])
   @@index([storeId, createdAt(sort: Desc)])
@@ -1793,6 +1830,8 @@ model OrderTransaction {
   @@index([orderId, createdAt])
   @@index([storeId, kind, status])
   @@index([stripePaymentIntentId])
+  /// a dispute names a charge, not always an intent; that lookup was a sequential scan until now
+  @@index([stripeChargeId])
 }
 
 // ───────────────────────── Fulfillment ─────────────────────────
@@ -2223,6 +2262,8 @@ model Discount {
   maximumShippingPrice          Int?
   destinationSelectionType      DiscountDestinationSelectionType @default(ALL)
   destinationCountryCodes       String[]                         @default([])
+  /// free shipping, selected countries: also cover destinations that fall in a rest-of-world zone
+  includeRestOfWorld            Boolean                          @default(false)
   totalSales                    Int                              @default(0)
   createdAt                     DateTime                         @default(now())
   updatedAt                     DateTime                         @updatedAt
@@ -2626,6 +2667,7 @@ model GiftCard {
   transactions           GiftCardTransaction[]
   orderTransactions      OrderTransaction[]
   cartApplications       CartAppliedGiftCard[]
+  holds                  GiftCardHold[]
 
   @@unique([storeId, codeHash])
   @@index([storeId, customerId])
@@ -2668,6 +2710,32 @@ model CartAppliedGiftCard {
 
   @@unique([cartId, giftCardId])
   @@index([storeId])
+}
+
+/// A gift card's balance taken out of circulation while a checkout is in flight — the money twin of
+/// InventoryReservation, and the same three-stamp life: expiresAt, then consumedAt on a placed order
+/// or releasedAt when the checkout is abandoned, changed or swept. The balance moves on the hold, so
+/// two buyers cannot spend the same card between "apply" and "pay"; GiftCardTransaction carries the
+/// matching DEBIT and, on a release, the CREDIT that gives the money back.
+model GiftCardHold {
+  id         String    @id @default(uuid(7))
+  storeId    String
+  store      Store     @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  cartId     String
+  cart       Cart      @relation(fields: [cartId], references: [id], onDelete: Cascade)
+  giftCardId String
+  giftCard   GiftCard  @relation(fields: [giftCardId], references: [id], onDelete: Cascade)
+  /// positive minor units held; the card's balance is already down by this much
+  amount     Int
+  expiresAt  DateTime
+  consumedAt DateTime?
+  releasedAt DateTime?
+  createdAt  DateTime  @default(now())
+
+  @@unique([cartId, giftCardId])
+  @@index([storeId, expiresAt])
+  @@index([cartId])
+  @@index([giftCardId])
 }
 
 // ───────────────────────── Phase 3: metafields and metaobjects ─────────────────────────
@@ -2833,6 +2901,8 @@ enum NotificationDeliveryStatus {
   SENT
   FAILED
   SUPPRESSED
+  BOUNCED
+  COMPLAINED
 }
 
 model NotificationTemplate {
@@ -2872,6 +2942,34 @@ model NotificationDelivery {
 
   @@index([storeId, createdAt(sort: Desc)])
   @@index([storeId, orderId])
+  /// the retention sweep deletes by a bare age; every other index here leads with storeId
+  @@index([createdAt])
+}
+
+enum EmailSuppressionReason {
+  BOUNCED
+  COMPLAINED
+  MANUAL
+}
+
+/// Addresses this store must not email again: a hard bounce, a spam complaint, or a merchant's own
+/// decision. Both send paths (transactional dispatch and campaign batches) read it before they send,
+/// so a bad address is skipped with a reason rather than burning the store's sending reputation.
+model EmailSuppression {
+  id                String                 @id @default(uuid(7))
+  storeId           String
+  store             Store                  @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  /// stored folded by every writer; a second, case-folded unique enforces it rather than trusting it
+  email             String
+  reason            EmailSuppressionReason
+  /// the provider message id that reported it, when a webhook is what created the row
+  providerMessageId String?
+  createdAt         DateTime               @default(now())
+
+  // -- migration SQL: one suppression per store per email regardless of case (the @@unique below is
+  // case-sensitive and stays, because the client's storeId_email selector needs it)
+  @@unique([storeId, email])
+  @@index([storeId, createdAt(sort: Desc)])
 }
 
 // ───────────────────────── Phase 3: analytics ─────────────────────────
@@ -2931,6 +3029,8 @@ model StorefrontEvent {
   @@index([storeId, sessionId])
   @@index([storeId, productId, occurredAt])
   @@index([cartId])
+  /// the retention sweep deletes by a bare age; every other index here leads with storeId
+  @@index([occurredAt])
 }
 
 // ───────────────────────── Phase 3: customers and staff ─────────────────────────
@@ -3375,7 +3475,8 @@ model Review {
   body              String
   /// display name, shown; email is never shown on the storefront
   authorName        String
-  email             String
+  /// null once the reviewer's personal data has been redacted; the rating and body stay
+  email             String?
   status            ReviewStatus @default(PENDING)
   verifiedPurchase  Boolean      @default(false)
   replyBody         String?
@@ -3417,6 +3518,8 @@ enum CampaignDeliveryStatus {
   FAILED
   SKIPPED
   CANCELLED
+  BOUNCED
+  COMPLAINED
 }
 
 model Campaign {

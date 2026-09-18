@@ -27,6 +27,7 @@ import { refundedFulfilledUnits, restockableFulfilledUnits, type ReturnState } f
 import { emitWebhook } from "@/server/modules/webhooks/emit";
 import { kickWebhooks } from "@/server/modules/webhooks/kick";
 import { orderPayload, refundPayload, fulfillmentPayload, returnPayload } from "@/server/modules/webhooks/payloads";
+import type { ActorInput } from "@/server/modules/staff/actor";
 
 type Tx = Prisma.TransactionClient;
 
@@ -959,23 +960,23 @@ export async function cancelOrder(storeId: string, orderId: string, raw: unknown
 
 // ───────────────────────── notes, tags, archive, timeline ─────────────────────────
 
-export async function updateOrderNote(storeId: string, orderId: string, note: string, userId: string | null) {
+export async function updateOrderNote(storeId: string, orderId: string, note: string, actor: ActorInput) {
   const queued = await db.$transaction(async (tx) => {
     const res = await tx.order.updateMany({ where: { id: orderId, storeId }, data: { note: note.trim().slice(0, 5000) || null } });
     if (!res.count) throw new UserError("Order not found");
-    await logOrderEvent(tx, storeId, orderId, "note", "Order note updated", { userId });
+    await logOrderEvent(tx, storeId, orderId, "note", "Order note updated", { actor });
     return emitOrderUpdated(tx, storeId, orderId);
   });
   kickWebhooks(queued);
 }
 
-export async function updateOrderTags(storeId: string, orderId: string, list: string[], userId: string | null = null) {
+export async function updateOrderTags(storeId: string, orderId: string, list: string[], actor: ActorInput = null) {
   const seen = new Set<string>();
   const clean = list.map((t) => t.trim()).filter((t) => t && !seen.has(t.toLowerCase()) && seen.add(t.toLowerCase())).slice(0, 250);
   const queued = await db.$transaction(async (tx) => {
     const res = await tx.order.updateMany({ where: { id: orderId, storeId }, data: { tags: clean } });
     if (!res.count) throw new UserError("Order not found");
-    await logOrderEvent(tx, storeId, orderId, "tags", clean.length ? `Tags updated: ${clean.join(", ")}` : "Tags removed", { userId });
+    await logOrderEvent(tx, storeId, orderId, "tags", clean.length ? `Tags updated: ${clean.join(", ")}` : "Tags removed", { actor });
     return emitOrderUpdated(tx, storeId, orderId);
   });
   kickWebhooks(queued);

@@ -10,8 +10,8 @@ import { dateTimeLabel, shortDateLabel } from "@/lib/dates";
 
 export const metadata = { title: "Notifications" };
 
-const DELIVERY_TONES = { SENT: "success", QUEUED: "info", FAILED: "critical", SUPPRESSED: "neutral" } as const;
-const DELIVERY_LABELS = { SENT: "Sent", QUEUED: "Queued", FAILED: "Failed", SUPPRESSED: "Not sent" } as const;
+const DELIVERY_TONES = { SENT: "success", QUEUED: "info", FAILED: "critical", SUPPRESSED: "neutral", BOUNCED: "critical", COMPLAINED: "critical" } as const;
+const DELIVERY_LABELS = { SENT: "Sent", QUEUED: "Queued", FAILED: "Failed", SUPPRESSED: "Not sent", BOUNCED: "Bounced", COMPLAINED: "Marked as spam" } as const;
 
 function NotificationRow({ base, info, state }: { base: string; info: NotificationInfo; state: { enabled: boolean; customized: boolean } }) {
   const badges = (

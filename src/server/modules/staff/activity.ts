@@ -1,6 +1,7 @@
 import "server-only";
 import type { EventSubjectType, Prisma } from "@/generated/prisma/client";
 import { db } from "@/server/db";
+import { eventActor, type Actor } from "./actor";
 
 export const ACTIVITY_PAGE_SIZE = 50;
 
@@ -23,6 +24,13 @@ export type ActivityRow = {
   createdAt: Date;
   userId: string | null;
   userName: string | null;
+  /**
+   * Who did it, told apart: a staff member, an app (the campaign sender, the storefront review
+   * form, an Admin API token), or nobody. `userId`/`userName` stay as they are — they only ever
+   * describe the staff case, which is why an app row used to arrive here indistinguishable from a
+   * checkout or cron write.
+   */
+  actor: Actor;
 };
 
 /** The store's activity log (every subject type), newest first. */
@@ -41,13 +49,16 @@ export async function listActivity(storeId: string, filters: ActivityFilters): P
     orderBy: [{ createdAt: "desc" }, { id: "desc" }],
     skip: (page - 1) * ACTIVITY_PAGE_SIZE,
     take: ACTIVITY_PAGE_SIZE,
-    select: { id: true, subjectType: true, subjectId: true, action: true, message: true, createdAt: true, userId: true },
+    select: { id: true, subjectType: true, subjectId: true, action: true, message: true, createdAt: true, userId: true, attributeToApp: true, appTitle: true },
   });
   const userIds = [...new Set(events.map((e) => e.userId).filter((id): id is string => Boolean(id)))];
   const users = userIds.length ? await db.user.findMany({ where: { id: { in: userIds } }, select: { id: true, name: true } }) : [];
   const names = new Map(users.map((u) => [u.id, u.name]));
   return {
-    rows: events.map((e) => ({ ...e, userName: e.userId ? (names.get(e.userId) ?? "Former staff") : null })),
+    rows: events.map(({ attributeToApp, appTitle, ...e }) => {
+      const userName = e.userId ? (names.get(e.userId) ?? "Former staff") : null;
+      return { ...e, userName, actor: eventActor({ userId: e.userId, attributeToApp, appTitle }, userName) };
+    }),
     total,
     page,
     pageSize: ACTIVITY_PAGE_SIZE,

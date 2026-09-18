@@ -10,6 +10,7 @@ import { sanitizeRichText } from "@/server/sanitize";
 import { emitWebhook } from "@/server/modules/webhooks/emit";
 import { kickWebhooks } from "@/server/modules/webhooks/kick";
 import { collectionPayload, deletePayload } from "@/server/modules/webhooks/payloads";
+import { actorEventColumns, type ActorInput } from "@/server/modules/staff/actor";
 
 type Client = Prisma.TransactionClient | typeof db;
 
@@ -120,8 +121,9 @@ async function uniqueCollectionHandle(tx: Prisma.TransactionClient, storeId: str
   }
 }
 
-export async function saveCollection(storeId: string, collectionId: string | null, raw: CollectionInput | unknown, userId?: string | null) {
+export async function saveCollection(storeId: string, collectionId: string | null, raw: CollectionInput | unknown, actor: ActorInput = null) {
   const input = collectionInputSchema.parse(raw);
+  const who = actorEventColumns(actor);
   const saved = await db.$transaction(
     async (tx) => {
       if (collectionId) {
@@ -178,7 +180,9 @@ export async function saveCollection(storeId: string, collectionId: string | nul
           subjectId: collection.id,
           action: collectionId ? "update" : "create",
           message: `Collection "${collection.title}" was ${collectionId ? "updated" : "created"}`,
-          userId: userId ?? null,
+          userId: who.userId,
+          attributeToApp: who.attributeToApp,
+          appTitle: who.appTitle,
         },
       });
       const queued = await emitWebhook(tx, storeId, collectionId ? "COLLECTIONS_UPDATE" : "COLLECTIONS_CREATE", () => collectionPayload(tx, storeId, collection.id));
@@ -193,7 +197,8 @@ export async function saveCollection(storeId: string, collectionId: string | nul
   return { id: saved.collection.id, handle: saved.collection.handle };
 }
 
-export async function deleteCollections(storeId: string, ids: string[], userId?: string | null) {
+export async function deleteCollections(storeId: string, ids: string[], actor: ActorInput = null) {
+  const who = actorEventColumns(actor);
   const rows = await db.collection.findMany({ where: { storeId, id: { in: ids } }, select: { id: true, title: true, handle: true } });
   const queued = await db.$transaction(async (tx) => {
     let n = 0;
@@ -201,7 +206,7 @@ export async function deleteCollections(storeId: string, ids: string[], userId?:
     for (const r of rows) n += await emitWebhook(tx, storeId, "COLLECTIONS_DELETE", () => deletePayload({ id: r.id, title: r.title, handle: r.handle }));
     await tx.collection.deleteMany({ where: { storeId, id: { in: rows.map((r) => r.id) } } });
     await tx.event.createMany({
-      data: rows.map((r) => ({ storeId, subjectType: "COLLECTION" as const, subjectId: r.id, action: "destroy", message: `Collection "${r.title}" was deleted`, userId: userId ?? null })),
+      data: rows.map((r) => ({ storeId, subjectType: "COLLECTION" as const, subjectId: r.id, action: "destroy", message: `Collection "${r.title}" was deleted`, userId: who.userId, attributeToApp: who.attributeToApp, appTitle: who.appTitle })),
     });
     return n;
   });

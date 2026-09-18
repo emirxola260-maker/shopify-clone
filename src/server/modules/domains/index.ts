@@ -5,6 +5,7 @@ import { UserError } from "@/lib/action";
 import { invalidate, tags } from "@/server/cache";
 import { classifyHost, ROOT_DOMAIN } from "@/lib/hosts";
 import { domainHostSchema } from "@/lib/schemas/domain";
+import { actorEventColumns, actorLabel, type ActorInput } from "@/server/modules/staff/actor";
 
 /**
  * Custom domains (docs/PLAN.md A.18). A merchant points their own domain at the platform, proves it
@@ -16,8 +17,6 @@ import { domainHostSchema } from "@/lib/schemas/domain";
 export const TXT_PREFIX = "_shopcraft-challenge";
 const A_RECORD = process.env.PLATFORM_IP ?? "76.76.21.21";
 const MAX_DOMAINS = 20;
-
-type Actor = { id: string; name: string } | null;
 
 /** What the merchant has to put in their DNS, in the order the admin lists it. */
 export function dnsRecords(host: string, token: string) {
@@ -42,7 +41,7 @@ export async function primaryDomain(storeId: string) {
   return db.domain.findFirst({ where: { storeId, isPrimary: true, verificationStatus: "VERIFIED" }, select: { host: true, redirectToPrimary: true } });
 }
 
-export async function addDomain(storeId: string, rawHost: unknown, actor: Actor = null) {
+export async function addDomain(storeId: string, rawHost: unknown, actor: ActorInput = null) {
   const host = domainHostSchema.parse(rawHost);
   if (classifyHost(host).kind !== "custom-domain") throw new UserError(`${host} belongs to the platform. Connect a domain you own.`);
   const taken = await db.domain.findUnique({ where: { host }, select: { storeId: true } });
@@ -55,7 +54,7 @@ export async function addDomain(storeId: string, rawHost: unknown, actor: Actor 
     const added = await addToVercel(host);
     if (added.ok) await db.domain.update({ where: { id: domain.id }, data: { vercelDomainAdded: true } });
   }
-  await logDomainEvent(storeId, "domain_added", `${actor?.name ?? "Someone"} connected the domain ${host}`, actor);
+  await logDomainEvent(storeId, "domain_added", `${actorLabel(actor) ?? "Someone"} connected the domain ${host}`, actor);
   return domain;
 }
 
@@ -63,7 +62,7 @@ export async function addDomain(storeId: string, rawHost: unknown, actor: Actor 
  * Check the domain now: the TXT record has to carry this domain's token, and — on Vercel — the
  * project has to be serving it. A domain that passes is the store's primary one if it is the first.
  */
-export async function verifyDomain(storeId: string, id: string, actor: Actor = null) {
+export async function verifyDomain(storeId: string, id: string, actor: ActorInput = null) {
   const domain = await db.domain.findFirst({ where: { id, storeId } });
   if (!domain) throw new UserError("Domain not found");
 
@@ -88,13 +87,13 @@ export async function verifyDomain(storeId: string, id: string, actor: Actor = n
       ...(first ? { isPrimary: true } : {}),
     },
   });
-  if (verified && domain.verificationStatus !== "VERIFIED") await logDomainEvent(storeId, "domain_verified", `${actor?.name ?? "Someone"} verified the domain ${domain.host}`, actor);
+  if (verified && domain.verificationStatus !== "VERIFIED") await logDomainEvent(storeId, "domain_verified", `${actorLabel(actor) ?? "Someone"} verified the domain ${domain.host}`, actor);
   invalidate(tags.store(storeId));
   return { domain: updated, verified, note };
 }
 
 /** One primary domain per store: the others keep working and (unless turned off) redirect to it. */
-export async function setPrimaryDomain(storeId: string, id: string, actor: Actor = null) {
+export async function setPrimaryDomain(storeId: string, id: string, actor: ActorInput = null) {
   const domain = await db.domain.findFirst({ where: { id, storeId } });
   if (!domain) throw new UserError("Domain not found");
   if (domain.verificationStatus !== "VERIFIED") throw new UserError("Verify the domain before making it your primary address");
@@ -102,7 +101,7 @@ export async function setPrimaryDomain(storeId: string, id: string, actor: Actor
     db.domain.updateMany({ where: { storeId, isPrimary: true }, data: { isPrimary: false } }),
     db.domain.update({ where: { id: domain.id }, data: { isPrimary: true } }),
   ]);
-  await logDomainEvent(storeId, "domain_primary", `${actor?.name ?? "Someone"} made ${domain.host} the primary domain`, actor);
+  await logDomainEvent(storeId, "domain_primary", `${actorLabel(actor) ?? "Someone"} made ${domain.host} the primary domain`, actor);
   invalidate(tags.store(storeId));
   return domain;
 }
@@ -115,13 +114,13 @@ export async function setRedirectToPrimary(storeId: string, id: string, redirect
   return updated;
 }
 
-export async function removeDomain(storeId: string, id: string, actor: Actor = null) {
+export async function removeDomain(storeId: string, id: string, actor: ActorInput = null) {
   const domain = await db.domain.findFirst({ where: { id, storeId } });
   if (!domain) throw new UserError("Domain not found");
   const { removeFromVercel, vercelConfigured } = await import("./vercel");
   if (domain.vercelDomainAdded && vercelConfigured()) await removeFromVercel(domain.host);
   await db.domain.delete({ where: { id: domain.id } });
-  await logDomainEvent(storeId, "domain_removed", `${actor?.name ?? "Someone"} removed the domain ${domain.host}`, actor);
+  await logDomainEvent(storeId, "domain_removed", `${actorLabel(actor) ?? "Someone"} removed the domain ${domain.host}`, actor);
   invalidate(tags.store(storeId));
   return { host: domain.host };
 }
@@ -136,8 +135,8 @@ async function hasChallengeRecord(host: string, token: string) {
   }
 }
 
-function logDomainEvent(storeId: string, action: string, message: string, actor: Actor) {
+function logDomainEvent(storeId: string, action: string, message: string, actor: ActorInput) {
   return db.event.create({
-    data: { storeId, subjectType: "STORE", subjectId: storeId, action, message, userId: actor?.id ?? null, attributeToUser: Boolean(actor) },
+    data: { storeId, subjectType: "STORE", subjectId: storeId, action, message, ...actorEventColumns(actor) },
   });
 }

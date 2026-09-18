@@ -3,6 +3,7 @@ import "server-only";
 import { randomBytes } from "node:crypto";
 import * as z from "zod";
 import type { Prisma } from "@/generated/prisma/client";
+import { actorEventColumns, type ActorInput } from "@/server/modules/staff/actor";
 
 type Tx = Prisma.TransactionClient;
 
@@ -124,13 +125,17 @@ export async function lockOrder(tx: Tx, storeId: string, orderId: string) {
 
 // ───────────── timeline ─────────────
 
+/**
+ * `userId` is the staff user id most callers have; `actor` is for the callers that know whether a
+ * person or an app did it (see src/server/modules/staff/actor.ts). Pass one or the other.
+ */
 export function logOrderEvent(
   tx: Tx,
   storeId: string,
   orderId: string,
   action: string,
   message: string,
-  opts: { userId?: string | null; critical?: boolean; arguments?: Prisma.InputJsonValue } = {},
+  opts: { userId?: string | null; actor?: ActorInput; critical?: boolean; arguments?: Prisma.InputJsonValue } = {},
 ) {
   return tx.event.create({
     data: {
@@ -139,8 +144,7 @@ export function logOrderEvent(
       subjectId: orderId,
       action,
       message,
-      userId: opts.userId ?? null,
-      attributeToUser: Boolean(opts.userId),
+      ...actorEventColumns(opts.actor ?? opts.userId),
       criticalAlert: opts.critical ?? false,
       arguments: opts.arguments ?? [],
     },
