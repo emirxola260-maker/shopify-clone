@@ -38,6 +38,34 @@ const OTP_PATHS = ["/email-otp/", "/sign-in/email-otp", "/forget-password/email-
 
 const isProd = process.env.NODE_ENV === "production";
 
+/** Where the verification link lands: a page of ours, not the API endpoint's JSON. */
+const VERIFY_EMAIL_PATH = "/verify-email";
+
+/**
+ * Point a verification link at that page.
+ *
+ * Better Auth builds the link itself as `${baseURL}/verify-email?token=…&callbackURL=…`, defaulting
+ * the callback to "/" (`sendVerificationEmailFn`, node_modules/better-auth/dist/api/routes/
+ * email-verification.mjs). What the callback is decides what the person who clicks sees: with none,
+ * the endpoint answers the click in JSON — `{ status: true, user: null }` when it worked and a 401
+ * `{"message":"Invalid token"}` when the token had expired — so the first thing a new account saw
+ * was a JSON blob. With one it redirects there instead, carrying `?error=<code>` when the token did
+ * not verify, which is what src/app/(platform)/verify-email reads.
+ *
+ * The parameter is **set**, not appended: it is always there already, and two of them would leave
+ * which one the endpoint honours to the query parser. A relative path is what the `originCheck`
+ * middleware on that route accepts.
+ */
+function verificationLink(url: string): string {
+  try {
+    const link = new URL(url);
+    link.searchParams.set("callbackURL", VERIFY_EMAIL_PATH);
+    return link.toString();
+  } catch {
+    return url;
+  }
+}
+
 /** Whether an address may create an account at all; read per request so a test can set it. */
 const signupMode = () => process.env.PLATFORM_SIGNUP_MODE ?? "open";
 
@@ -93,10 +121,11 @@ export const auth = betterAuth({
     sendOnSignUp: true,
     autoSignInAfterVerification: true,
     sendVerificationEmail: async ({ user, url }) => {
+      const link = verificationLink(url);
       await sendEmail({
         to: user.email,
         subject: "Verify your email address",
-        html: `<p>Welcome! Confirm your email to finish setting up your account:</p><p><a href="${url}">${url}</a></p>`,
+        html: `<p>Welcome! Confirm your email to finish setting up your account:</p><p><a href="${link}">${link}</a></p>`,
       });
     },
   },

@@ -19,11 +19,18 @@ export type ContactView = {
 export type MarketingView = {
   state: MarketingState;
   optInLevel: OptInLevel;
-  /** the state as the edit dialog can set it (REDACTED/INVALID fall back to NOT_SUBSCRIBED) */
+  /**
+   * The state as the edit dialog can set it. REDACTED and INVALID fall back to NOT_SUBSCRIBED,
+   * because neither is a consent a staff member gives: INVALID is what a bounce leaves behind, and
+   * REDACTED is written only by redactCustomer, which empties the email at the same moment. Setting
+   * either from the dialog would be a claim about the customer that nobody made.
+   */
   editableState: EditableMarketingState;
   editableOptInLevel: MarketingOptInLevel;
   updatedLabel: string | null;
   hasEmail: boolean;
+  /** their personal data has been redacted: the row is kept for the orders, and nothing else is left */
+  redacted: boolean;
 };
 
 export type AddressView = {

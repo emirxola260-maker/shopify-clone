@@ -123,7 +123,7 @@ describe("next.config file conventions", () => {
    * unmatched URL falls back to the framework's stock "404: This page could not be found.". The
    * flag is what makes the page reachable, and nothing else in the app references it, so this
    * assertion is the only thing standing between a config tidy-up and a silently lost 404 page.
-   * tests/e2e/error-pages.spec.ts proves the other half — that the page itself renders and that the
+   * tests/e2e/alone-error-pages.spec.ts proves the other half — that the page itself renders and that the
    * response still carries status 404.
    */
   it("enables the global 404, which an app with no single root layout cannot get any other way", async () => {
@@ -132,7 +132,7 @@ describe("next.config file conventions", () => {
   });
 
   /**
-   * tests/e2e/error-pages.spec.ts writes two throwing routes into src/app and removes them in
+   * tests/e2e/alone-error-pages.spec.ts writes two throwing routes into src/app and removes them in
    * `afterAll` — which does not run when the process is killed rather than failed (a full disk, an
    * OOM, a closed terminal). What would survive is a real route whose entire job is to throw a 500
    * on first render, with no NODE_ENV gate; it type-checks, it lints, and nothing else in the repo

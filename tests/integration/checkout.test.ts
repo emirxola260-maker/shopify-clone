@@ -24,7 +24,7 @@ import { db } from "@/server/db";
 import { UserError } from "@/lib/action";
 import { saveProduct } from "@/server/modules/products";
 import { saveDiscount } from "@/server/modules/discounts";
-import { ensureDefaultDeliveryProfile } from "@/server/modules/shipping";
+import { ensureDefaultDeliveryProfile, syncDefaultProfileLocations } from "@/server/modules/shipping";
 import { releaseCartReservations } from "@/server/modules/inventory/reservations";
 import { addToCart, updateCartLine } from "@/server/modules/cart";
 import {
@@ -576,5 +576,126 @@ describe("customer accounts required", () => {
       expect(await db.order.findUniqueOrThrow({ where: { statusPageToken: orderToken }, select: { cartId: true } })).toEqual({ cartId });
       expect((await db.cart.findUniqueOrThrow({ where: { id: cartId } })).customerId).toBeNull();
     }
+  });
+});
+
+// ───────────── one line, two locations ─────────────
+
+/**
+ * A DENY line no single location can cover, in a store that holds enough across two. Routing splits it
+ * (docs/PLAN.md Appendix D), so the checkout sells it, each location is asked for what it actually has,
+ * and the order ships from both.
+ */
+describe("a line split over two locations", () => {
+  async function stockedEverywhere(title: string, rows: { locationId: string; available: number }[], price = 2000) {
+    const { id } = await saveProduct(storeId(), null, productInput({ title, variants: [variantInput({ price, inventory: rows })] }));
+    await db.product.update({ where: { id }, data: { publishedAt: new Date() } });
+    return db.productVariant.findFirstOrThrow({ where: { productId: id } });
+  }
+
+  /** Every level of one item, warehouse (priority 0) first. */
+  const levelsOf = (inventoryItemId: string) =>
+    db.inventoryLevel.findMany({
+      where: { inventoryItemId },
+      orderBy: { location: { fulfillmentPriority: "asc" } },
+      select: { locationId: true, available: true, reserved: true, committed: true },
+    });
+
+  /** [location, totalQuantity, remainingQuantity] per fulfillment order line, warehouse first. */
+  async function shipments(orderId: string) {
+    const rows = await db.fulfillmentOrderLineItem.findMany({
+      where: { fulfillmentOrder: { orderId } },
+      orderBy: { fulfillmentOrder: { assignedLocation: { fulfillmentPriority: "asc" } } },
+      select: { lineItemId: true, totalQuantity: true, remainingQuantity: true, fulfillmentOrder: { select: { assignedLocationId: true, status: true } } },
+    });
+    return rows.map((r) => [r.fulfillmentOrder.assignedLocationId, r.lineItemId, r.totalQuantity, r.remainingQuantity, r.fulfillmentOrder.status]);
+  }
+
+  let annexId: string;
+
+  beforeAll(async () => {
+    annexId = (await db.location.create({ data: { storeId: storeId(), name: "Annex", countryCode: "US", fulfillmentPriority: 1 } })).id;
+    await syncDefaultProfileLocations(storeId());
+  });
+
+  afterAll(async () => {
+    // fulfillment orders reference the location with ON DELETE RESTRICT
+    await db.order.deleteMany({ where: { storeId: storeId(), fulfillmentOrders: { some: { assignedLocationId: annexId } } } });
+    await db.location.delete({ where: { id: annexId } });
+  });
+
+  it("holds 3 and 2, sells the line, and commits each part where its units are (card payment)", async () => {
+    const v = await stockedEverywhere("Split Shelf Lamp", [
+      { locationId: ctx.location.id, available: 3 },
+      { locationId: annexId, available: 3 },
+    ]);
+    const cartId = await readyCart([{ variantId: v.id, quantity: 5 }]);
+
+    // before routing could split, this cart was "not enough stock" although the store held six
+    const view = (await getCheckoutView(storeId(), cartId))!;
+    expect(view.problems).toEqual([]);
+    expect(view.lines.map((l) => [l.quantity, l.available])).toEqual([[5, true]]);
+
+    const { paymentIntentId } = await beginCardPayment(storeId(), cartId);
+    expect(await db.inventoryReservation.findMany({ where: { cartId }, orderBy: { quantity: "desc" }, select: { locationId: true, quantity: true } })).toEqual([
+      { locationId: ctx.location.id, quantity: 3 },
+      { locationId: annexId, quantity: 2 },
+    ]);
+    expect(await levelsOf(v.inventoryItemId)).toEqual([
+      { locationId: ctx.location.id, available: 0, reserved: 3, committed: 0 },
+      { locationId: annexId, available: 1, reserved: 2, committed: 0 },
+    ]);
+
+    fake.succeed(paymentIntentId);
+    const { orderToken } = await finalizeCardPayment(storeId(), cartId, paymentIntentId);
+    const order = await db.order.findUniqueOrThrow({ where: { statusPageToken: orderToken! }, include: { lineItems: true, fulfillmentOrders: { include: { holds: true } } } });
+    expect(order.financialStatus).toBe("PAID");
+    // one line item of five units, on the order and in the buyer's eyes
+    expect(order.lineItems.map((l) => [l.quantity, l.currentQuantity, l.originalTotal])).toEqual([[5, 5, 10_000]]);
+    // two shipments, three units and two, for that one line item — and nothing on hold
+    expect(await shipments(order.id)).toEqual([
+      [ctx.location.id, order.lineItems[0].id, 3, 3, "OPEN"],
+      [annexId, order.lineItems[0].id, 2, 2, "OPEN"],
+    ]);
+    expect(order.fulfillmentOrders.flatMap((fo) => fo.holds)).toEqual([]);
+    // committed where the units are, and no location driven below zero
+    expect(await levelsOf(v.inventoryItemId)).toEqual([
+      { locationId: ctx.location.id, available: 0, reserved: 0, committed: 3 },
+      { locationId: annexId, available: 1, reserved: 0, committed: 2 },
+    ]);
+    expect(await db.inventoryReservation.count({ where: { cartId, consumedAt: null, releasedAt: null } })).toBe(0);
+  });
+
+  it("splits a manual order the same way, straight from available", async () => {
+    const v = await stockedEverywhere("Split Wall Clock", [
+      { locationId: ctx.location.id, available: 2 },
+      { locationId: annexId, available: 2 },
+    ]);
+    const cartId = await readyCart([{ variantId: v.id, quantity: 3 }]);
+    const { orderToken } = await completeWithManualPayment(storeId(), cartId, codId);
+    const order = await db.order.findUniqueOrThrow({ where: { statusPageToken: orderToken }, include: { lineItems: true } });
+    expect(await shipments(order.id)).toEqual([
+      [ctx.location.id, order.lineItems[0].id, 2, 2, "OPEN"],
+      [annexId, order.lineItems[0].id, 1, 1, "OPEN"],
+    ]);
+    expect(await levelsOf(v.inventoryItemId)).toEqual([
+      { locationId: ctx.location.id, available: 0, reserved: 0, committed: 2 },
+      { locationId: annexId, available: 1, reserved: 0, committed: 1 },
+    ]);
+  });
+
+  it("still refuses a line the two locations cannot cover together", async () => {
+    const v = await stockedEverywhere("Split Floor Vase", [
+      { locationId: ctx.location.id, available: 1 },
+      { locationId: annexId, available: 1 },
+    ]);
+    const cartId = await readyCart([{ variantId: v.id, quantity: 3 }]);
+    expect((await getCheckoutView(storeId(), cartId))!.lines[0].available).toBe(false);
+    expect(await userError(completeWithManualPayment(storeId(), cartId, codId))).toMatch(/available in the quantity|enough stock/);
+    expect(await db.order.count({ where: { cartId } })).toBe(0);
+    expect(await levelsOf(v.inventoryItemId)).toEqual([
+      { locationId: ctx.location.id, available: 1, reserved: 0, committed: 0 },
+      { locationId: annexId, available: 1, reserved: 0, committed: 0 },
+    ]);
   });
 });

@@ -13,6 +13,8 @@ import type { ActorInput } from "@/server/modules/staff/actor";
 import { emitWebhook } from "@/server/modules/webhooks/emit";
 import { kickWebhooks } from "@/server/modules/webhooks/kick";
 import { customerPayload, deletePayload } from "@/server/modules/webhooks/payloads";
+import { deleteOwnerMetafields } from "@/server/modules/metafields/owners";
+import { invalidateReviews, redactReviewsOf } from "@/server/modules/reviews";
 
 /*
  * Customer writes. Every function takes the store id (the caller checked membership and the
@@ -33,6 +35,23 @@ const COUNTRY_CODES = new Set(COUNTRIES.map((c) => c.code));
 async function lockCustomer(tx: Tx, storeId: string, customerId: string) {
   const rows = await tx.$queryRaw<{ id: string }[]>`SELECT "id" FROM "Customer" WHERE "id" = ${customerId} AND "storeId" = ${storeId} FOR UPDATE`;
   if (!rows[0]) throw new UserError("Customer not found");
+}
+
+/**
+ * What a write is refused with once `redactCustomer` has emptied the row.
+ *
+ * Consent already refuses (`updateMarketingConsent` returns `{ changed: false }`), and the same has
+ * to hold for the details consent is about: typed back in, they would leave a customer with an email,
+ * an address, an order history and a REDACTED badge — and no way to redact again, because the menu
+ * item is spent. The row is deliberately still usable for the store's own bookkeeping about it (tags,
+ * the tax exemption, comments); it is the person's details that do not come back.
+ */
+const REDACTED_REFUSAL = "This customer's personal data was redacted, so their contact details and addresses can't be filled in again.";
+
+/** Refuse a write that would put personal details back on a redacted customer. Call it under the lock. */
+async function assertNotRedacted(tx: Tx, storeId: string, customerId: string) {
+  const row = await tx.customer.findFirst({ where: { id: customerId, storeId }, select: { emailMarketingState: true } });
+  if (row?.emailMarketingState === "REDACTED") throw new UserError(REDACTED_REFUSAL);
 }
 
 /**
@@ -196,6 +215,9 @@ export async function updateCustomer(storeId: string, customerId: string, patch:
       const noteChanged = patch.note !== undefined && patch.note !== cur.note;
       if (noteChanged) data.note = patch.note;
 
+      // the details redactCustomer emptied do not come back; the rest of this function still works
+      if (cur.emailMarketingState === "REDACTED" && (contactChanges.length || noteChanged)) throw new UserError(REDACTED_REFUSAL);
+
       const nextTags = patch.tags === undefined ? cur.tags : dedupeTags(patch.tags);
       const added = nextTags.filter((t) => !cur.tags.includes(t));
       const removed = cur.tags.filter((t) => !nextTags.includes(t));
@@ -254,6 +276,12 @@ export async function updateMarketingConsent(
   let queued = 0;
   const result = await db.$transaction(async (tx) => {
     await lockCustomer(tx, storeId, customerId);
+    // A redacted customer has no address, so there is no consent to record about them and REDACTED
+    // is not a state anything may write over — it is half of what makes them unreachable. Reported
+    // as "nothing changed" rather than refused, because one of the two callers is the unsubscribe
+    // link in an old email: whoever clicks it is already unsubscribed, and an error would be a lie.
+    const current = await tx.customer.findFirst({ where: { id: customerId, storeId }, select: { emailMarketingState: true } });
+    if (current?.emailMarketingState === "REDACTED") return { changed: false };
     const consent = await applyMarketingConsent(tx, storeId, customerId, input, userId, origin);
     queued = consent.queued;
     return { changed: consent.changed };
@@ -311,6 +339,7 @@ export async function addCustomerAddress(storeId: string, customerId: string, ra
   let queued = 0;
   const added = await db.$transaction(async (tx) => {
     await lockCustomer(tx, storeId, customerId);
+    await assertNotRedacted(tx, storeId, customerId);
     const customer = await tx.customer.findUniqueOrThrow({ where: { id: customerId }, select: { defaultAddressId: true, _count: { select: { addresses: true } } } });
     if (customer._count.addresses >= MAX_ADDRESSES) throw new UserError(`A customer can have at most ${MAX_ADDRESSES} addresses`);
     const row = await tx.customerAddress.create({ data: { storeId, customerId, ...address } });
@@ -329,6 +358,7 @@ export async function updateCustomerAddress(storeId: string, customerId: string,
   let queued = 0;
   await db.$transaction(async (tx) => {
     await lockCustomer(tx, storeId, customerId);
+    await assertNotRedacted(tx, storeId, customerId);
     const existing = await tx.customerAddress.findFirst({ where: { id: addressId, customerId, storeId }, select: { id: true } });
     if (!existing) throw new UserError("Address not found");
     await tx.customerAddress.update({ where: { id: addressId }, data: address });
@@ -376,12 +406,13 @@ export async function setDefaultCustomerAddress(storeId: string, customerId: str
   kickWebhooks(queued);
 }
 
-// ───────────── delete, comments ─────────────
+// ───────────── delete, redact, comments ─────────────
 
 /**
  * Delete a customer with no orders (orders keep their customer for the store's records, so a
- * customer with orders is refused). Addresses go with the customer; drafts, carts and gift cards
- * are unlinked by their foreign keys; metafields and timeline events are removed here.
+ * customer with orders is refused — redactCustomer below is the path for those). Addresses go with
+ * the customer; drafts, carts and gift cards are unlinked by their foreign keys; metafields and
+ * timeline events are removed here.
  */
 export async function deleteCustomer(storeId: string, customerId: string): Promise<{ name: string }> {
   let queued = 0;
@@ -393,7 +424,7 @@ export async function deleteCustomer(storeId: string, customerId: string): Promi
     queued = await emitWebhook(tx, storeId, "CUSTOMERS_DELETE", () =>
       deletePayload({ id: customerId, firstName: customer.firstName, lastName: customer.lastName, email: customer.email, phone: customer.phone }),
     );
-    await tx.metafield.deleteMany({ where: { storeId, ownerType: "CUSTOMER", ownerId: customerId } });
+    await deleteOwnerMetafields(tx, storeId, "CUSTOMER", [customerId]);
     await tx.event.deleteMany({ where: { storeId, subjectType: "CUSTOMER", subjectId: customerId } });
     await tx.customer.update({ where: { id: customerId }, data: { defaultAddressId: null } });
     await tx.customer.delete({ where: { id: customerId } });
@@ -401,6 +432,157 @@ export async function deleteCustomer(storeId: string, customerId: string): Promi
   }, TX);
   kickWebhooks(queued);
   return deleted;
+}
+
+/** Everything the person keeps a claim on, once a redaction request has been honoured. */
+export const REDACTION_REMOVES =
+  "their name, email, phone, note, saved addresses, custom fields, customer timeline and abandoned checkouts, the address kept in past campaign sends, and their name and email on any review they left";
+/** Everything the store keeps, because the store is required to. */
+export const REDACTION_KEEPS =
+  "their orders — including the name, address and email address each order was placed with, and that order's own timeline — and the rating and text of their reviews";
+
+/**
+ * Honour a deletion request from someone the store must keep a record of.
+ *
+ * `deleteCustomer` refuses anyone who has ordered, and it is right to: an order carries the names
+ * and addresses it was shipped and billed to, and those are the store's own books. The consequence
+ * was that for exactly the people whose data a store really holds there was no erasure path at all.
+ * This is that path. The `Customer` row survives — the orders point at it — with every personal
+ * field emptied.
+ *
+ * **Removes**: email, phone, first and last name, the note and the locale on the customer; every
+ * `CustomerAddress`; every CUSTOMER metafield; the customer's own timeline, whose messages and
+ * `arguments` quote the very addresses and names it recorded being changed; the email, phone, note
+ * and address snapshot of every checkout they left behind — theirs whether they were signed in for it
+ * or not; the address every past campaign delivery kept in `CampaignDelivery.recipient`; the link to
+ * their storefront login; and the reviewer's name and address on every review they left.
+ *
+ * **Keeps**: the orders — their line items, their name/address snapshots and `Order.email`, which is
+ * the address that order was placed with and is never touched here — and the rating, title and body
+ * of every review, because what was said about a product is the store's record of that product. An
+ * order's own timeline is kept with it, so an entry that quotes the address the order was placed with
+ * stays; only the customer-subject timeline goes.
+ *
+ * **What that leaves reachable, exactly.** `emailMarketingState` REDACTED beside a null email is what
+ * makes the person unreachable *as a customer*: the campaign audience is
+ * `{ emailMarketingState: "SUBSCRIBED", email: { not: null } }` ANDed last and unconditionally
+ * (src/server/modules/campaigns/audience.ts), and the abandoned-checkout mailer has no cart of theirs
+ * left with an address on it. Mail **about an existing order** is a different matter and still goes
+ * out: every transactional order mailer addresses `Order.email` (notifications/index.tsx), which this
+ * deliberately keeps, so fulfilling or refunding one of their orders still emails the address that
+ * order was placed with. Suppressing that would mean either editing the order's own record or a guard
+ * in `prepare()`, and it belongs with the notifications item that owns that file. The confirmation
+ * dialog says exactly this rather than promising silence it cannot deliver.
+ *
+ * Nothing here writes `EmailSuppression`: that list is for addresses that bounced, and a redacted
+ * customer has no address to put on it. The unique indexes tolerate the nulls — Postgres treats NULLs
+ * as distinct, and `Customer_storeId_email_lower_key` is partial on a non-null email — so any number
+ * of redacted customers coexist in one store.
+ */
+export async function redactCustomer(storeId: string, customerId: string, userId: string | null): Promise<{ name: string; reviews: number }> {
+  let queued = 0;
+  let productIds: string[] = [];
+  const redacted = await db.$transaction(async (tx) => {
+    await lockCustomer(tx, storeId, customerId);
+    const customer = await tx.customer.findUniqueOrThrow({
+      where: { id: customerId },
+      select: { firstName: true, lastName: true, email: true, phone: true, userId: true, emailMarketingState: true },
+    });
+    if (customer.emailMarketingState === "REDACTED") throw new UserError("This customer's personal data has already been redacted.");
+    // read before anything is emptied: it is the only thing this function returns about the person,
+    // for the toast the staff member who asked for it sees, and it is written nowhere
+    const name = customerDisplayName(customer);
+
+    const reviews = await redactReviewsOf(tx, storeId, { customerId, email: customer.email });
+    productIds = reviews.productIds;
+
+    // The checkouts they walked away from: the recovery mailer addresses `Cart.email`, and the
+    // address snapshot on the cart is theirs as well. A cart that became an order loses nothing the
+    // order does not already hold its own copy of.
+    //
+    // Matched by address as well as by customer, the same rule redactReviewsOf follows and for the
+    // same reason: `Cart.customerId` is written only by `syncCheckoutCustomer`, from a storefront
+    // session, so a shopper who typed their address at checkout without logging in leaves a cart with
+    // an email and no customer — and `scheduleAbandonedCheckoutEmails` selects those carts on the
+    // email column alone, with no customer join at all. Raw `lower()` equality rather than Prisma's
+    // `mode: "insensitive"`, which compiles to ILIKE and would read `_` or `%` in an address as a
+    // wildcard over other people's carts.
+    const email = customer.email?.trim().toLowerCase() || null;
+    const carts = await tx.$queryRaw<{ id: string; shippingAddressId: string | null; billingAddressId: string | null }[]>`
+      SELECT "id", "shippingAddressId", "billingAddressId"
+        FROM "Cart"
+       WHERE "storeId" = ${storeId}
+         AND ("customerId" = ${customerId} OR lower("email") = ${email}::text)`;
+    if (carts.length) {
+      await tx.cart.updateMany({ where: { storeId, id: { in: carts.map((c) => c.id) } }, data: { email: null, phone: null, note: null, shippingAddressId: null, billingAddressId: null } });
+      const addressIds = [...new Set(carts.flatMap((c) => [c.shippingAddressId, c.billingAddressId]).filter((id): id is string => id !== null))];
+      // every back-relation guarded, the rule setShippingAddress and the retention sweep both
+      // follow: only a snapshot nothing points at any more may go
+      if (addressIds.length) {
+        await tx.mailingAddress.deleteMany({
+          where: {
+            id: { in: addressIds },
+            storeId,
+            ordersBilling: { none: {} },
+            ordersShipping: { none: {} },
+            draftsBilling: { none: {} },
+            draftsShipping: { none: {} },
+            cartsBilling: { none: {} },
+            cartsShipping: { none: {} },
+            fulfillmentOrders: { none: {} },
+          },
+        });
+      }
+    }
+
+    // The delivery log of every campaign they were ever sent keeps the address it mailed, in a column
+    // no retention sweep ages out, and the campaign report prints it one row per recipient. The row
+    // stays — it is the store's record that this customer was mailed, and it still points at them —
+    // but the address on it goes with the rest.
+    await tx.campaignDelivery.updateMany({ where: { storeId, customerId }, data: { recipient: "" } });
+
+    // the default address is `ON DELETE SET NULL`, but clearing it first keeps the order of writes
+    // the same as deleteCustomer's
+    await tx.customer.update({ where: { id: customerId }, data: { defaultAddressId: null } });
+    await tx.customerAddress.deleteMany({ where: { storeId, customerId } });
+    await deleteOwnerMetafields(tx, storeId, "CUSTOMER", [customerId]);
+    await tx.event.deleteMany({ where: { storeId, subjectType: "CUSTOMER", subjectId: customerId } });
+
+    await tx.customer.update({
+      where: { id: customerId },
+      data: {
+        email: null,
+        phone: null,
+        firstName: null,
+        lastName: null,
+        note: null,
+        locale: null,
+        verifiedEmail: false,
+        state: "DISABLED",
+        emailMarketingState: "REDACTED",
+        emailMarketingUpdatedAt: new Date(),
+        // a storefront account logs in with the customer's email, which is gone
+        ...(customer.userId ? { user: { disconnect: true } } : {}),
+      },
+    });
+
+    // the one entry the timeline keeps, and it names nobody: this row is what is left of the person
+    await logCustomerEvent(
+      tx,
+      storeId,
+      customerId,
+      "redacted",
+      `Redacted this customer's personal data. Removed ${REDACTION_REMOVES}. Kept ${REDACTION_KEEPS}. This can't be undone.`,
+      { userId, critical: true, arguments: { reviews: reviews.count } },
+    );
+    // emitted after the row is empty, so the payload a receiver stores is the redacted customer and
+    // never the one that was there a statement ago
+    queued = await emitWebhook(tx, storeId, "CUSTOMERS_UPDATE", () => customerPayload(tx, storeId, customerId));
+    return { name, reviews: reviews.count };
+  }, TX);
+  kickWebhooks(queued);
+  invalidateReviews(storeId, productIds);
+  return redacted;
 }
 
 export async function addCustomerComment(storeId: string, customerId: string, message: string, userId: string): Promise<void> {

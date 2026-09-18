@@ -29,7 +29,14 @@ export default suspended(async function OrderPage({ params }: PageProps<"/store/
   if (!detail) notFound();
 
   const [extras, access, metafields] = await Promise.all([loadOrderExtras(store.id, detail.order), orderPermissions(handle), loadMetafieldCard(store.id, "ORDER", detail.order.id)]);
-  const view = buildOrderView(detail, { handle, timeZone: store.ianaTimezone, imageFor: extras.imageFor, customerOrdinal: extras.customerOrdinal, draftOrder: extras.draftOrder });
+  const view = buildOrderView(detail, {
+    handle,
+    timeZone: store.ianaTimezone,
+    imageFor: extras.imageFor,
+    customerOrdinal: extras.customerOrdinal,
+    draftOrder: extras.draftOrder,
+    disputes: extras.disputes,
+  });
   const { header, payment, currency } = view;
 
   // request-time (the session check above made this render dynamic): relative day labels

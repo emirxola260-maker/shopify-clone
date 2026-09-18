@@ -11,16 +11,26 @@
  * - Otherwise each stock-needing line goes to the first candidate that still has enough stock.
  *   Stock is consumed as lines are placed, so two lines of the same item never count the same units twice.
  *   CHOICE (review fix): lines of the same item are placed together. If first-fit in line order would leave
- *   one short while some other split covers them all (a1=2, a2=3 vs L1=3, L2=2), a bounded search finds
- *   that split, trying candidates in rank order, so the answer equals first-fit whenever first-fit works.
- * - A line no candidate can supply goes to the highest-priority candidate with `insufficientStock: true`.
+ *   one short while some other assignment covers them all (a1=2, a2=3 vs L1=3, L2=2), a bounded search finds
+ *   that assignment, trying candidates in rank order, so the answer equals first-fit whenever first-fit works.
+ * - A line no single candidate can supply is SPLIT when the candidates together still hold every unit this
+ *   item's lines need: the line comes back once per location it draws from, each part carrying the units
+ *   taken there, and the parts of one line always add up to its quantity. A part that fits one candidate
+ *   whole takes it there (that is first-fit's answer, so a line never gains a shipment it does not need);
+ *   the rest is taken in rank order — not largest-remaining-first, which would be no more coherent and
+ *   would make the answer depend on stock the buyer cannot see. Callers that cannot represent one line in
+ *   two shipments pass `splitLines: false` and get the old whole-line answer (see order editing).
+ * - A line the candidates cannot cover even together goes to the highest-priority candidate with
+ *   `insufficientStock: true`, whole and unsplit: half a line reserved at one location and the rest
+ *   flagged would oversell that location for an order the caller is about to refuse anyway.
  *   Its shortfall is consumed there too (available may go negative, as it would under CONTINUE).
  *   Whether that is allowed is the caller's call (CONTINUE policy, Stripe path → out-of-stock hold).
  * - Lines that need no stock (untracked, no inventory item, or quantity 0) can ship from anywhere.
  *   CHOICE: when the cart has to split, they join the highest-priority location that already ships
  *   something, so they never create an extra shipment of their own.
  * - Pickup orders (`pickupLocationId`) send every shippable line to the pickup location (PICK_UP);
- *   lines it cannot supply are flagged the same way.
+ *   lines it cannot supply are flagged the same way and are never split — a pickup is one handover
+ *   at one counter, so there is nowhere for a second part to go.
  * - Non-shippable lines form a separate NONE group at the default location, listed last.
  *   CHOICE (review fix): their tracked units are claimed at the default location FIRST (they have no other
  *   place to go, and Appendix C commits every tracked line at its FO's location), and they are flagged when
@@ -69,7 +79,11 @@ export interface StockLevel {
   available: number;
 }
 
-/** A routed line: the caller's line plus the shortfall flag. */
+/**
+ * A routed line: the caller's line plus the shortfall flag. A line split over locations comes back once
+ * per location, each copy carrying the units taken there in `quantity`; the copies of one line always add
+ * up to the input quantity, so a caller that sums `quantity` per line id gets the line back whole.
+ */
 export type RoutedLine<L extends RoutableLine> = L & { insufficientStock: boolean };
 
 /** One future fulfillment order: a location, a delivery type and its lines (input order). */
@@ -88,11 +102,19 @@ export interface RouteLinesInput<L extends RoutableLine> {
   stock: StockMap;
   /** Set for pickup orders: every shippable line goes to this location as PICK_UP. */
   pickupLocationId?: string | null;
+  /**
+   * False keeps a line whole even when only several locations together hold it (it is then flagged as
+   * before). For callers whose write shape has one shipment per line — see `orders/edit.ts`.
+   * Default true.
+   */
+  splitLines?: boolean;
 }
 
-/** Where one line was placed. */
+/** Where one line, or one part of a split line, was placed. */
 interface Placement {
   locationId: string;
+  /** Units placed here; the parts of one line add up to its quantity. */
+  quantity: number;
   insufficientStock: boolean;
 }
 
@@ -154,7 +176,7 @@ function routeShippable<L extends RoutableLine>(
   const single = candidates.find((c) => [...demand].every(([itemId, q]) => ledger.remaining(itemId, c.id) >= q));
   if (single) return [routeToLocation(lines, single.id, "SHIPPING", ledger)];
 
-  return splitLines(lines, candidates, ledger);
+  return routeAcrossLocations(lines, candidates, ledger, input.splitLines ?? true);
 }
 
 /** Send every line to one location (pickup, NONE, or a covering location); lines it cannot supply are flagged. */
@@ -173,25 +195,23 @@ function routeToLocation<L extends RoutableLine>(
   return makeGroup(locationId, deliveryType, routed);
 }
 
-/** Per-line split across ranked candidates, then groups in rank order. */
-function splitLines<L extends RoutableLine>(
+/** Per-line placement across ranked candidates (splitting where needed), then groups in rank order. */
+function routeAcrossLocations<L extends RoutableLine>(
   lines: readonly L[],
   candidates: readonly RoutingLocation[],
   ledger: StockLedger,
+  allowSplit: boolean,
 ): RoutedGroup<L>[] {
-  const placements = new Map<number, Placement>();
+  const placements = new Map<number, Placement[]>();
 
-  for (const entries of stockLinesByItem(lines).values()) placeItemLines(entries, candidates, ledger, placements);
+  for (const entries of stockLinesByItem(lines).values()) placeItemLines(entries, candidates, ledger, placements, allowSplit);
   const joinId = firstUsedLocationId(candidates, placements) ?? candidates[0].id;
   lines.forEach((l, i) => {
-    if (!placements.has(i)) placements.set(i, { locationId: joinId, insufficientStock: false });
+    if (!placements.has(i)) placements.set(i, [{ locationId: joinId, quantity: l.quantity, insufficientStock: false }]);
   });
 
   return candidates.flatMap((c) => {
-    const routed = lines.flatMap((l, i) => {
-      const p = placements.get(i)!;
-      return p.locationId === c.id ? [withFlag(l, p.insufficientStock)] : [];
-    });
+    const routed = lines.flatMap((l, i) => placements.get(i)!.filter((p) => p.locationId === c.id).map((p) => withPlacement(l, p)));
     return routed.length > 0 ? [makeGroup(c.id, "SHIPPING", routed)] : [];
   });
 }
@@ -217,22 +237,75 @@ function stockLinesByItem(lines: readonly RoutableLine[]): Map<string, StockLine
   return byItem;
 }
 
-/** Place one item's lines: a shortfall-free assignment when one exists, else first-fit with flags. */
+/**
+ * Place one item's lines: a shortfall-free whole-line assignment when one exists, else a split over the
+ * candidates while they hold the units together, else first-fit with flags.
+ */
 function placeItemLines(
   entries: readonly StockLine[],
   candidates: readonly RoutingLocation[],
   ledger: StockLedger,
-  placements: Map<number, Placement>,
+  placements: Map<number, Placement[]>,
+  allowSplit: boolean,
 ): void {
   const full = findFullAssignment(entries, candidates, ledger);
-  if (!full) {
-    for (const e of entries) placements.set(e.index, placeTrackedLine(e.line, candidates, ledger));
+  if (full) {
+    entries.forEach((e, k) => {
+      ledger.take(e.line.inventoryItemId, full[k], e.line.quantity);
+      placements.set(e.index, [{ locationId: full[k], quantity: e.line.quantity, insufficientStock: false }]);
+    });
     return;
   }
-  entries.forEach((e, k) => {
-    ledger.take(e.line.inventoryItemId, full[k], e.line.quantity);
-    placements.set(e.index, { locationId: full[k], insufficientStock: false });
-  });
+  if (allowSplit && candidatesHoldAll(entries, candidates, ledger)) {
+    for (const e of entries) placements.set(e.index, takeAcrossCandidates(e.line, candidates, ledger));
+    return;
+  }
+  for (const e of entries) placements.set(e.index, [placeTrackedLine(e.line, candidates, ledger)]);
+}
+
+/** True when the candidates still hold, between them, every unit this item's lines need. */
+function candidatesHoldAll(entries: readonly StockLine[], candidates: readonly RoutingLocation[], ledger: StockLedger): boolean {
+  const itemId = entries[0].line.inventoryItemId;
+  const capacity = candidates.reduce((sum, c) => sum + Math.max(0, ledger.remaining(itemId, c.id)), 0);
+  return capacity >= entries.reduce((sum, e) => sum + e.line.quantity, 0);
+}
+
+/**
+ * One line's units over the candidates: whole at the first candidate that can take it (exactly what
+ * placeTrackedLine would answer, so a line that fits somewhere never gains a shipment), otherwise taken
+ * in rank order until the line is covered.
+ *
+ * Only called when `candidatesHoldAll`, and that precondition is what guarantees the loop covers the
+ * line: capacity is Σ max(0, remaining) over the candidates, every take below is bounded by the same
+ * max(0, remaining), so the units left over the item's lines can never run out early. A remainder here
+ * would mean that invariant broke, and there is no honest answer to fall back on — flagging the rest at
+ * the top candidate would reserve part of the line at one location and oversell another for an order the
+ * caller is about to refuse, which is exactly what this file's header promises never to do. So it throws.
+ */
+function takeAcrossCandidates(
+  l: RoutableLine & { inventoryItemId: string },
+  candidates: readonly RoutingLocation[],
+  ledger: StockLedger,
+): Placement[] {
+  const whole = candidates.find((c) => ledger.remaining(l.inventoryItemId, c.id) >= l.quantity);
+  if (whole) {
+    ledger.take(l.inventoryItemId, whole.id, l.quantity);
+    return [{ locationId: whole.id, quantity: l.quantity, insufficientStock: false }];
+  }
+  const parts: Placement[] = [];
+  let left = l.quantity;
+  for (const c of candidates) {
+    if (left === 0) break;
+    const take = Math.min(left, Math.max(0, ledger.remaining(l.inventoryItemId, c.id)));
+    if (take === 0) continue;
+    ledger.take(l.inventoryItemId, c.id, take);
+    parts.push({ locationId: c.id, quantity: take, insufficientStock: false });
+    left -= take;
+  }
+  if (left > 0) {
+    throw new Error(`routeLines: the candidates were short ${left} of item ${l.inventoryItemId} after candidatesHoldAll said they held it`);
+  }
+  return parts;
 }
 
 /**
@@ -279,12 +352,12 @@ function placeTrackedLine(
   const fit = candidates.find((c) => ledger.remaining(l.inventoryItemId, c.id) >= l.quantity);
   const target = fit ?? candidates[0];
   ledger.take(l.inventoryItemId, target.id, l.quantity);
-  return { locationId: target.id, insufficientStock: !fit };
+  return { locationId: target.id, quantity: l.quantity, insufficientStock: !fit };
 }
 
-/** Highest-ranked candidate that already received a line. */
-function firstUsedLocationId(candidates: readonly RoutingLocation[], placements: Map<number, Placement>): string | undefined {
-  const used = new Set([...placements.values()].map((p) => p.locationId));
+/** Highest-ranked candidate that already received a line (or part of one). */
+function firstUsedLocationId(candidates: readonly RoutingLocation[], placements: Map<number, Placement[]>): string | undefined {
+  const used = new Set([...placements.values()].flat().map((p) => p.locationId));
   return candidates.find((c) => used.has(c.id))?.id;
 }
 
@@ -354,6 +427,11 @@ function ledgerKey(itemId: string, locationId: string): string {
 /** Copy a line and attach the shortfall flag. */
 function withFlag<L extends RoutableLine>(l: L, insufficientStock: boolean): RoutedLine<L> {
   return { ...l, insufficientStock };
+}
+
+/** Copy a line for one placement: the units placed there (the whole line unless it was split) and the flag. */
+function withPlacement<L extends RoutableLine>(l: L, p: Placement): RoutedLine<L> {
+  return { ...l, quantity: p.quantity, insufficientStock: p.insufficientStock };
 }
 
 /** Build a group and derive its aggregate flag. */

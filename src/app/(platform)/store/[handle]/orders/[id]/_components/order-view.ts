@@ -2,6 +2,7 @@ import "server-only";
 import { db } from "@/server/db";
 import type { OrderDetail } from "@/server/modules/orders/queries";
 import { formatAddressLines } from "@/server/modules/orders/core";
+import { disputeNeedsAttention, disputeOutcome, disputeReasonLabel, disputeStatusLabel, isDisputeInquiry } from "@/lib/commerce/disputes";
 import { outstandingUnits, refundableUnits, returnDeclineReasonLabel, returnReasonLabel } from "@/lib/commerce/returns";
 import { returnableUnits } from "@/server/modules/orders/returns";
 import { timelineActorName } from "@/server/modules/staff/actor";
@@ -9,6 +10,7 @@ import { cancelReasonLabel, channelLabel, dateLabel, deliveryMethodLabel, holdRe
 import { lineItemImages } from "../../_lib/line-images";
 import type {
   CustomerView,
+  DisputeView,
   FulfillmentOrderView,
   FulfillmentView,
   LineView,
@@ -47,21 +49,39 @@ function ordinal(n: number) {
 
 const OPEN_FO = new Set(["OPEN", "IN_PROGRESS", "SCHEDULED", "ON_HOLD", "INCOMPLETE"]);
 
-/** Images, tag suggestions, the customer's order ordinal and the source draft (small storeId-scoped reads). */
+/** The `Dispute` columns the payment card reads (see buildOrderView's `disputes` option). */
+export type DisputeRow = { id: string; status: string; amount: number; currencyCode: string; reason: string; evidenceDueBy: Date | null; createdAt: Date };
+
+/** Images, tag suggestions, the customer's order ordinal, the source draft and any chargebacks (small storeId-scoped reads). */
 export async function loadOrderExtras(storeId: string, order: Order) {
-  const [images, tagRows, ordinalCount, draftOrder] = await Promise.all([
+  const [images, tagRows, ordinalCount, draftOrder, disputes] = await Promise.all([
     lineItemImages(storeId, order.lineItems),
     db.$queryRaw<{ tag: string }[]>`SELECT DISTINCT t AS "tag" FROM "Order", unnest("tags") AS t WHERE "storeId" = ${storeId} ORDER BY 1 LIMIT 250`,
     order.customerId ? db.order.count({ where: { storeId, customerId: order.customerId, createdAt: { lte: order.createdAt } } }) : Promise.resolve(0),
     order.draftOrderId ? db.draftOrder.findFirst({ where: { id: order.draftOrderId, storeId }, select: { id: true, name: true } }) : Promise.resolve(null),
+    // read here rather than in getOrderDetail: chargebacks are rare, and this keeps the order
+    // detail query — which every other order screen shares — the size it already is
+    db.dispute.findMany({
+      where: { storeId, orderId: order.id },
+      select: { id: true, status: true, amount: true, currencyCode: true, reason: true, evidenceDueBy: true, createdAt: true },
+      orderBy: { createdAt: "desc" },
+    }),
   ]);
   const imageFor = (l: Line) => images.get(l.id)?.url ?? null;
-  return { imageFor, tagSuggestions: tagRows.map((r) => r.tag), customerOrdinal: ordinalCount, draftOrder };
+  return { imageFor, tagSuggestions: tagRows.map((r) => r.tag), customerOrdinal: ordinalCount, draftOrder, disputes };
 }
 
 export function buildOrderView(
   detail: OrderDetail,
-  opts: { handle: string; timeZone: string; imageFor: (l: Line) => string | null; customerOrdinal: number; draftOrder: { id: string; name: string } | null },
+  opts: {
+    handle: string;
+    timeZone: string;
+    imageFor: (l: Line) => string | null;
+    customerOrdinal: number;
+    draftOrder: { id: string; name: string } | null;
+    /** Every chargeback against this order, newest first (loadOrderExtras). */
+    disputes: DisputeRow[];
+  },
 ) {
   const { order } = detail;
   const tz = opts.timeZone;
@@ -207,9 +227,37 @@ export function buildOrderView(
   // has to be collectable, and "Mark as paid" is the only control there is for it
   const addedByEdit = order.orderEdits.some((e) => e.addedTotal > 0);
   const hasAuthorization = order.transactions.some((t) => t.kind === "AUTHORIZATION" && t.status === "SUCCESS" && t.stripePaymentIntentId);
+
+  // The dispute that still needs the merchant. A won dispute left money where it was, so it has
+  // nothing to add to a PAID badge; a lost one is the case the badge cannot state at all, because no
+  // transaction moved and the order is still PAID. An OPEN one is preferred over a lost one whatever
+  // their order: Stripe allows several disputes on one payment, and the one with a deadline on it is
+  // the one the merchant can still do something about — a lost one is only history.
+  const liveDispute = opts.disputes.find((d) => disputeOutcome(d.status) === "OPEN") ?? opts.disputes.find((d) => disputeNeedsAttention(d.status)) ?? null;
+  const openDispute: DisputeView | null = liveDispute
+    ? {
+        id: liveDispute.id,
+        status: liveDispute.status,
+        statusLabel: disputeStatusLabel(liveDispute.status),
+        outcome: disputeOutcome(liveDispute.status) === "LOST" ? "LOST" : "OPEN",
+        kind: isDisputeInquiry(liveDispute.status) ? "INQUIRY" : "CHARGEBACK",
+        amount: liveDispute.amount,
+        // the dispute's own currency, not the order's: Stripe states it separately, and this block
+        // exists to stop the page asserting something about money that is not so
+        currency: liveDispute.currencyCode,
+        reasonLabel: disputeReasonLabel(liveDispute.reason),
+        evidenceDueLabel: liveDispute.evidenceDueBy ? longDateLabel(liveDispute.evidenceDueBy, tz) : null,
+        // "Recorded", not "Opened": Dispute.createdAt is when this app wrote the row, which a
+        // redelivery or a replay from runStripeEventMaintenance can put days after the bank acted.
+        // Stripe's own `created` has nowhere to live until the schema gains a column for it.
+        recordedLabel: longDateLabel(liveDispute.createdAt, tz),
+      }
+    : null;
+
   const payment: PaymentView = {
     currency,
     financialStatus: order.financialStatus,
+    openDispute,
     itemCount: order.lineItems.reduce((s, l) => s + l.quantity, 0),
     subtotal: order.totalLineItemsPrice,
     discounts,

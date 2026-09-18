@@ -34,7 +34,7 @@ export default suspended(async function CustomerPage({ params }: PageProps<"/sto
 
   return (
     <div className="mx-auto w-full max-w-6xl px-4 py-5 sm:px-6">
-      <CustomerHeader handle={handle} customerId={view.id} name={view.name} subtitle={view.subtitle} canWrite={canWrite} orderCount={view.orderCount} />
+      <CustomerHeader handle={handle} customerId={view.id} name={view.name} subtitle={view.subtitle} canWrite={canWrite} orderCount={view.orderCount} redacted={view.marketing.redacted} />
 
       <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_320px]">
         <div className="min-w-0 space-y-4">
@@ -45,7 +45,12 @@ export default suspended(async function CustomerPage({ params }: PageProps<"/sto
         </div>
 
         <aside className="min-w-0 space-y-4 self-start" aria-label="Customer details">
-          <ContactCard handle={handle} customerId={view.id} contact={view.contact} canWrite={canWrite} />
+          {/*
+            A redacted customer's details cannot be typed back in — the services refuse it, and these
+            two cards are the only controls that would try. Tags, the tax exemption, comments and
+            custom fields stay editable: they are the store's own notes about the row, not the person.
+          */}
+          <ContactCard handle={handle} customerId={view.id} contact={view.contact} canWrite={canWrite && !view.marketing.redacted} />
           <MarketingCard handle={handle} customerId={view.id} marketing={view.marketing} canWrite={canWrite} />
           <AddressesCard
             handle={handle}
@@ -53,7 +58,7 @@ export default suspended(async function CustomerPage({ params }: PageProps<"/sto
             addresses={view.addresses}
             defaultCountry={store.countryCode ?? "US"}
             defaultName={{ firstName: view.contact.firstName, lastName: view.contact.lastName }}
-            canWrite={canWrite}
+            canWrite={canWrite && !view.marketing.redacted}
           />
           <TaxCard handle={handle} customerId={view.id} taxExempt={view.taxExempt} canWrite={canWrite} />
           <TagsCard handle={handle} customerId={view.id} tags={view.tags} suggestions={tagSuggestions} canWrite={canWrite} />

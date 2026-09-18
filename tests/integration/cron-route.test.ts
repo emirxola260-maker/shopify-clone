@@ -43,13 +43,14 @@ vi.mock("@/server/maintenance/tasks", async (importOriginal) => {
       pass("webhooks", { deliveriesSwept: 0, failureCountsCleared: 0 }),
       pass("campaignsStarted", 0),
       pass("rateWindowsSwept", 0),
+      pass("stripeEvents", { enqueued: 0, inFlight: 0, deadLettered: 0 }),
       pass("retention", { storefrontEvents: 0, jobs: 0, notificationDeliveries: 0, stripeWebhookEvents: 0, cartCleanupQueued: 0, skipped: [] }),
     ],
   };
 });
 
 /** Names of the fake passes above, in list order. */
-const PASSES = ["maintenance", "webhooks", "campaignsStarted", "rateWindowsSwept", "retention"];
+const PASSES = ["maintenance", "webhooks", "campaignsStarted", "rateWindowsSwept", "stripeEvents", "retention"];
 
 import { runJobs } from "@/server/jobs";
 import { runMaintenanceTasks, type MaintenanceTask } from "@/server/maintenance/tasks";

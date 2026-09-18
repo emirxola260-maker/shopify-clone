@@ -558,7 +558,9 @@ export async function placeOrder(tx: Tx, input: PlaceOrderInput): Promise<Placed
   // fulfillment orders + inventory commitment (Appendix D)
   // lock this order's stock rows in a stable order: concurrent orders for the last unit serialize here,
   // and nothing below can deadlock by moving the same rows in a different order
-  // (the same helper every other multi-row stock mover takes, see src/server/modules/inventory)
+  // (the same helper every other multi-row stock mover takes, see src/server/modules/inventory).
+  // The lock takes every location's row for each item, which is what lets routing split one line over
+  // two locations below: both rows a split line touches are already held before the first movement.
   const lockItemIds = await lockStockRows(
     tx,
     storeId,
@@ -606,6 +608,10 @@ export async function placeOrder(tx: Tx, input: PlaceOrderInput): Promise<Placed
       },
     });
     for (const h of holds) await tx.fulfillmentHold.create({ data: { storeId, fulfillmentOrderId: fo.id, reason: h.reason, reasonNotes: h.reasonNotes } });
+    // A line routing split over locations arrives once per group, carrying the units taken there, so it
+    // gets one FulfillmentOrderLineItem per shipment for its own share and commits its stock where those
+    // units are. FulfillmentOrderLineItem is unique per (fulfillment order, line item), never per order,
+    // so two shipments of one line item are legal rows; everything that reads them already sums.
     for (const l of g.lines) {
       const lineItemId = lineIds.get(l.key)!;
       await tx.fulfillmentOrderLineItem.create({ data: { storeId, fulfillmentOrderId: fo.id, lineItemId, inventoryItemId: l.inventoryItemId, totalQuantity: l.quantity, remainingQuantity: l.quantity } });

@@ -52,6 +52,7 @@ export function buildProfileView(profile: CustomerProfile, opts: { handle: strin
     editableOptInLevel: (MARKETING_OPT_IN_LEVELS as readonly string[]).includes(c.emailMarketingOptInLevel) ? (c.emailMarketingOptInLevel as MarketingOptInLevel) : "UNKNOWN",
     updatedLabel: c.emailMarketingUpdatedAt ? longDateLabel(c.emailMarketingUpdatedAt, tz) : null,
     hasEmail: Boolean(c.email),
+    redacted: c.emailMarketingState === "REDACTED",
   };
 
   // default address first, then the rest oldest first

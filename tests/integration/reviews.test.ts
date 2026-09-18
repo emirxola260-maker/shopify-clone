@@ -9,18 +9,25 @@ import { UserError } from "@/lib/action";
 import { saveProduct } from "@/server/modules/products";
 import { placeOrder, type PlaceOrderInput, type PlaceOrderLine, type PlaceOrderPayment } from "@/server/modules/orders/place";
 import { cancelOrder } from "@/server/modules/orders/operations";
+import { addCustomerAddress, deleteCustomer, redactCustomer, updateCustomer, updateMarketingConsent } from "@/server/modules/customers";
+import { audienceWhere, campaignJobKey, createCampaign, runCampaignBatch, sendCampaignNow } from "@/server/modules/campaigns";
+import { clearWebhookCache, createSubscription } from "@/server/modules/webhooks";
+import { topicWire } from "@/server/modules/webhooks/topics";
+import { REASON_NO_RECIPIENT, sendNotification } from "@/server/modules/notifications";
 import {
   deleteReviews,
   knownStoreId,
   listReviewsForAdmin,
   moderateReviews,
   publishedReviewsFor,
+  REDACTED_AUTHOR_NAME,
   replyToReview,
   reviewSummaryFor,
   submitReview,
   verifiedPurchaseOrderId,
 } from "@/server/modules/reviews";
 import type { ProductInput, VariantInput } from "@/lib/schemas/product";
+import type { JobRow } from "@/server/jobs";
 import { createTestStore } from "../support/fixtures";
 import { sweepDevMail } from "../support/dev-mail";
 
@@ -38,31 +45,47 @@ let ctx: Awaited<ReturnType<typeof createTestStore>>;
 let other: Awaited<ReturnType<typeof createTestStore>>;
 /** A store of its own for the list tests, whose whole-store counts are the point of the assertion. */
 let listing: Awaited<ReturnType<typeof createTestStore>>;
+/**
+ * A store of its own for the redaction tests: they send a real campaign and read the whole store's
+ * webhook log, so a customer any other test left subscribed here would change what they assert.
+ */
+let redaction: Awaited<ReturnType<typeof createTestStore>>;
 /** The staff member the moderation tests act as. Made once, so a failing case cannot leak the row. */
 let moderator: { id: string };
+/** The storefront login the redacted customer signs in with, so the disconnect has something to cut. */
+let accountHolder: { id: string };
 /** Read before anything has been sent, so the sweep at the end need not read the whole directory. */
 const startedAt = Date.now() - 1;
 const storeId = () => ctx.store.id;
+/** Every address the redaction tests mail, and no address any other writer of .data/mail uses. */
+const REDACTION_ADDRESS = /^redaction-[a-z0-9_.-]+@example\.com$/;
 
 beforeAll(async () => {
   ctx = await createTestStore("Reviews");
   other = await createTestStore("Other Reviews");
   listing = await createTestStore("Listed Reviews");
+  redaction = await createTestStore("Redacted Reviews");
   const id = `u-${Date.now().toString(36)}`;
   moderator = await db.user.create({ data: { id, name: "Moderator", email: `mod-${id}@example.com`, emailVerified: true, createdAt: new Date(), updatedAt: new Date() }, select: { id: true } });
+  accountHolder = await db.user.create({
+    data: { id: `a-${id}`, name: "Shopper", email: `shopper-${id}@example.com`, emailVerified: true, createdAt: new Date(), updatedAt: new Date() },
+    select: { id: true },
+  });
 });
 
 afterAll(async () => {
   // orders first: fulfillment orders reference the location with ON DELETE RESTRICT
-  await db.order.deleteMany({ where: { storeId: { in: [ctx.store.id, other.store.id, listing.store.id] } } });
+  await db.order.deleteMany({ where: { storeId: { in: [ctx.store.id, other.store.id, listing.store.id, redaction.store.id] } } });
   await ctx.cleanup();
   await other.cleanup();
   await listing.cleanup();
-  // the moderator hangs off no organization, so nothing above cascades to it
-  await db.user.deleteMany({ where: { id: moderator.id } });
-  // staff notifications go to each store's own address, which is this file's and nobody else's
-  const ours = new Set([ctx.store.email, other.store.email, listing.store.email]);
-  sweepDevMail(startedAt, (to) => to.some((address) => ours.has(address)));
+  await redaction.cleanup();
+  // these two hang off no organization, so nothing above cascades to them
+  await db.user.deleteMany({ where: { id: { in: [moderator.id, accountHolder.id] } } });
+  // staff notifications go to each store's own address, which is this file's and nobody else's;
+  // the campaign the redaction tests send goes to addresses only they ever use
+  const ours = new Set([ctx.store.email, other.store.email, listing.store.email, redaction.store.email]);
+  sweepDevMail(startedAt, (to) => to.some((address) => ours.has(address) || REDACTION_ADDRESS.test(address)));
 });
 
 // ───────────── builders ─────────────
@@ -152,13 +175,13 @@ function orderLine(p: MadeProduct, quantity = 1): PlaceOrderLine {
 const PAID: PlaceOrderPayment = { kind: "paid", gatewayName: "Manual" };
 const UNPAID: PlaceOrderPayment = { kind: "manual", providerId: null, gatewayName: "Cash on delivery" };
 
-async function place(p: MadeProduct, opts: { customerId?: string | null; payment?: PlaceOrderPayment; store?: string } = {}) {
+async function place(p: MadeProduct, opts: { customerId?: string | null; payment?: PlaceOrderPayment; store?: string; email?: string } = {}) {
   const input: PlaceOrderInput = {
     storeId: opts.store ?? storeId(),
     currencyCode: "USD",
     taxesIncluded: false,
     taxExempt: false,
-    email: "buyer@example.com",
+    email: opts.email ?? "buyer@example.com",
     phone: null,
     customerId: opts.customerId ?? null,
     acceptsMarketing: false,
@@ -559,5 +582,255 @@ describe("the staff notification", () => {
     expect(job.lastError).toBeNull();
     // and nothing was logged as sent or suppressed: there was no email to have an outcome
     expect(await db.notificationDelivery.count({ where: { storeId: storeId(), kind: "STAFF_NEW_REVIEW" } })).toBe(before);
+  });
+});
+
+// ───────────── redaction ─────────────
+
+/**
+ * Honouring a deletion request for someone who has ordered (docs/PLAN.md Phase 6).
+ *
+ * deleteCustomer refuses exactly this person — orders are the store's records and they keep their
+ * customer — so before redactCustomer there was no erasure path at all for the customers whose data
+ * a store actually holds. What these tests pin: the Customer row survives with nothing personal left
+ * on it, the order and its address snapshot are untouched, the reviews keep their rating and words
+ * while losing the reviewer, and no mailer can reach the person afterwards.
+ */
+describe("redacting a customer's personal data", () => {
+  const shop = () => redaction.store.id;
+
+  let seq = 0;
+  const redactionEmail = (local: string) => `redaction-${local}-${Date.now().toString(36)}${seq++}@example.com`;
+
+  /** A customer of the redaction store with everything a deletion request is about. */
+  async function makeSubject(local = "target", opts: { userId?: string; email?: string } = {}) {
+    const email = opts.email ?? redactionEmail(local);
+    const customer = await db.customer.create({
+      data: {
+        storeId: shop(),
+        email,
+        firstName: "Ada",
+        lastName: "Lovelace",
+        phone: `+1555${String(9_000_000 + seq).slice(0, 7)}`,
+        note: "Prefers email",
+        state: "ENABLED",
+        verifiedEmail: Boolean(opts.userId),
+        userId: opts.userId ?? null,
+        emailMarketingState: "SUBSCRIBED",
+        emailMarketingOptInLevel: "SINGLE_OPT_IN",
+      },
+      select: { id: true },
+    });
+    const home = await db.customerAddress.create({
+      data: { storeId: shop(), customerId: customer.id, firstName: "Ada", lastName: "Lovelace", address1: "12 Analytical Way", city: "London", countryCode: "GB", zip: "EC1A 1AA" },
+      select: { id: true },
+    });
+    await db.customer.update({ where: { id: customer.id }, data: { defaultAddressId: home.id } });
+    await db.metafield.create({
+      data: { storeId: shop(), ownerType: "CUSTOMER", ownerId: customer.id, namespace: "custom", key: `loyalty-${seq}`, type: "single_line_text_field", value: "gold" },
+    });
+    return { id: customer.id, email };
+  }
+
+  it("keeps the store's records and takes the person out of them", async () => {
+    const product = await makeProduct({ title: "Redacted Kettle" }, shop());
+    // an underscore in the local part, which is an ordinary character in an address and a
+    // single-character wildcard under ILIKE: `lookalike` differs from it only there
+    const stamp = `${Date.now().toString(36)}${seq++}`;
+    const email = `redaction-ada_b-${stamp}@example.com`;
+    const lookalike = `redaction-adaxb-${stamp}@example.com`;
+    const { id: customerId } = await makeSubject("target", { userId: accountHolder.id, email });
+    const order = await place(product, { customerId, store: shop(), email });
+
+    // the case the hard delete refuses, which is the reason this path exists at all
+    await expect(deleteCustomer(shop(), customerId)).rejects.toThrow(/can't be deleted/i);
+
+    const signedIn = await submitReview(shop(), product.id, submission({ email, authorName: "Ada", body: "Boils fast." }), { customerId });
+    // the row the customerId foreign key cannot reach: the same person, signed out, typing the same
+    // address in a different case
+    const guest = await submitReview(shop(), product.id, submission({ email: email.toUpperCase(), authorName: "Ada L.", rating: 4, body: "Bought a second one." }));
+    // the row a `mode: "insensitive"` match would blank as well, because it compiles to ILIKE
+    const stranger = await submitReview(shop(), product.id, submission({ email: lookalike, authorName: "Grace", rating: 3 }));
+
+    clearWebhookCache();
+    const { subscription } = await createSubscription(shop(), { topic: "CUSTOMERS_UPDATE", uri: "http://127.0.0.1:9/customers-update", enabled: true });
+    await db.webhookDelivery.deleteMany({ where: { storeId: shop() } });
+
+    const result = await redactCustomer(shop(), customerId, moderator.id);
+    expect(result.reviews).toBe(2);
+
+    // ── the customer row survives, with nothing personal on it ──
+    const after = await db.customer.findUniqueOrThrow({ where: { id: customerId } });
+    expect(after.email).toBeNull();
+    expect(after.phone).toBeNull();
+    expect(after.firstName).toBeNull();
+    expect(after.lastName).toBeNull();
+    expect(after.note).toBeNull();
+    expect(after.state).toBe("DISABLED");
+    expect(after.emailMarketingState).toBe("REDACTED");
+    // the storefront login is cut: it signs in with an address this row no longer has
+    expect(after.userId).toBeNull();
+    expect(after.verifiedEmail).toBe(false);
+    expect(await db.user.count({ where: { id: accountHolder.id } })).toBe(1);
+    expect(after.defaultAddressId).toBeNull();
+    expect(await db.customerAddress.count({ where: { customerId } })).toBe(0);
+    expect(await db.metafield.count({ where: { storeId: shop(), ownerType: "CUSTOMER", ownerId: customerId } })).toBe(0);
+
+    // ── the order and its address snapshot are the store's records and are untouched ──
+    const orderRow = await db.order.findUniqueOrThrow({ where: { id: order.orderId }, include: { shippingAddress: true, billingAddress: true } });
+    expect(orderRow.customerId).toBe(customerId);
+    expect(orderRow.email).toBe(email);
+    expect(orderRow.shippingAddress?.address1).toBe(address.address1);
+    expect(orderRow.shippingAddress?.lastName).toBe(address.lastName);
+    expect(orderRow.billingAddress?.zip).toBe(address.zip);
+
+    // ── the reviews keep what they said and lose who said it ──
+    const rows = await db.review.findMany({ where: { id: { in: [signedIn.id, guest.id, stranger.id] } }, orderBy: { createdAt: "asc" } });
+    const byId = new Map(rows.map((r) => [r.id, r]));
+    for (const id of [signedIn.id, guest.id]) {
+      const row = byId.get(id)!;
+      expect(row.email).toBeNull();
+      expect(row.authorName).toBe(REDACTED_AUTHOR_NAME);
+    }
+    expect(byId.get(signedIn.id)!.body).toBe("Boils fast.");
+    expect(byId.get(signedIn.id)!.rating).toBe(5);
+    expect(byId.get(guest.id)!.body).toBe("Bought a second one.");
+    expect(byId.get(guest.id)!.rating).toBe(4);
+    // and nobody else's review moved — not even the address that differs only where the underscore is
+    expect(byId.get(stranger.id)!.authorName).toBe("Grace");
+    expect(byId.get(stranger.id)!.email).toBe(lookalike);
+
+    // ── the timeline says it happened, and holds nothing of the person any more ──
+    const events = await db.event.findMany({ where: { storeId: shop(), subjectType: "CUSTOMER", subjectId: customerId }, orderBy: { createdAt: "asc" } });
+    expect(events.map((e) => e.action)).toEqual(["redacted"]);
+    expect(events[0]).toMatchObject({ userId: moderator.id, attributeToUser: true });
+    expect(JSON.stringify(events)).not.toContain(email);
+
+    // ── one customers/update, carrying no address and no address book ──
+    const deliveries = await db.webhookDelivery.findMany({ where: { storeId: shop() }, orderBy: { createdAt: "asc" } });
+    expect(deliveries.map((d) => topicWire(d.topic))).toEqual(["customers/update"]);
+    const envelope = deliveries[0].payload as { data: { email: string | null; phone: string | null; defaultAddress: unknown; emailMarketingState: string } };
+    expect(envelope.data.email).toBeNull();
+    expect(envelope.data.phone).toBeNull();
+    expect(envelope.data.defaultAddress).toBeNull();
+    expect(envelope.data.emailMarketingState).toBe("REDACTED");
+    expect(JSON.stringify(envelope)).not.toContain(email.split("@")[0]);
+
+    await db.webhookSubscription.delete({ where: { id: subscription.id } });
+    clearWebhookCache();
+  });
+
+  it("refuses a second redaction rather than pretending it did something", async () => {
+    const { id: customerId } = await makeSubject("twice");
+    await redactCustomer(shop(), customerId, null);
+    await expect(redactCustomer(shop(), customerId, null)).rejects.toBeInstanceOf(UserError);
+    await expect(redactCustomer(shop(), customerId, null)).rejects.toThrow(/already been redacted/i);
+    // and it stays this store's business
+    await expect(redactCustomer(ctx.store.id, customerId, null)).rejects.toThrow(/not found/i);
+
+    // nor can consent be written back over it — REDACTED beside a null email is the mechanism, and
+    // the admin's consent control and an old unsubscribe link both go through here
+    expect(await updateMarketingConsent(shop(), customerId, { state: "NOT_SUBSCRIBED", optInLevel: "UNKNOWN" }, null)).toEqual({ changed: false });
+    expect((await db.customer.findUniqueOrThrow({ where: { id: customerId } })).emailMarketingState).toBe("REDACTED");
+  });
+
+  it("refuses to have the details typed back in, while the row stays usable for the store's own notes", async () => {
+    const { id: customerId } = await makeSubject("retyped");
+    await redactCustomer(shop(), customerId, null);
+
+    // a staff member re-adding the address would leave a customer with an email, an order history
+    // and a REDACTED badge — and no second redaction to fix it with
+    await expect(updateCustomer(shop(), customerId, { email: redactionEmail("retyped-again") }, moderator.id)).rejects.toThrow(/redacted/i);
+    await expect(updateCustomer(shop(), customerId, { firstName: "Ada" }, moderator.id)).rejects.toBeInstanceOf(UserError);
+    await expect(updateCustomer(shop(), customerId, { note: "Called about the kettle" }, moderator.id)).rejects.toBeInstanceOf(UserError);
+    await expect(
+      addCustomerAddress(shop(), customerId, { firstName: "Ada", lastName: "Lovelace", address1: "12 Analytical Way", city: "London", countryCode: "GB", zip: "EC1A 1AA" }, true, moderator.id),
+    ).rejects.toThrow(/redacted/i);
+
+    const after = await db.customer.findUniqueOrThrow({ where: { id: customerId } });
+    expect(after.email).toBeNull();
+    expect(after.firstName).toBeNull();
+    expect(after.note).toBeNull();
+    expect(await db.customerAddress.count({ where: { customerId } })).toBe(0);
+
+    // the store's own bookkeeping about the row is not the person's data and still works
+    expect(await updateCustomer(shop(), customerId, { tags: ["gdpr-request"], taxExempt: true }, moderator.id)).toEqual({ changed: true });
+    const tagged = await db.customer.findUniqueOrThrow({ where: { id: customerId } });
+    expect(tagged.tags).toEqual(["gdpr-request"]);
+    expect(tagged.taxExempt).toBe(true);
+  });
+
+  it("leaves no mailer able to reach the person again", async () => {
+    const { id: customerId, email } = await makeSubject("mailed");
+    const control = await db.customer.create({
+      data: { storeId: shop(), email: redactionEmail("control"), firstName: "Grace", emailMarketingState: "SUBSCRIBED", emailMarketingOptInLevel: "SINGLE_OPT_IN" },
+      select: { id: true, email: true },
+    });
+    // the checkout they walked away from, which the recovery mail would address
+    const cart = await db.cart.create({ data: { storeId: shop(), customerId, email, phone: "+15550100777", currencyCode: "USD", status: "ACTIVE" }, select: { id: true } });
+    // and the one they left while signed out: Cart.customerId is written only from a storefront
+    // session, while scheduleAbandonedCheckoutEmails selects on the email column with no customer
+    // join at all — so a cart matched by customer alone would leave this one addressable
+    const guestCart = await db.cart.create({
+      data: { storeId: shop(), customerId: null, email: email.toUpperCase(), phone: "+15550100778", note: "call me", currencyCode: "USD", status: "ACTIVE" },
+      select: { id: true },
+    });
+    // a campaign they were mailed before the request: the delivery log keeps the address it used,
+    // in a column no retention sweep ages out, and the campaign report prints it
+    const { id: pastCampaignId } = await createCampaign(
+      shop(),
+      { title: "Before the redaction", subject: "Old news", preheader: null, bodyHtml: "<p>Old news.</p>", audience: "ALL_SUBSCRIBED", segmentId: null, block: "NONE", productId: null, collectionId: null },
+      null,
+    );
+    const pastDelivery = await db.campaignDelivery.create({
+      data: { storeId: shop(), campaignId: pastCampaignId, customerId, recipient: email, status: "SENT", sentAt: new Date() },
+      select: { id: true },
+    });
+
+    const campaignStore = { id: shop(), currencyCode: redaction.store.currencyCode, ianaTimezone: redaction.store.ianaTimezone };
+    const audience = { audience: "ALL_SUBSCRIBED" as const, segmentId: null };
+    const inAudience = async () => (await db.customer.findMany({ where: await audienceWhere(campaignStore, audience), select: { id: true } })).map((c) => c.id);
+    expect(await inAudience()).toEqual(expect.arrayContaining([customerId, control.id]));
+
+    await redactCustomer(shop(), customerId, null);
+
+    // ── the campaign audience: the consent filter is ANDed last, and REDACTED is not SUBSCRIBED ──
+    const remaining = await inAudience();
+    expect(remaining).toContain(control.id);
+    expect(remaining).not.toContain(customerId);
+    const { id: campaignId } = await createCampaign(
+      shop(),
+      { title: "After the redaction", subject: "Hello {{customer_first_name}}", preheader: null, bodyHtml: "<p>Something new is here.</p>", audience: "ALL_SUBSCRIBED", segmentId: null, block: "NONE", productId: null, collectionId: null },
+      null,
+    );
+    await sendCampaignNow(campaignStore, campaignId, null);
+    const job: JobRow = { id: "test-job", type: "CAMPAIGN_SEND", payload: { storeId: shop(), campaignId }, storeId: shop(), attempts: 1, maxAttempts: 8 };
+    await runCampaignBatch(job);
+
+    const deliveries = await db.campaignDelivery.findMany({ where: { campaignId }, select: { customerId: true, recipient: true } });
+    expect(deliveries.map((d) => d.customerId)).toContain(control.id);
+    expect(deliveries.map((d) => d.customerId)).not.toContain(customerId);
+    expect(deliveries.some((d) => d.recipient === email)).toBe(false);
+    await db.job.deleteMany({ where: { uniqueKey: campaignJobKey(campaignId) } });
+
+    // ── the address the past campaign mailed is gone, and the row that says it happened is not ──
+    const logged = await db.campaignDelivery.findUniqueOrThrow({ where: { id: pastDelivery.id } });
+    expect(logged.recipient).toBe("");
+    expect(logged.customerId).toBe(customerId);
+    expect(logged.status).toBe("SENT");
+
+    // ── the abandoned-checkout mail has nobody to go to, rather than going to them ──
+    for (const id of [cart.id, guestCart.id]) {
+      const dispatched = await sendNotification({ kind: "ABANDONED_CHECKOUT", cartId: id }, null);
+      expect(dispatched?.status).toBe("SUPPRESSED");
+      expect(dispatched?.reason).toBe(REASON_NO_RECIPIENT);
+      const abandoned = await db.cart.findUniqueOrThrow({ where: { id }, select: { email: true, phone: true, note: true } });
+      expect(abandoned.email).toBeNull();
+      expect(abandoned.phone).toBeNull();
+      expect(abandoned.note).toBeNull();
+    }
+
+    // ── and none of that went through the suppression list, which belongs to bounces ──
+    expect(await db.emailSuppression.count({ where: { storeId: shop() } })).toBe(0);
   });
 });

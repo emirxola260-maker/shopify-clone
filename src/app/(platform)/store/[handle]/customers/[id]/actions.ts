@@ -7,6 +7,7 @@ import {
   addCustomerComment,
   deleteCustomer,
   deleteCustomerAddress,
+  redactCustomer,
   setDefaultCustomerAddress,
   updateCustomer,
   updateCustomerAddress,
@@ -130,6 +131,20 @@ export async function deleteCustomerAction(handle: string, customerId: string): 
   return customerAction(async () => {
     const { store } = await requireStore(handle, { customers: ["write"] });
     return deleteCustomer(store.id, id.data);
+  });
+}
+
+/**
+ * Honour a deletion request. Separate from deleteCustomerAction because it is the path for the
+ * customer that one refuses — anyone who has ordered — and because it is not a delete: the row
+ * stays, emptied, so the orders that point at it still read.
+ */
+export async function redactCustomerAction(handle: string, customerId: string): Promise<ActionResult<{ name: string; reviews: number }>> {
+  const id = idSchema.safeParse(customerId);
+  if (!id.success) return notFound();
+  return customerAction(async () => {
+    const { store, session } = await requireStore(handle, { customers: ["write"] });
+    return redactCustomer(store.id, id.data, session.user.id);
   });
 }
 

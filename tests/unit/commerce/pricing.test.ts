@@ -506,11 +506,10 @@ describe("priceCart — availability problems", () => {
     expect(lineOf(r, "deny").available).toBe(true);
   });
 
-  // KNOWN GAP, not fixed in pricing.ts: Appendix D sells a DENY variant while requested <= Σ available over online
-  // locations, but routing.ts places a whole line at ONE location, so 3 + 3 units cannot cover a line of 5 and checkout
-  // says "not enough stock". Relaxing only the pricing check would reserve all 5 at one location (available −2) and
-  // oversell, so pricing stays conservative until routing can split a line. Expected to fail until then.
-  it.fails("KNOWN GAP: a DENY line only several locations can cover together is sellable without overselling any of them", () => {
+  // Appendix D sells a DENY variant while requested <= Σ available over the online locations. Routing now splits such
+  // a line, so 3 + 3 units cover a line of 5: the cart is sellable and each location is asked for what it holds and
+  // no more (reserving all 5 at one location would drive its available to −2 and oversell it).
+  it("a DENY line only several locations can cover together is sellable without overselling any of them", () => {
     const r = priceCart(
       makeInput({
         lines: [pline("l1", 1000, 5, { tracked: true, inventoryPolicy: "DENY" })],
@@ -524,6 +523,85 @@ describe("priceCart — availability problems", () => {
     const reserved = new Map<string, number>();
     for (const g of r.routing) for (const l of g.lines) reserved.set(g.locationId, (reserved.get(g.locationId) ?? 0) + l.quantity);
     expect(Math.max(...reserved.values())).toBeLessThanOrEqual(3);
+    expect([...reserved]).toEqual([
+      ["loc-a", 3],
+      ["loc-b", 2],
+    ]);
+    expect(lineOf(r, "l1").available).toBe(true);
+    // the line is priced once, whole: splitting is a fulfillment decision, not a pricing one
+    expect(r.lines.map((l) => [l.id, l.quantity, l.discountedTotal])).toEqual([["l1", 5, 5000]]);
+  });
+
+  it("keeps a split line whole rather than making the whole cart unshippable, when the profile does not ship from the second location", () => {
+    // An ordinary setup: the general profile's location group lists loc-a only (createProfile takes the
+    // locations a profile ships from, and updateCustomProfile can shorten the list — the general
+    // profile's included). Splitting l1 onto loc-b would leave that (profile, location) pair with no
+    // rate at all, so resolveDeliveryOptions would call the cart unshippable and l2 — which loc-a covers
+    // perfectly — would lose its rate too. The honest answer is the pre-split one: l1 is out of stock.
+    const shipsFromAOnly: DeliveryProfileInput = {
+      id: "prof-general",
+      isDefault: true,
+      locationGroups: [
+        {
+          id: "lg-a",
+          locationIds: ["loc-a"],
+          zones: [{ id: "zone-1", name: "Domestic", position: 0, countries: [{ countryCode: "US", restOfWorld: false, provinceCodes: [] }], methodDefinitions: [method("standard", "Standard", 1000)] }],
+        },
+      ],
+    };
+    const input = makeInput({
+      lines: [pline("l1", 1000, 5, { tracked: true, inventoryPolicy: "DENY" }), pline("l2", 2000, 1)],
+      stock: [
+        { inventoryItemId: "item-l1", locationId: "loc-a", available: 3 },
+        { inventoryItemId: "item-l1", locationId: "loc-b", available: 3 },
+      ],
+      profiles: [shipsFromAOnly],
+    });
+    const r = price(input);
+    expect(r.delivery.unshippable).toBe(false);
+    expect(r.delivery.options.map((o) => [o.handle, o.price])).toEqual([["standard", 1000]]);
+    expect(r.routing.map((g) => [g.locationId, g.lines.map((l) => [l.id, l.quantity, l.insufficientStock])])).toEqual([
+      [
+        "loc-a",
+        [
+          ["l1", 5, true],
+          ["l2", 1, false],
+        ],
+      ],
+    ]);
+    expect(r.problems).toEqual([{ code: "OUT_OF_STOCK", lineId: "l1" }]);
+    expect(lineOf(r, "l1").available).toBe(false);
+    expect(lineOf(r, "l2").available).toBe(true);
+
+    // and the split still happens when the profile does ship from both
+    const both = price({ ...input, profiles: [profile([method("standard", "Standard", 1000)])] });
+    expect(both.problems).toEqual([]);
+    expect(both.routing.map((g) => g.locationId)).toEqual(["loc-a", "loc-b"]);
+  });
+
+  it("prorates a split line's discounted total over its parts, so a price-based rate sees the cart once", () => {
+    // TIERED: Standard 5.99 up to 49.99, free from 50.00. A 30.00 line split 3 + 2 must still read as
+    // 30.00 — counting the line's whole total once per part would read 60.00 and give away free shipping.
+    const lines = [pline("l1", 600, 5, { tracked: true, inventoryPolicy: "DENY" })];
+    const r = price(
+      makeInput({
+        lines,
+        stock: [
+          { inventoryItemId: "item-l1", locationId: "loc-a", available: 3 },
+          { inventoryItemId: "item-l1", locationId: "loc-b", available: 3 },
+        ],
+        profiles: [TIERED],
+      }),
+    );
+    expect(r.routing.map((g) => [g.locationId, g.lines.map((l) => l.quantity)])).toEqual([
+      ["loc-a", [3]],
+      ["loc-b", [2]],
+    ]);
+    // two parcels, so the Standard rate is charged for each; the free tier is still out of reach
+    expect(r.delivery.options.map((o) => [o.handle, o.price])).toEqual([["standard+standard", 1198]]);
+    // the same cart from one location ships once, at the same tier
+    const whole = price(makeInput({ lines, stock: [{ inventoryItemId: "item-l1", locationId: "loc-a", available: 9 }], profiles: [TIERED] }));
+    expect(whole.delivery.options.map((o) => [o.handle, o.price])).toEqual([["standard", 599]]);
   });
 
   it("an empty cart reports EMPTY and prices to zero", () => {
@@ -902,8 +980,21 @@ describe("priceCart — invariants over generated carts", () => {
         const net = new Map(r.lines.map((l) => [l.id, l.discountedTotal - l.orderDiscountAllocated]));
         const requiresShipping = input.lines.some((l) => l.requiresShipping);
         if (input.deliveryMode === "SHIP" || !requiresShipping) {
-          // the offered options are the ones for the final discounted cart
-          const shippable = r.routing.flatMap((g) => g.lines.filter((l) => l.requiresShipping).map((l) => ({ locationId: g.locationId, deliveryProfileId: l.deliveryProfileId, discountedTotal: net.get(l.id)!, quantity: l.quantity, weightGrams: l.weightGrams })));
+          // the offered options are the ones for the final discounted cart. A routed line comes back in
+          // parts when it is split over locations, and its money is prorated over them (round down, last
+          // part takes the remainder), so the rate conditions see the cart's total exactly once.
+          const left = new Map(input.lines.map((l) => [l.id, { quantity: l.quantity, total: net.get(l.id)! }]));
+          const shippable = r.routing.flatMap((g) =>
+            g.lines
+              .filter((l) => l.requiresShipping)
+              .map((l) => {
+                const rest = left.get(l.id)!;
+                const share = rest.quantity === l.quantity ? rest.total : Math.floor((rest.total * l.quantity) / rest.quantity);
+                rest.quantity -= l.quantity;
+                rest.total -= share;
+                return { locationId: g.locationId, deliveryProfileId: l.deliveryProfileId, discountedTotal: share, quantity: l.quantity, weightGrams: l.weightGrams };
+              }),
+          );
           const expected = resolveDeliveryOptions({ destination: input.shippingAddress, lines: shippable, profiles: input.profiles, pickupLocations: [] }).options;
           expect(r.delivery.options.map((o) => [o.handle, o.price])).toEqual(expected.map((o) => [o.handle, o.price]));
         } else {

@@ -177,8 +177,13 @@ async function loadForModeration(tx: Tx, storeId: string, ids: string[]) {
   return rows;
 }
 
-/** Expire everything a review change is visible through: the store's lists and the product's page. */
-function invalidateReviews(storeId: string, productIds: string[]) {
+/**
+ * Expire everything a review change is visible through: the store's lists and the product's page.
+ *
+ * Exported because redactCustomer (src/server/modules/customers/mutations.ts) rewrites reviews from
+ * outside this module and owes the storefront the same expiry every write in here does.
+ */
+export function invalidateReviews(storeId: string, productIds: string[]) {
   invalidate(tags.reviews(storeId), ...[...new Set(productIds)].map(tags.productReviews));
 }
 
@@ -214,10 +219,41 @@ export async function moderateReviews(storeId: string, raw: unknown, userId: str
   return { count: result.count };
 }
 
+// ───────────────────────── redaction ─────────────────────────
+
+/** What a review's `authorName` becomes once the person behind it has been redacted. */
+export const REDACTED_AUTHOR_NAME = "Deleted customer";
+
 /**
- * Delete reviews for good. It is the only way to take a person's email out of the store, and the
- * only way a customer who wants to rewrite their review gets their slot back — both stated in the
- * appendix, because neither is undoable.
+ * Take one person out of every review they left, inside the caller's transaction, and say which
+ * products' review lists have to expire. Called by redactCustomer
+ * (src/server/modules/customers/mutations.ts), which owns the rest of the erasure.
+ *
+ * **Two matches, because one of them is unreachable by foreign key.** `Review.customerId` is only
+ * ever set for a reviewer the session proved (and it is `ON DELETE SET NULL`, so it does not even
+ * survive a hard delete); a review the same person left while signed out carries nothing but the
+ * address they typed. So the address is matched as well — as `lower("email")` in SQL, never with
+ * Prisma's `mode: "insensitive"`, which compiles to ILIKE: `_` and `%` are ordinary characters in an
+ * address, not wildcards, and under ILIKE `ada_b@example.com` would blank a stranger's review.
+ *
+ * The rating, the title and the body stay. What was said about a product is the store's record of
+ * that product; only who said it belonged to the person.
+ */
+export async function redactReviewsOf(tx: Tx, storeId: string, who: { customerId: string; email: string | null }): Promise<{ count: number; productIds: string[] }> {
+  const email = who.email?.trim().toLowerCase() || null;
+  const rows = await tx.$queryRaw<{ productId: string }[]>`
+    UPDATE "Review"
+       SET "email" = NULL, "authorName" = ${REDACTED_AUTHOR_NAME}, "updatedAt" = (now() at time zone 'UTC')
+     WHERE "storeId" = ${storeId}
+       AND ("customerId" = ${who.customerId} OR lower("email") = ${email}::text)
+    RETURNING "productId"`;
+  return { count: rows.length, productIds: [...new Set(rows.map((r) => r.productId))] };
+}
+
+/**
+ * Delete reviews for good. The only way a customer who wants to rewrite their review gets their slot
+ * back, and the only way the words themselves leave the store — taking a person's *email* out is
+ * redactCustomer's job now, and it keeps what was written. Neither is undoable; the appendix says so.
  */
 export async function deleteReviews(storeId: string, raw: unknown, userId: string | null): Promise<{ count: number }> {
   const input = deleteReviewsSchema.parse(raw);

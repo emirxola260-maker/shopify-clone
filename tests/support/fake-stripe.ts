@@ -91,3 +91,42 @@ export function decline(id: string) {
   pi.status = "requires_payment_method";
   pi.last_payment_error = { message: "Your card was declined." };
 }
+
+/**
+ * A `charge.dispute.*` payload, shaped after Stripe's own `Dispute` object
+ * (`node_modules/stripe/esm/resources/Disputes.d.ts`): `amount` and `currency` are the held money,
+ * `charge` and `payment_intent` are the two ways back to our order, `reason` and `status` are free
+ * strings with documented values, and the evidence deadline lives at `evidence_details.due_by` as
+ * unix seconds — `null` when the bank allows no response at all.
+ *
+ * No API call stands behind it: Stripe pushes the whole dispute in the event, so nothing is fetched
+ * back. `balance_transactions`, `evidence` and the rest of the object are left out because nothing
+ * in this app reads them.
+ */
+export function dispute(params: {
+  paymentIntentId?: string | null;
+  chargeId?: string | null;
+  amount: number;
+  currency?: string;
+  reason?: string;
+  status?: string;
+  /** Unix seconds, or null for a dispute with no response window. */
+  dueBy?: number | null;
+  id?: string;
+}) {
+  return {
+    id: params.id ?? `dp_fake_${Date.now().toString(36)}_${++seq}`,
+    object: "dispute" as const,
+    amount: params.amount,
+    currency: params.currency ?? "usd",
+    charge: params.chargeId ?? (params.paymentIntentId ? `ch_${params.paymentIntentId}` : null),
+    payment_intent: params.paymentIntentId ?? null,
+    reason: params.reason ?? "fraudulent",
+    status: params.status ?? "needs_response",
+    evidence_details: { due_by: params.dueBy === undefined ? Math.floor(Date.now() / 1000) + 10 * 86_400 : params.dueBy, has_evidence: false, past_due: false, submission_count: 0 },
+    is_charge_refundable: true,
+    livemode: false,
+    created: Math.floor(Date.now() / 1000),
+    metadata: {},
+  };
+}

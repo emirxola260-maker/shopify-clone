@@ -1,7 +1,10 @@
 import "server-only";
 import type Stripe from "stripe";
+import type { Prisma } from "@/generated/prisma/client";
 import { db } from "@/server/db";
 import { formatMoney } from "@/lib/money";
+import { longDateLabel } from "@/lib/dates";
+import { disputeNeedsAttention, disputeOutcome, disputeReasonLabel, disputeStageLabel, disputeStatusLabel, isDisputeInquiry } from "@/lib/commerce/disputes";
 import { getStripe } from "@/server/payments/stripe";
 import { releaseCartReservations } from "@/server/modules/inventory/reservations";
 import { releaseCartGiftCardHolds } from "@/server/modules/gift-cards";
@@ -209,6 +212,164 @@ async function syncRefund(refund: Stripe.Refund) {
   return { orderId: parent.orderId };
 }
 
+// ───────────────────────── chargebacks ─────────────────────────
+
+/**
+ * The paid transaction a charge or intent belongs to — the one a dispute is against.
+ *
+ * A `Stripe.Dispute` names both the charge and, since Payment Intents, the intent — but either can
+ * be absent, so both ways back are tried. The intent first, because `@@index([stripePaymentIntentId])`
+ * has been on `OrderTransaction` since Phase 2 and is the same lookup `syncRefund` makes at :197;
+ * the charge second, on the `@@index([stripeChargeId])` this wave's groundwork added for exactly
+ * this. `SALE`/`CAPTURE` only: an authorization that was never captured took no money and cannot be
+ * charged back, and a `REFUND` row carries the same intent id as the sale it reverses.
+ */
+async function paidTransactionFor(paymentIntentId: string | null, chargeId: string | null) {
+  const paid = { kind: { in: ["SALE", "CAPTURE"] }, status: "SUCCESS" } satisfies Prisma.OrderTransactionWhereInput;
+  if (paymentIntentId) {
+    const byIntent = await db.orderTransaction.findFirst({ where: { ...paid, stripePaymentIntentId: paymentIntentId }, orderBy: { createdAt: "asc" } });
+    if (byIntent) return byIntent;
+  }
+  if (chargeId) return db.orderTransaction.findFirst({ where: { ...paid, stripeChargeId: chargeId }, orderBy: { createdAt: "asc" } });
+  return null;
+}
+
+/** Stripe expands its relations or sends the id alone; either way, the id. */
+function stripeId(value: unknown): string | null {
+  if (typeof value === "string") return value;
+  if (value && typeof value === "object" && typeof (value as { id?: unknown }).id === "string") return (value as { id: string }).id;
+  return null;
+}
+
+/**
+ * The store an event belongs to, found from the event itself.
+ *
+ * `src/app/api/stripe/webhook/route.ts` fills `StripeWebhookEvent.storeId` from `metadata.storeId`,
+ * which works for the objects this app creates (a PaymentIntent it built) and cannot work for the
+ * ones Stripe creates: a `Dispute`'s metadata map belongs to the merchant and is empty by default.
+ * So a dispute row has no store, and the dead-letter alert in `stripe-maintenance.ts` would have
+ * nowhere to write for the one event family this wave added. This is the same walk the handlers make
+ * — metadata first, then the charge or intent back to the `OrderTransaction` that took the money.
+ */
+export async function storeIdForStripeEvent(event: Stripe.Event): Promise<string | null> {
+  const object = event?.data?.object as { id?: unknown; metadata?: Record<string, string> | null; payment_intent?: unknown; charge?: unknown } | undefined;
+  if (!object) return null;
+  const fromMetadata = typeof object.metadata?.storeId === "string" ? object.metadata.storeId : null;
+  if (fromMetadata) return (await db.store.findUnique({ where: { id: fromMetadata }, select: { id: true } }))?.id ?? null;
+  const paymentIntentId = stripeId(object.payment_intent);
+  // a dispute or refund names its charge; a `charge.*` event's own object is the charge
+  const chargeId = stripeId(object.charge) ?? (event.type?.startsWith("charge.") ? stripeId(object.id) : null);
+  if (!paymentIntentId && !chargeId) return null;
+  return (await paidTransactionFor(paymentIntentId, chargeId))?.storeId ?? null;
+}
+
+/**
+ * A chargeback the buyer's bank opened, updated or closed.
+ *
+ * Deliberately **not** a money movement on our side. Stripe holds the amount itself; no `Refund`
+ * exists, no `OrderTransaction` moves, `recomputeOrder` is not called and `OrderFinancialStatus`
+ * stays `PAID` — which is correct, because the order's own ledger has not changed and B.1 derives
+ * that status from the ledger. What changes is that the admin now *says so*: the `Dispute` row is
+ * what the order page reads, and the timeline gets one critical entry per transition.
+ *
+ * Three rules hold this together:
+ *
+ * 1. **The order is resolved before anything is written.** `Dispute.orderId` is required and
+ *    cascades (the groundwork decision recorded in the Phase 6 section of docs/PLAN.md), so a
+ *    dispute we cannot attach to an order is answered `IGNORED` with a note — the same thing
+ *    `syncRefund` does with a refund whose payment intent it does not know.
+ * 2. **The upsert is keyed on Stripe's dispute id**, which is unique, so a redelivery, a replay
+ *    from `runStripeEventMaintenance`, and the `funds_withdrawn` event that follows `created` with
+ *    an unchanged status all land on the same row and say nothing twice.
+ * 3. **A closed dispute never reopens.** Stripe's statuses are monotone towards `won`/`lost`, but
+ *    its deliveries are not ordered, so a `created` redelivered after a `closed` would otherwise
+ *    walk the row backwards. The outcome check below drops that event instead.
+ */
+async function syncDispute(dispute: Stripe.Dispute): Promise<{ orderId: string | null; storeId?: string | null; note?: string }> {
+  const paymentIntentId = stripeId(dispute.payment_intent);
+  const chargeId = stripeId(dispute.charge);
+  const parent = await paidTransactionFor(paymentIntentId, chargeId);
+  if (!parent) return { orderId: null, note: `no order carries ${paymentIntentId ?? chargeId ?? "this dispute"}` };
+
+  const amount = dispute.amount;
+  // Stripe sends the currency lower-cased; every money column in this schema is `@db.Char(3)` upper
+  const currencyCode = (dispute.currency || parent.currencyCode).toUpperCase();
+  const dueBy = dispute.evidence_details?.due_by;
+  // `due_by` is 0 when the bank allows no response at all, which is not "the epoch"
+  const evidenceDueBy = dueBy ? new Date(dueBy * 1000) : null;
+  const outcome = disputeOutcome(dispute.status);
+  const inquiry = isDisputeInquiry(dispute.status);
+  const money = formatMoney(amount, currencyCode);
+  // the deadline is printed twice on the order page — here and on the payment card — so both read it
+  // in the store's own time zone; a due_by just after midnight UTC is the day before in California
+  const store = await db.store.findUnique({ where: { id: parent.storeId }, select: { ianaTimezone: true } });
+
+  let droppedAsClosed = false;
+  await db.$transaction(async (tx) => {
+    await lockOrderRow(tx, parent.orderId);
+    const existing = await tx.dispute.findUnique({ where: { stripeDisputeId: dispute.id } });
+    if (existing && disputeOutcome(existing.status) !== "OPEN" && outcome === "OPEN") {
+      // nothing is written, so the note is the only trace: it lands in StripeWebhookEvent.error
+      droppedAsClosed = true;
+      return;
+    }
+
+    await tx.dispute.upsert({
+      where: { stripeDisputeId: dispute.id },
+      create: {
+        storeId: parent.storeId,
+        orderId: parent.orderId,
+        stripeDisputeId: dispute.id,
+        stripeChargeId: chargeId,
+        stripePaymentIntentId: paymentIntentId,
+        amount,
+        currencyCode,
+        reason: dispute.reason,
+        status: dispute.status,
+        evidenceDueBy,
+      },
+      // `?? undefined` rather than null: a later event that omits one of the two ids must not erase
+      // the one the first event gave us
+      update: {
+        amount,
+        currencyCode,
+        reason: dispute.reason,
+        status: dispute.status,
+        evidenceDueBy,
+        stripeChargeId: chargeId ?? undefined,
+        stripePaymentIntentId: paymentIntentId ?? undefined,
+      },
+    });
+
+    // one entry per transition: `funds_withdrawn` follows `created` with the same status, and says
+    // nothing the opened entry did not
+    if (existing && existing.status === dispute.status) return;
+    const reason = disputeReasonLabel(dispute.reason);
+    const deadline = evidenceDueBy ? ` A response is due by ${longDateLabel(evidenceDueBy, store?.ianaTimezone)}.` : "";
+    const stage = disputeStageLabel(dispute.status);
+    // An inquiry is the bank asking, not the bank taking: Stripe withdraws nothing until a formal
+    // dispute is filed, so nothing here may say the money is being held.
+    const [action, message] =
+      outcome === "LOST"
+        ? ["dispute_closed", `The chargeback of ${money} was lost. Stripe has taken the money back; the order's own payment total is unchanged.`]
+        : outcome === "WON"
+          ? inquiry
+            ? ["dispute_closed", `The bank's inquiry about ${money} was closed without becoming a chargeback. The money stays with you.`]
+            : ["dispute_closed", `The chargeback of ${money} was resolved in your favour (${disputeStatusLabel(dispute.status).toLowerCase()}). The money stays with you.`]
+          : !existing
+            ? inquiry
+              ? ["dispute_opened", `The buyer's bank is asking about a payment of ${money}: ${reason}. Nothing has been taken back — an inquiry can be closed without becoming a chargeback.${deadline}`]
+              : ["dispute_opened", `A chargeback of ${money} was opened against this order: ${reason}. Stripe is holding the money while the bank decides.${deadline}`]
+            : inquiry
+              ? ["dispute_updated", `The bank's inquiry about ${money} is now ${stage}.${deadline}`]
+              : ["dispute_updated", `The chargeback of ${money} is now ${stage}.${deadline}`];
+    // a chargeback the store won is good news, not a red banner; everything else needs the merchant
+    await logOrderEvent(tx, parent.storeId, parent.orderId, action, message, { critical: disputeNeedsAttention(dispute.status) });
+  }, TX_OPTIONS);
+
+  return { orderId: parent.orderId, storeId: parent.storeId, note: droppedAsClosed ? "this dispute is already closed; the event changed nothing" : undefined };
+}
+
 export type WebhookOutcome = { status: "PROCESSED" | "IGNORED"; orderId?: string | null; storeId?: string | null; note?: string };
 
 /** Dispatch one verified Stripe event. Throws on transient failures so Stripe retries. */
@@ -277,6 +438,18 @@ export async function handleStripeEvent(event: Stripe.Event): Promise<WebhookOut
       let orderId: string | null = null;
       for (const refund of refunds.data) orderId = (await syncRefund(refund)).orderId ?? orderId;
       return { status: orderId ? "PROCESSED" : "IGNORED", orderId };
+    }
+    // every one of the five carries the whole Dispute object, so one handler answers all of them and
+    // nothing is fetched back from Stripe. `funds_withdrawn`/`funds_reinstated` are the money moving
+    // in Stripe's balance, not in ours; they update the row and are silent when nothing changed.
+    case "charge.dispute.created":
+    case "charge.dispute.updated":
+    case "charge.dispute.closed":
+    case "charge.dispute.funds_withdrawn":
+    case "charge.dispute.funds_reinstated": {
+      const d = await syncDispute(event.data.object);
+      if (!d.orderId) return { status: "IGNORED", note: d.note };
+      return { status: "PROCESSED", orderId: d.orderId, storeId: d.storeId, note: d.note };
     }
     default:
       return { status: "IGNORED", note: `unhandled event type ${event.type}` };

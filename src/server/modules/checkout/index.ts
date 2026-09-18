@@ -23,3 +23,4 @@ export {
 } from "./service";
 export { convertStripePayment, handleStripeEvent, type WebhookOutcome } from "./stripe-orders";
 export { runCheckoutMaintenance } from "./maintenance";
+export { reprocessStripeEvent, runStripeEventMaintenance, type StripeEventMaintenanceResult } from "./stripe-maintenance";

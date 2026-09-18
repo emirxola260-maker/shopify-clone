@@ -31,13 +31,15 @@ export function PaymentCard({ handle, orderId, orderName, payment, canWrite }: {
 
   return (
     <section className="p-card" aria-label="Payment">
-      <header className="flex items-center gap-2 px-4 pt-4 pb-2">
+      <header className="flex flex-wrap items-center gap-2 px-4 pt-4 pb-2">
         <h2 className="text-sm font-semibold">
           <FinancialStatusBadge status={payment.financialStatus} />
         </h2>
+        {payment.openDispute && <Badge tone="critical">{payment.openDispute.statusLabel}</Badge>}
       </header>
 
       <div className="px-4 pb-4">
+        {payment.openDispute && <DisputeNotice dispute={payment.openDispute} />}
         <div className="rounded-lg border border-[var(--p-border)] p-3">
           <table className="w-full text-[13px]" aria-label="Payment summary">
             <tbody>
@@ -157,6 +159,43 @@ export function PaymentCard({ handle, orderId, orderName, payment, canWrite }: {
         </AlertDialogContent>
       </AlertDialog>
     </section>
+  );
+}
+
+/**
+ * What the status badge above cannot say. A chargeback moves no transaction, so the order is still
+ * "Paid" and every total below it is still true — this block is the sentence that stops those two
+ * facts from adding up to a lie. It states who holds the money, why, and by when the merchant has
+ * to answer in Stripe (there is no evidence-submission screen here, and inventing one would mean
+ * writing to Stripe on the merchant's behalf).
+ */
+function DisputeNotice({ dispute }: { dispute: NonNullable<PaymentView["openDispute"]> }) {
+  const lost = dispute.outcome === "LOST";
+  const inquiry = dispute.kind === "INQUIRY";
+  // the dispute's own currency: Stripe states it separately from the order's
+  const amount = formatMoney(dispute.amount, dispute.currency);
+  // An inquiry is a question, not a withdrawal: Stripe takes nothing out of the balance until a
+  // formal dispute is filed, so this block must not claim money is being held during one.
+  const headline = lost
+    ? `${amount} was taken back by the buyer's bank`
+    : inquiry
+      ? `The buyer's bank is asking about a payment of ${amount}`
+      : `${amount} is held by Stripe while this chargeback is decided`;
+  return (
+    <div className="mb-3 rounded-lg border border-[var(--p-critical)] bg-[var(--p-critical-bg)] p-3 text-[13px]" role="status">
+      <p className="font-semibold">{headline}</p>
+      <p className="mt-1">
+        {dispute.reasonLabel}. Recorded {dispute.recordedLabel}.
+      </p>
+      {inquiry && <p className="mt-1">Nothing has been taken back yet: an inquiry can be closed without ever becoming a chargeback.</p>}
+      <p className="mt-1 text-[var(--p-text-subdued)]">
+        {lost
+          ? "The payment total above is unchanged: the money left through Stripe, not through a refund on this order."
+          : dispute.evidenceDueLabel
+            ? `Respond in the Stripe dashboard by ${dispute.evidenceDueLabel}.`
+            : "The bank is not accepting a response to this one."}
+      </p>
+    </div>
   );
 }
 

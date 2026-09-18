@@ -52,7 +52,10 @@ export const DELIVERY_STATUS_LABELS: Readonly<Record<CampaignDeliveryStatus, str
 
 // ───────────── the status machine ─────────────
 
-/** SENT and CANCELLED are the end of a campaign's life: nothing moves it again. */
+/**
+ * SENT and CANCELLED are where a campaign stops moving on its own: no scan, no schedule and no edit
+ * touches either again. Only CANCELLED has a way out, and only by hand — see `canResumeCampaign`.
+ */
 export const isTerminalCampaign = (status: CampaignStatus) => status === "SENT" || status === "CANCELLED";
 
 /** Its text can still be rewritten. A campaign that has started sending is what it was when it started. */
@@ -67,16 +70,36 @@ export const canCancelCampaign = (status: CampaignStatus) => status === "SCHEDUL
 
 /**
  * Taking a campaign off the calendar is not cancelling it: it goes back to being a draft it can be
- * scheduled from again. Cancel is terminal, and a merchant who only wanted a different date should
- * not have to rewrite the campaign to get one.
+ * scheduled from again. Cancel does not — a cancelled campaign is never editable again, and the only
+ * way on from it is Resume, which continues the send it stopped rather than reopening the draft. A
+ * merchant who only wanted a different date should not have to rewrite the campaign to get one.
  */
 export const canUnscheduleCampaign = (status: CampaignStatus) => status === "SCHEDULED";
 
 /**
- * Deleting is for a campaign nobody received (DRAFT) or one that was stopped (CANCELLED). A SENT
- * campaign keeps its delivery log, which is the only record of who was mailed.
+ * Deleting is for a campaign nobody received (DRAFT) or one that is going nowhere.
+ *
+ * A campaign keeps its delivery log, which is the only record of who was mailed, and the log
+ * cascades on the campaign — so a stopped campaign is kept for as long as resuming it would finish
+ * the send without mailing anybody twice. Once it cannot be resumed at all, keeping it costs the
+ * merchant a row they can do nothing with: not editable (CANCELLED is not a draft), not resumable,
+ * not deletable. That is why the second argument is `resumable` and not a count — the caller works
+ * out whether Resume would actually be accepted (see `campaignResumeBlocker`), and this stays a pure
+ * predicate both the screen and the service can ask.
  */
-export const canDeleteCampaign = (status: CampaignStatus) => status === "DRAFT" || status === "CANCELLED";
+export const canDeleteCampaign = (status: CampaignStatus, resumable = false) => status === "DRAFT" || (status === "CANCELLED" && !resumable);
+
+/**
+ * Resuming is for a campaign that stopped with its audience part-mailed.
+ *
+ * CANCELLED is where both roads out of a send land one — the merchant's Cancel and a batch that
+ * cannot finish — and it is where a stopped send waits for this. It is not, on its own, enough:
+ * `logged` is how many real (non-test) delivery rows the campaign has, and with none of them there
+ * is nothing to carry on from. A schedule cancelled before it ever fired is that case, and resuming
+ * it would not continue anything — it would mail the whole audience under a button that promises
+ * the opposite.
+ */
+export const canResumeCampaign = (status: CampaignStatus, logged = 0) => status === "CANCELLED" && logged > 0;
 
 // ───────────── scheduling ─────────────
 

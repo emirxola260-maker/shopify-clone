@@ -111,9 +111,46 @@ export type TransactionView = {
   message: string | null;
 };
 
+/**
+ * A chargeback shown beside the financial status.
+ *
+ * It exists because `FinancialStatus` cannot say this: a disputed order is still `PAID` — no
+ * transaction moved — so the badge alone would keep asserting settled money after the bank pulled
+ * it back. Derived entirely from `Dispute` rows; nothing here is stored on the order.
+ */
+export type DisputeView = {
+  id: string;
+  /** Stripe's raw status, kept so the merchant can match it against the Stripe dashboard. */
+  status: string;
+  /** "Chargeback — response needed", "Chargeback lost" … */
+  statusLabel: string;
+  /** OPEN while the bank decides, LOST once the money is gone (WON never reaches the card). */
+  outcome: "OPEN" | "LOST";
+  /**
+   * An INQUIRY is the bank asking before it charges anything back (Stripe's `warning_*` statuses):
+   * the money is still the store's, and the card must not say it is being held. A CHARGEBACK is the
+   * money already pulled out of the balance.
+   */
+  kind: "INQUIRY" | "CHARGEBACK";
+  /** Money Stripe is holding (or has taken), or — for an inquiry — the payment being asked about. */
+  amount: number;
+  /** The dispute's own currency, which Stripe states separately from the order's. */
+  currency: string;
+  reasonLabel: string;
+  /** "September 25, 2026", or null when the bank allows no response. */
+  evidenceDueLabel: string | null;
+  /** When this store recorded the dispute, which is not necessarily when the bank opened it. */
+  recordedLabel: string;
+};
+
 export type PaymentView = {
   currency: string;
   financialStatus: FinancialStatus;
+  /**
+   * The chargeback the merchant still has to act on, or null. A dispute the store won is settled
+   * money again and drops off the card; the timeline keeps the whole history either way.
+   */
+  openDispute: DisputeView | null;
   itemCount: number;
   subtotal: number;
   discounts: SummaryRow[];

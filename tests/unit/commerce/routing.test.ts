@@ -35,6 +35,11 @@ const line = (id: string, inventoryItemId: string | null, quantity: number, over
 const view = (groups: RoutedGroup<TestLine>[]) =>
   groups.map((g) => `${g.locationId}/${g.deliveryType}: ${g.lines.map((l) => l.id + (l.insufficientStock ? "!" : "")).join(",")}`);
 
+/** Every routed part as [location, line id, quantity], groups in order. */
+const parts = (groups: RoutedGroup<TestLine>[]) => groups.flatMap((g) => g.lines.map((l) => [g.locationId, l.id, l.quantity] as const));
+
+const sum = (xs: readonly number[]) => xs.reduce((a, b) => a + b, 0);
+
 describe("routeLines", () => {
   it("returns no groups for an empty cart", () => {
     expect(routeLines<TestLine>({ lines: [], locations: [loc("L1")], stock: {} })).toEqual([]);
@@ -122,8 +127,9 @@ describe("routeLines", () => {
   });
 
   it("routes a line nobody can cover to the highest-priority location and flags it", () => {
+    // 3 units wanted and 2 in the whole store: no split covers it either, so the line is flagged
     const groups = routeLines({
-      lines: [line("a", "A", 2, { inventoryPolicy: "CONTINUE" }), line("b", "B", 1)],
+      lines: [line("a", "A", 3, { inventoryPolicy: "CONTINUE" }), line("b", "B", 1)],
       locations: [loc("L1"), loc("L2", { fulfillmentPriority: 1 })],
       stock: { A: { L1: 1, L2: 1 }, B: { L2: 5 } },
     });
@@ -281,6 +287,136 @@ describe("routeLines", () => {
   });
 });
 
+// ---------- one line, several locations ----------
+
+describe("routeLines (splitting one line across locations)", () => {
+  const two = [loc("L1"), loc("L2", { fulfillmentPriority: 1 })];
+
+  it("splits a line no single location can cover over the locations that hold it, in rank order", () => {
+    const groups = routeLines({
+      lines: [line("a", "A", 5)],
+      locations: two,
+      stock: { A: { L1: 3, L2: 3 } },
+    });
+    expect(parts(groups)).toEqual([
+      ["L1", "a", 3],
+      ["L2", "a", 2],
+    ]);
+    expect(groups.flatMap((g) => g.lines).every((l) => !l.insufficientStock)).toBe(true);
+    expect(groups.every((g) => !g.insufficientStock)).toBe(true);
+    // the parts are the line, not copies of it: their quantities add back up
+    expect(sum(groups.flatMap((g) => g.lines.map((l) => l.quantity)))).toBe(5);
+  });
+
+  it("leaves a cart one location covers in exactly one group", () => {
+    const groups = routeLines({
+      lines: [line("a", "A", 5), line("b", "B", 2)],
+      locations: two,
+      stock: { A: { L1: 6, L2: 3 }, B: { L1: 2 } },
+    });
+    expect(groups).toHaveLength(1);
+    expect(parts(groups)).toEqual([
+      ["L1", "a", 5],
+      ["L1", "b", 2],
+    ]);
+  });
+
+  it("splits only the line that needs it, leaving the others whole where they fit", () => {
+    // a1 fits nowhere whole (7 > 5) and is split; a2 still fits in what a1 left at L2, so it keeps
+    // one shipment instead of being spread over the rest
+    const groups = routeLines({
+      lines: [line("a1", "A", 7), line("a2", "A", 3)],
+      locations: [loc("L1"), loc("L2", { fulfillmentPriority: 1 }), loc("L3", { fulfillmentPriority: 2 })],
+      stock: { A: { L1: 5, L2: 5, L3: 5 } },
+    });
+    expect(parts(groups)).toEqual([
+      ["L1", "a1", 5],
+      ["L2", "a1", 2],
+      ["L2", "a2", 3],
+    ]);
+  });
+
+  it("keeps the caller's other fields on every part", () => {
+    const input = { ...line("a", "A", 4), title: "Mug", unitPrice: 1250 };
+    const groups = routeLines({ lines: [input], locations: two, stock: { A: { L1: 1, L2: 3 } } });
+    expect(groups.flatMap((g) => g.lines)).toEqual([
+      { ...input, quantity: 1, insufficientStock: false },
+      { ...input, quantity: 3, insufficientStock: false },
+    ]);
+    expect(input.quantity).toBe(4);
+  });
+
+  it("still flags one whole line when even the locations together are short", () => {
+    // 5 wanted, 4 in the store: no split covers it, so nothing is split and the flag stays put
+    const groups = routeLines({ lines: [line("a", "A", 5)], locations: two, stock: { A: { L1: 3, L2: 1 } } });
+    expect(view(groups)).toEqual(["L1/SHIPPING: a!"]);
+    expect(parts(groups)).toEqual([["L1", "a", 5]]);
+  });
+
+  it("splits a pickup order's lines nowhere: a pickup is one handover at one location", () => {
+    const groups = routeLines({ lines: [line("a", "A", 5)], locations: two, stock: { A: { L1: 3, L2: 3 } }, pickupLocationId: "L2" });
+    expect(view(groups)).toEqual(["L2/PICK_UP: a!"]);
+  });
+
+  it("does not split when the caller opts out (order editing keeps one shipment per added line)", () => {
+    const groups = routeLines({ lines: [line("a", "A", 5)], locations: two, stock: { A: { L1: 3, L2: 3 } }, splitLines: false });
+    expect(view(groups)).toEqual(["L1/SHIPPING: a!"]);
+    expect(parts(groups)).toEqual([["L1", "a", 5]]);
+  });
+
+  it("splits several lines of one item and never counts a unit twice", () => {
+    const groups = routeLines({
+      lines: [line("a1", "A", 4), line("a2", "A", 4)],
+      locations: [loc("L1"), loc("L2", { fulfillmentPriority: 1 }), loc("L3", { fulfillmentPriority: 2 })],
+      stock: { A: { L1: 3, L2: 3, L3: 2 } },
+    });
+    expect(parts(groups)).toEqual([
+      ["L1", "a1", 3],
+      ["L2", "a1", 1],
+      ["L2", "a2", 2],
+      ["L3", "a2", 2],
+    ]);
+    expect(groups.flatMap((g) => g.lines).every((l) => !l.insufficientStock)).toBe(true);
+  });
+
+  it("is deterministic and leaves the stock map alone when it splits", () => {
+    const stock = { A: { L1: 3, L2: 3 } };
+    const snapshot = JSON.parse(JSON.stringify(stock));
+    const input = { lines: [line("a", "A", 5), line("u", "U", 1, { tracked: false })], locations: two, stock };
+    const first = routeLines(input);
+    expect(routeLines(input)).toEqual(first);
+    expect(stock).toEqual(snapshot);
+  });
+
+  it("splits a CONTINUE line the locations cover together instead of overselling the top one", () => {
+    // Before splitting, a CONTINUE line of 5 over 3 + 3 went to L1 whole and flagged, driving L1's
+    // available to −2 and opening the order with an inventory hold. Covered together, it is now two
+    // ordinary parts: no flag, no negative stock, nothing for the merchant to resolve. The caller's
+    // policy only decides what a shortfall means, and there is no shortfall here.
+    const groups = routeLines({
+      lines: [line("a", "A", 5, { inventoryPolicy: "CONTINUE" })],
+      locations: two,
+      stock: { A: { L1: 3, L2: 3 } },
+    });
+    expect(parts(groups)).toEqual([
+      ["L1", "a", 3],
+      ["L2", "a", 2],
+    ]);
+    expect(groups.flatMap((g) => g.lines).some((l) => l.insufficientStock)).toBe(false);
+    expect(groups.some((g) => g.insufficientStock)).toBe(false);
+  });
+
+  it("still oversells a CONTINUE line the locations cannot cover even together, whole and flagged", () => {
+    const groups = routeLines({
+      lines: [line("a", "A", 5, { inventoryPolicy: "CONTINUE" })],
+      locations: two,
+      stock: { A: { L1: 3, L2: 1 } },
+    });
+    expect(view(groups)).toEqual(["L1/SHIPPING: a!"]);
+    expect(parts(groups)).toEqual([["L1", "a", 5]]);
+  });
+});
+
 describe("rankLocations", () => {
   it("orders by fulfillmentPriority, then default first, then id", () => {
     const ranked = rankLocations([
@@ -380,9 +516,13 @@ describe("routeLines (adversarial review)", () => {
     const lines = Array.from({ length: 31 }, (_, i) => line(`a${i}`, "A", 2));
     const locations = Array.from({ length: 6 }, (_, i) => loc(`L${i}`, { fulfillmentPriority: i }));
     const stock = { A: Object.fromEntries(locations.map((l) => [l.id, 11])) };
-    const groups = routeLines({ lines, locations, stock });
-    expect(groups.flatMap((g) => g.lines)).toHaveLength(31);
-    expect(groups.flatMap((g) => g.lines).filter((l) => l.insufficientStock).map((l) => l.id)).toEqual(["a30"]);
+    const routed = routeLines({ lines, locations, stock }).flatMap((g) => g.lines);
+    // 30 lines fit whole, 5 units are left one per location: the last line takes two of them and is
+    // the only one that ships in two parts. Nothing is short — the store holds all 62 units.
+    expect(routed.filter((l) => l.insufficientStock)).toEqual([]);
+    expect(routed.filter((l) => l.id === "a30").map((l) => l.quantity)).toEqual([1, 1]);
+    expect(routed).toHaveLength(32);
+    expect(sum(routed.map((l) => l.quantity))).toBe(62);
   });
 
   it("flags a tracked non-shippable line when the default location lacks stock for it", () => {

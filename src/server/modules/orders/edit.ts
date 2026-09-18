@@ -162,8 +162,9 @@ async function editState(client: Client, storeId: string, order: EditOrder, vari
     // Where this line can be committed decides how much of it is available. A pickup or
     // non-shippable line is pinned to one location and only that location's stock counts. A
     // shippable one may join the order's open fulfillment order or, when that location is short, be
-    // routed to a location that is not — and routing never splits a line, so the honest figure is
-    // the most any one location holds. The authoritative gate runs under the stock lock in
+    // routed to a location that is not — and an addition is never split over two locations, because
+    // `writeAdditions` below opts out of routing's splitting (`splitLines: false`), so the honest
+    // figure is the most any one location holds. The authoritative gate runs under the stock lock in
     // `writeAdditions`, against the location the units actually leave.
     const kind = delivery.kindFor(v.inventoryItem.requiresShipping);
     const pinnedTo = kind === "SHIPPING" ? null : delivery.locationFor(kind);
@@ -480,6 +481,12 @@ async function writeAdditions(tx: Tx, storeId: string, order: EditOrder, plan: O
       locations,
       stock: indexStock(left),
       pickupLocationId: delivery.pickupLocationId,
+      // An addition is written as one line item in one fulfillment order (`Placed` carries a single
+      // fulfillmentOrderId, and the loop below moves its stock at a single location), so an added line
+      // that only two locations could cover together is refused here rather than silently becoming two
+      // shipments the merchant never agreed to. Splitting an addition is its own piece of work: the edit
+      // plan the merchant approves would have to say so before the write does it.
+      splitLines: false,
     });
     for (const group of groups) {
       const short = group.lines.find((l) => l.insufficientStock && l.inventoryPolicy === "DENY");

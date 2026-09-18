@@ -17,12 +17,17 @@ export function Badge({ tone = "neutral", children, className }: { tone?: Tone; 
   return <span className={cn("inline-flex items-center whitespace-nowrap rounded-lg px-2 py-0.5 text-xs font-medium", TONE_CLASS[tone], className)}>{children}</span>;
 }
 
+/**
+ * REDACTED is not another shade of "not subscribed": it is the one state a merchant can never undo,
+ * written only by redactCustomer when a deletion request is honoured, and the row it sits on has no
+ * email at all. It reads as a warning so nobody mistakes it for a customer who could opt back in.
+ */
 const MARKETING_TONE: Record<MarketingState, Tone> = {
   SUBSCRIBED: "success",
   PENDING: "info",
   NOT_SUBSCRIBED: "neutral",
   UNSUBSCRIBED: "neutral",
-  REDACTED: "neutral",
+  REDACTED: "warning",
   INVALID: "critical",
 };
 

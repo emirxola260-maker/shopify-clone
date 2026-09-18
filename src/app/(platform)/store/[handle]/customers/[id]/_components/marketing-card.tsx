@@ -24,7 +24,10 @@ export function MarketingCard({ handle, customerId, marketing, canWrite }: { han
       <Card
         title="Marketing"
         actions={
-          canWrite && (
+          // no control once the person has been redacted: there is no address to send to, and
+          // REDACTED is not a consent a staff member may overwrite
+          canWrite &&
+          !marketing.redacted && (
             <Button type="button" variant="ghost" size="icon-sm" aria-label="Edit marketing settings" onClick={() => setOpen(true)}>
               <Pencil aria-hidden />
             </Button>
@@ -37,6 +40,9 @@ export function MarketingCard({ handle, customerId, marketing, canWrite }: { han
             <MarketingBadge state={marketing.state} />
           </div>
           {showLevel && <p className="text-[var(--p-text-subdued)]">{OPT_IN_LEVEL_LABELS[marketing.optInLevel]}</p>}
+          {marketing.redacted && (
+            <p className="text-[var(--p-text-subdued)]">This customer&rsquo;s personal data was redacted. No marketing email can reach them; mail about an order still goes to that order&rsquo;s own address.</p>
+          )}
           <p className="text-xs text-[var(--p-text-subdued)]">{marketing.updatedLabel ? `Consent updated ${marketing.updatedLabel}` : "Consent never recorded"}</p>
         </div>
       </Card>

@@ -1,10 +1,10 @@
 import { notFound } from "next/navigation";
 import { requireStoreOrRedirect } from "@/server/session";
-import { campaignDeliveryCounts, DELIVERY_LOG_LIMIT, getCampaign, listCampaignDeliveries } from "@/server/modules/campaigns";
+import { campaignDeliveryCounts, campaignResumeBlocker, DELIVERY_LOG_LIMIT, getCampaign, listCampaignDeliveries } from "@/server/modules/campaigns";
 import { isLocked } from "@/server/storefront/lock";
 import { suspended } from "@/components/suspended";
 import { dateTimeLabel } from "@/lib/dates";
-import { CAMPAIGN_AUDIENCE_LABELS, canEditCampaign } from "@/lib/marketing/campaign";
+import { CAMPAIGN_AUDIENCE_LABELS, canDeleteCampaign, canEditCampaign } from "@/lib/marketing/campaign";
 import { campaignPermissions } from "../_lib/access";
 import { blockChoice, hasRepricingMarket, listSegmentChoices } from "../queries";
 import { CampaignEditor } from "./campaign-editor";
@@ -67,6 +67,11 @@ export default suspended(async function CampaignPage({ params }: PageProps<"/sto
   // counted, not derived from the page of rows below: PENDING rows sort last, so a campaign with
   // more recipients than the log shows would otherwise report "0 still queued" while it is sending
   const [deliveries, totals] = await Promise.all([listCampaignDeliveries(store.id, campaign.id), campaignDeliveryCounts(store.id, campaign.id)]);
+  // Resume is only offered when it would actually be accepted, and the reason it would not is worth
+  // saying: a cancelled schedule has nothing to carry on from, and a deleted segment has to be heard
+  // about here rather than through a refusal after the click. `campaignResumeBlocker` asks the same
+  // questions resumeCampaign asks, so the screen and the service never disagree.
+  const resumeBlocker = campaign.status === "CANCELLED" ? await campaignResumeBlocker(store, campaign, totals.total) : "Only a campaign that was stopped can be resumed.";
   const when =
     campaign.status === "SENDING"
       ? `Started ${campaign.startedAt ? dateTimeLabel(campaign.startedAt, zone) : "just now"}`
@@ -84,6 +89,8 @@ export default suspended(async function CampaignPage({ params }: PageProps<"/sto
       audienceLabel={audienceLabel}
       whenLabel={when}
       counts={{ sent: campaign.sentCount, failed: campaign.failedCount, skipped: campaign.skippedCount, queued: totals.queued, total: campaign.audienceSize }}
+      resumeBlocker={resumeBlocker}
+      canDelete={canDeleteCampaign(campaign.status, resumeBlocker === null)}
       loggedTotal={totals.total}
       logLimit={DELIVERY_LOG_LIMIT}
       deliveries={deliveries.map((d) => ({

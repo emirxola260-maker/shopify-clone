@@ -6,7 +6,7 @@ import { sanitizeRichText } from "@/server/sanitize";
 import { kickJobs } from "@/server/jobs/kick";
 import { claimAndEnqueue } from "@/server/jobs/scan";
 import { campaignDraftSchema, type CampaignDraft } from "@/lib/schemas/campaign";
-import { canCancelCampaign, canDeleteCampaign, canEditCampaign, canScheduleCampaign, canSendCampaign, canUnscheduleCampaign, scheduleProblem } from "@/lib/marketing/campaign";
+import { canCancelCampaign, canDeleteCampaign, canEditCampaign, canResumeCampaign, canScheduleCampaign, canSendCampaign, canUnscheduleCampaign, scheduleProblem } from "@/lib/marketing/campaign";
 import type { CustomerStoreContext } from "@/server/modules/customers";
 import { audienceWhere, countAudience } from "./audience";
 import { assertSendable, CampaignFieldError, type SendReadiness } from "./sendable";
@@ -29,6 +29,8 @@ import { campaignJobKey } from "./send";
 type Tx = Prisma.TransactionClient;
 
 const GONE = "This campaign no longer exists. It may have been deleted.";
+/** A stopped campaign with an empty delivery log: resuming it would be a first send, not a second half. */
+const NOTHING_TO_RESUME = "This campaign was stopped before it mailed anybody, so there is nothing to carry on from. Write a new campaign to send to this audience.";
 
 function logCampaign(tx: Tx, storeId: string, action: string, message: string, opts: { userId?: string | null; arguments?: Prisma.InputJsonValue } = {}) {
   return tx.event.create({
@@ -185,9 +187,67 @@ export async function updateCampaign(storeId: string, campaignId: string, raw: u
   });
 }
 
-export async function deleteCampaign(storeId: string, campaignId: string, userId: string | null): Promise<{ title: string }> {
+/**
+ * How many real recipients this campaign handed to the transport.
+ *
+ * Counted on `sentAt` rather than on a status: it is written only by the send path, and walked back
+ * only when the send itself failed, so a row that later comes back BOUNCED or is marked COMPLAINED
+ * still says an email left. A test send is not a recipient — a merchant who mailed a preview to
+ * themselves may still delete the draft.
+ */
+function countMailed(storeId: string, campaignId: string): Promise<number> {
+  return db.campaignDelivery.count({ where: { storeId, campaignId, test: false, sentAt: { not: null } } });
+}
+
+/**
+ * Why Resume would refuse this campaign right now, in the merchant's words, or null when it would
+ * be accepted.
+ *
+ * Two different refusals, and the screen needs to tell them apart as much as the service does:
+ * a campaign with no delivery rows never started walking its audience, so there is nothing to carry
+ * on from (a schedule cancelled before it fired is the usual way to get one); and a campaign whose
+ * segment was deleted or whose featured product was unpublished cannot be sent at all, which
+ * `assertSendable` says better than this function could. Only a `UserError` counts as a refusal —
+ * anything else is a fault, and a fault must not quietly turn into "this can be deleted".
+ */
+export async function campaignResumeBlocker(store: CustomerStoreContext, campaign: CampaignRecord, logged: number): Promise<string | null> {
+  if (campaign.status !== "CANCELLED") return "Only a campaign that was stopped can be resumed.";
+  // sendability first: a deleted segment or an unpublished featured product is the commonest reason a
+  // campaign was abandoned at all, and it is a refusal the merchant can act on
+  try {
+    await assertSendable(store, campaign);
+  } catch (e) {
+    if (e instanceof UserError) return e.message;
+    throw e;
+  }
+  return canResumeCampaign(campaign.status, logged) ? null : NOTHING_TO_RESUME;
+}
+
+/** Non-test delivery rows: what a resume would carry on from, sent or not. */
+function countLogged(storeId: string, campaignId: string): Promise<number> {
+  return db.campaignDelivery.count({ where: { storeId, campaignId, test: false } });
+}
+
+export async function deleteCampaign(store: CustomerStoreContext, campaignId: string, userId: string | null): Promise<{ title: string }> {
+  const storeId = store.id;
   const campaign = await requireCampaign(storeId, campaignId);
-  if (!canDeleteCampaign(campaign.status)) throw new UserError("A campaign that is sending or has been sent can't be deleted.");
+  // CampaignDelivery cascades on Campaign (schema.prisma), so deleting a campaign that reached part
+  // of its audience destroys the only record of who received it — and the resume that would finish
+  // it without mailing them twice. That is worth refusing for as long as the resume is really
+  // available: a stopped campaign whose segment has since been deleted can be neither edited, nor
+  // resumed, nor (before this) deleted, and the refusal used to send the merchant to the very button
+  // that had just turned them away.
+  const [mailed, logged] = await Promise.all([countMailed(storeId, campaignId), countLogged(storeId, campaignId)]);
+  const resumable = (await campaignResumeBlocker(store, campaign, logged)) === null;
+  if (!canDeleteCampaign(campaign.status, resumable)) {
+    throw new UserError(
+      resumable
+        ? mailed
+          ? `This campaign already reached ${mailed} customer${mailed === 1 ? "" : "s"}, and its delivery log is the only record of that, so it can't be deleted. Resume it instead.`
+          : "This campaign has a send waiting to be finished, and its delivery log is the only record of it, so it can't be deleted. Resume it instead."
+        : "A campaign that is sending or has been sent can't be deleted.",
+    );
+  }
   return db.$transaction(async (tx) => {
     const { count } = await tx.campaign.deleteMany({ where: { id: campaignId, storeId, status: { in: ["DRAFT", "CANCELLED"] } } });
     if (!count) throw new UserError(GONE);
@@ -273,9 +333,10 @@ export async function scheduleCampaign(store: CustomerStoreContext, campaignId: 
  * Take a scheduled campaign off the calendar and leave it a draft.
  *
  * Separate from cancelCampaign() because the two are different intentions wearing similar words: a
- * merchant who wants a different date wants the campaign back, and CANCELLED is terminal — nothing
- * schedules or sends it again, and only a delete follows. This is what the editor's "Cancel
- * schedule" does; Cancel sending on the report is still cancelCampaign().
+ * merchant who wants a different date wants the campaign *back* — a draft they can edit and schedule
+ * again. Cancel gives none of that: a CANCELLED campaign is never editable or schedulable again, and
+ * the only way on from it is resumeCampaign(), which finishes the send it stopped. This is what the
+ * editor's "Cancel schedule" does; Cancel sending on the report is still cancelCampaign().
  */
 export async function unscheduleCampaign(storeId: string, campaignId: string, userId: string | null): Promise<{ title: string }> {
   const campaign = await requireCampaign(storeId, campaignId);
@@ -309,6 +370,76 @@ export async function cancelCampaign(storeId: string, campaignId: string, userId
     });
     return { cancelled: stopped.count };
   });
+}
+
+/**
+ * Pick a stopped campaign up where it stopped.
+ *
+ * CANCELLED is where both roads out of a send land: the merchant's Cancel above, and
+ * abandonCampaign() in ./send.ts when a batch cannot finish (a deleted segment, or the job's last
+ * attempt burned). Either can leave the audience part-mailed, and the only thing a merchant could do
+ * about that was write the campaign again — which carries a *new* campaignId, so the delivery log's
+ * `@@unique([campaignId, customerId])` protects nobody and everyone already reached gets a second
+ * copy. This is the same campaign, the same log, and only the recipients it never got to.
+ *
+ * The claim is deliberately **not** startSending()'s. That one resets `sendCursor`, `audienceSize`
+ * and all three counts, which is exactly what must not happen here: the cursor is how a half-walked
+ * audience continues (materialize() in ./send.ts reads it), `audienceSize === null` is how that walk
+ * knows it is unfinished, and the counts are recomputed from the log by syncCounts() anyway. All
+ * this claim changes is the status and the two timestamps that said the campaign had ended.
+ *
+ * `assertSendable()` runs first, before anything is claimed, because a deleted segment is the
+ * commonest reason a campaign was abandoned at all: refusing here with the segment's own words beats
+ * resuming into a batch that abandons it again a second later.
+ */
+export async function resumeCampaign(store: CustomerStoreContext, campaignId: string, userId: string | null): Promise<{ requeued: number }> {
+  const campaign = await requireCampaign(store.id, campaignId);
+  if (campaign.status !== "CANCELLED") throw new UserError("Only a campaign that was stopped can be resumed.");
+  // assertSendable rather than campaignResumeBlocker: a CampaignFieldError names the field to fix
+  await assertSendable(store, campaign);
+  // the delivery count matters as much as the status: a schedule cancelled before it ever fired is
+  // CANCELLED with an empty log, and "carrying on" from there would mail the entire audience under a
+  // button that promises the opposite
+  const logged = await countLogged(store.id, campaignId);
+  if (!canResumeCampaign(campaign.status, logged)) throw new UserError(NOTHING_TO_RESUME);
+
+  let requeued = 0;
+  await db.$transaction(async (tx) => {
+    const armed = await claimAndEnqueue(
+      {
+        // the claim: CANCELLED → SENDING, so a second Resume (or one racing the batch it armed)
+        // moves nothing and comes back empty-handed
+        claim: async (client) => {
+          const claimed = await client.campaign.updateMany({
+            where: { id: campaign.id, storeId: store.id, status: "CANCELLED" },
+            data: { status: "SENDING", cancelledAt: null, finishedAt: null },
+          });
+          if (claimed.count) {
+            // back in the queue: the rows cancelCampaign() and abandonCampaign() swept, and only
+            // those. A SENT row stays SENT — that is the whole point of resuming this campaign
+            // rather than sending a new one.
+            const back = await client.campaignDelivery.updateMany({
+              where: { storeId: store.id, campaignId: campaign.id, test: false, status: "CANCELLED" },
+              data: { status: "PENDING", error: null },
+            });
+            requeued = back.count;
+          }
+          return claimed;
+        },
+        type: "CAMPAIGN_SEND",
+        payload: { storeId: store.id, campaignId: campaign.id },
+        options: { storeId: store.id, uniqueKey: campaignJobKey(campaign.id) },
+      },
+      tx,
+    );
+    if (!armed) throw new UserError("This campaign is no longer stopped. Reload the page to see where it got to.");
+    await logCampaign(tx, store.id, "campaign_send_resumed", `Resumed “${campaign.title}”, putting ${requeued} email${requeued === 1 ? "" : "s"} back in the queue`, {
+      userId,
+      arguments: { campaignId: campaign.id, requeued },
+    });
+  });
+  kickJobs();
+  return { requeued };
 }
 
 /** Record a test send on the activity log; the send itself is in ./render.tsx. */

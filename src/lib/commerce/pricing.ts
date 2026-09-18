@@ -27,9 +27,12 @@
  *   out a product code on a cart with nothing to ship or an address the store does not ship to.
  * - A line is out of stock when the fulfillment groups that will actually be reserved (the pickup location's for a
  *   pickup order) are short of it, so a pickup at a store that has the stock but does not fulfil online orders works.
- *   Known gap: routing places a whole line at one location, so a DENY line only several locations can cover together
- *   is reported out of stock (Appendix D would sell it). Selling it anyway would reserve it all at one location and
- *   oversell there, so this stays conservative until routing can split a line (see the KNOWN GAP test).
+ *   A line only several locations can cover together is not short: routing splits it (Appendix D), and each part is
+ *   reserved where its units are, so nothing is oversold. A split line is priced once, whole — where its units ship
+ *   from is a fulfillment decision — but it reaches the delivery engine once per part, with its discounted total
+ *   prorated over them (round down, the last part takes the remainder), so price-based rate conditions still see the
+ *   cart's real total and not the line twice. A split the delivery engine cannot price at all is given up rather than
+ *   paid for by the whole cart: see `shipRoutingFor`.
  */
 import { canCombine, evaluateDiscounts, type DiscountCartLine, type DiscountDefinition, type DiscountEvaluation, type EnteredDiscountCode } from "./discounts";
 import { canSupplyAll, indexStock, routeLines, type InventoryPolicy, type RoutedGroup, type RoutingLocation, type StockLevel, type StockMap } from "./routing";
@@ -232,13 +235,32 @@ function shortLineIds(groups: readonly RoutedGroup<PricingLine>[]) {
   return new Set(groups.flatMap((g) => g.lines.filter((l) => l.insufficientStock && l.tracked && l.inventoryPolicy === "DENY").map((l) => l.id)));
 }
 
-function deliveryFor(input: PricingInput, groups: RoutedGroup<PricingLine>[], stock: StockMap, evaluation: DiscountEvaluation) {
-  const net = netTotals(evaluation);
-  const shippable: ShippableLineInput[] = groups.flatMap((g) =>
+/**
+ * The routed lines that ship, each with the money riding on its units. Routing hands a split line back once per
+ * location it draws from, so a line's discounted total is shared out over its parts by quantity — rounded down, with
+ * the last part taking the remainder, so the parts add up to the line to the cent. Counting the whole line for each
+ * part would tell the delivery engine the cart is worth more than the buyer is paying, and a "free over $50" rate
+ * would hand out free shipping on a $30 cart split in two.
+ */
+function shippableLines(input: PricingInput, groups: readonly RoutedGroup<PricingLine>[], net: Map<string, number>): ShippableLineInput[] {
+  const left = new Map(input.lines.map((l) => [l.id, { quantity: l.quantity, total: net.get(l.id) ?? l.unitPrice * l.quantity }]));
+  return groups.flatMap((g) =>
     g.lines
       .filter((l) => l.requiresShipping)
-      .map((l) => ({ locationId: g.locationId, deliveryProfileId: l.deliveryProfileId, discountedTotal: net.get(l.id) ?? l.unitPrice * l.quantity, quantity: l.quantity, weightGrams: l.weightGrams })),
+      .map((l) => {
+        const rest = left.get(l.id) ?? { quantity: l.quantity, total: l.unitPrice * l.quantity };
+        // the last part (or a line that was never split) takes everything still unshared
+        const share = rest.quantity === l.quantity || rest.quantity <= 0 ? rest.total : Math.floor((rest.total * l.quantity) / rest.quantity);
+        rest.quantity -= l.quantity;
+        rest.total -= share;
+        return { locationId: g.locationId, deliveryProfileId: l.deliveryProfileId, discountedTotal: share, quantity: l.quantity, weightGrams: l.weightGrams };
+      }),
   );
+}
+
+function deliveryFor(input: PricingInput, groups: RoutedGroup<PricingLine>[], stock: StockMap, evaluation: DiscountEvaluation) {
+  const net = netTotals(evaluation);
+  const shippable = shippableLines(input, groups, net);
   const needingStock = input.lines.filter((l) => l.requiresShipping);
   const result = resolveDeliveryOptions({
     destination: input.shippingAddress ? { countryCode: input.shippingAddress.countryCode, provinceCode: input.shippingAddress.provinceCode } : null,
@@ -263,15 +285,54 @@ function deliveryFor(input: PricingInput, groups: RoutedGroup<PricingLine>[], st
   return { result, options, selected, pickupAvailable: pickups.length > 0 };
 }
 
+/** True when routing sent one line's units to more than one location. */
+function hasSplitLine(groups: readonly RoutedGroup<PricingLine>[]): boolean {
+  const seen = new Set<string>();
+  for (const g of groups) {
+    for (const l of g.lines) {
+      if (seen.has(l.id)) return true;
+      seen.add(l.id);
+    }
+  }
+  return false;
+}
+
+/**
+ * Ship-mode routing and the delivery options priced on it, with one veto.
+ *
+ * Splitting a line is a decision routing makes knowing nothing about delivery profiles, and a profile's
+ * location groups need not list every location the store has (`createProfile` takes the locations it
+ * ships from; `updateCustomProfile` can shorten that list, the general profile's included). Send a part
+ * to a location the line's profile does not ship from and `ratesForPair` finds no location group, which
+ * makes the WHOLE cart unshippable: the buyer is told the store does not ship to their address — for a
+ * line that is merely short at one location — and every other line loses its rate too.
+ *
+ * So a split that costs the cart its delivery options is undone. Routed whole (`splitLines: false`) the
+ * line goes back to one location carrying its shortfall flag, which is the answer this engine gave
+ * before splitting existed: an actionable "out of stock" on that line instead of an untrue "we don't
+ * ship there" on the cart. The veto is outcome-based on purpose — a location can also be in a group
+ * whose zones miss the destination, or whose rates' conditions the split's prorated totals fail, and no
+ * static check of the profiles would catch those.
+ */
+function shipRoutingFor(input: PricingInput, stock: StockMap, pass1: DiscountEvaluation) {
+  const routing = routeLines({ lines: input.lines, locations: input.locations, stock });
+  const delivery = deliveryFor(input, routing, stock, pass1);
+  // only in ship mode: a pickup cart is offered the pickup options either way, and its own routing is
+  // recomputed at the chosen counter, so an empty shipping rate set says nothing about it
+  if (input.deliveryMode !== "SHIP" || !delivery.result.unshippable || !hasSplitLine(routing)) return { routing, delivery };
+  const whole = routeLines({ lines: input.lines, locations: input.locations, stock, splitLines: false });
+  const wholeDelivery = deliveryFor(input, whole, stock, pass1);
+  return wholeDelivery.result.unshippable ? { routing, delivery } : { routing: whole, delivery: wholeDelivery };
+}
+
 export function priceCart(input: PricingInput): PricingResult {
   const stock = indexStock(input.stock);
-  const shipRouting = routeLines({ lines: input.lines, locations: input.locations, stock });
   // the same destination for both passes, so a destination-restricted code gets the same verdict in each
   const shippingCountryCode = input.deliveryMode === "SHIP" ? (input.shippingAddress?.countryCode ?? null) : null;
 
   // pass 1: PRODUCT + ORDER discounts decide the cart; delivery options are priced on them
   const pass1 = runDiscounts(input, input.automatic, null, shippingCountryCode);
-  const delivery = deliveryFor(input, shipRouting, stock, pass1);
+  const { routing: shipRouting, delivery } = shipRoutingFor(input, stock, pass1);
   const selected = delivery.selected;
 
   // pass 2: the selected price for SHIPPING-class discounts, with the pass-1 PRODUCT/ORDER results kept as they are

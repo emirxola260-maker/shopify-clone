@@ -1,7 +1,7 @@
 import "server-only";
 import { sweepRateWindows } from "@/server/api/rate-limit";
 import { scanDueCampaigns } from "@/server/modules/campaigns/send";
-import { runCheckoutMaintenance } from "@/server/modules/checkout";
+import { runCheckoutMaintenance, runStripeEventMaintenance } from "@/server/modules/checkout";
 import { runRetentionSweep } from "@/server/modules/maintenance/retention";
 import { runWebhookMaintenance } from "@/server/modules/webhooks";
 
@@ -37,6 +37,9 @@ export const maintenanceTasks: MaintenanceTask[] = [
   { name: "webhooks", run: () => runWebhookMaintenance() },
   { name: "campaignsStarted", run: () => scanDueCampaigns() },
   { name: "rateWindowsSwept", run: () => sweepRateWindows() },
+  // before the sweeps, because it arms replays for events that never became orders and the retention
+  // pass is what eventually deletes the rows it reads
+  { name: "stripeEvents", run: () => runStripeEventMaintenance() },
   // last, and with its own wall-clock budget: deleting what the database no longer needs is the one
   // pass whose work can always wait for the next run
   { name: "retention", run: () => runRetentionSweep() },

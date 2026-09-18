@@ -159,6 +159,9 @@ test("catalog: create product in admin, sell it on the storefront, automated col
     .poll(
       async () => {
         await page.goto(`${STOREFRONT}/collections/e2e-tagged-${run}`);
+        // the listing streams in after the shell, so `goto` resolving says nothing about it yet: wait
+        // for the product count before reading the page, or a slow render reads as "still listed"
+        await page.getByText(/^\d+ products?$/).first().waitFor({ timeout: 20_000 });
         return page.getByText("No products found").isVisible();
       },
       { message: "the renamed product leaves the tag collection", timeout: 60_000, intervals: [1000, 2000, 3000] },

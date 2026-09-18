@@ -6,6 +6,7 @@ import { issueGiftCardsForOrder } from "@/server/modules/gift-cards/issue";
 import { deliverWebhook } from "@/server/modules/webhooks/deliver";
 import { runCampaignBatch } from "@/server/modules/campaigns/send";
 import { runCartCleanup } from "@/server/modules/maintenance/retention";
+import { reprocessStripeEvent } from "@/server/modules/checkout/stripe-maintenance";
 
 /** Wire every job type to its handler. Imported once by whatever runs the queue. */
 let registered = false;
@@ -40,5 +41,11 @@ export function registerAllJobHandlers() {
   registerJobHandler("CART_CLEANUP", async () => {
     const result = await runCartCleanup();
     console.log("[retention] cart cleanup", JSON.stringify(result));
+  });
+  // armed by the stripeEvents pass for a webhook the route could not process: the whole event is on
+  // the row, so this needs no signature and no call to Stripe. It rethrows on failure so runJobs
+  // owns the backoff (see modules/checkout/stripe-maintenance.ts).
+  registerJobHandler("STRIPE_EVENT_REPROCESS", async (job) => {
+    await reprocessStripeEvent((job.payload as { eventId: string }).eventId);
   });
 }

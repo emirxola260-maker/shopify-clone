@@ -13,6 +13,7 @@ import {
   getCampaign,
   logCampaignTest,
   renderCampaignPreview,
+  resumeCampaign,
   scheduleCampaign,
   sendCampaignNow,
   sendCampaignTest,
@@ -95,7 +96,9 @@ export async function deleteCampaignAction(handle: string, campaignId: unknown):
   if (!id.success) return fail("This campaign no longer exists. It may have been deleted.");
   return campaignAction(async () => {
     const { store, session } = await writer(handle);
-    return deleteCampaign(store.id, id.data, session.user.id);
+    // the store, not its id: deleting is refused only while the campaign could still be resumed, and
+    // whether it could depends on the audience and the featured block, which assertSendable reads
+    return deleteCampaign(store, id.data, session.user.id);
   });
 }
 
@@ -136,6 +139,19 @@ export async function cancelCampaignAction(handle: string, campaignId: unknown):
   return campaignAction(async () => {
     const { store, session } = await writer(handle);
     return cancelCampaign(store.id, id.data, session.user.id);
+  });
+}
+
+/**
+ * Start a stopped campaign again where it stopped. Not a second send: the delivery log it kept is
+ * what tells the queue who still has to hear from it.
+ */
+export async function resumeCampaignAction(handle: string, campaignId: unknown): Promise<ActionResult<{ requeued: number }>> {
+  const id = campaignIdSchema.safeParse(campaignId);
+  if (!id.success) return fail("This campaign no longer exists. It may have been deleted.");
+  return campaignAction(async () => {
+    const { store, session } = await writer(handle);
+    return resumeCampaign(store, id.data, session.user.id);
   });
 }
 

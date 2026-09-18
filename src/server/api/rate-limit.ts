@@ -90,6 +90,18 @@ export async function sweepRateWindows(olderThanMs = SWEEP_AFTER_MS): Promise<nu
 }
 
 /**
+ * Does `anonKeyFromHeaders` tell callers apart, or is it one bucket for all of them?
+ *
+ * The answer decides what a sensible limit *is*, not just how it is counted: 3 a minute is right for
+ * one caller and locks out a whole deployment when every anonymous request hashes to "unknown". A
+ * caller that cares picks its number off this rather than guessing, the way EVENTS_LIMIT_PER_MINUTE
+ * above is loose for exactly this reason.
+ */
+export function anonKeysArePerCaller(): boolean {
+  return trustsForwardingHeaders();
+}
+
+/**
  * Is something in front of us known to rewrite the forwarding headers? On Vercel yes, and a
  * self-hosted deployment says so with TRUSTED_PROXY_HEADERS=1. It is read per call rather than
  * once, so a test can stub it.

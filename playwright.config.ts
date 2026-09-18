@@ -24,13 +24,18 @@ export default defineConfig({
     trace: "retain-on-failure",
   },
   projects: [
-    { name: "chrome", use: { ...devices["Desktop Chrome"], channel: "chrome" }, testIgnore: /(settings|exclusive)-.*\.spec\.ts/ },
+    { name: "chrome", use: { ...devices["Desktop Chrome"], channel: "chrome" }, testIgnore: /(settings|exclusive|alone)-.*\.spec\.ts/ },
     // settings specs change store-wide settings of the shared demo store (required checkout fields,
     // marketing sign-up, tax rates…): they run after the specs that buy from it, never alongside them
     { name: "chrome-settings", use: { ...devices["Desktop Chrome"], channel: "chrome" }, testMatch: /settings-.*\.spec\.ts/, dependencies: ["chrome"] },
     // settings that stop every other suite from working while they are on (e.g. accounts required
     // to check out) are tested last, one file at a time
     { name: "chrome-exclusive", use: { ...devices["Desktop Chrome"], channel: "chrome" }, testMatch: /exclusive-.*\.spec\.ts/, dependencies: ["chrome-settings"], fullyParallel: false },
+    // a spec that changes the app itself while it runs — alone-error-pages writes throwing routes into
+    // src/app, which makes the dev server rebuild its route tree and full-reload every open page,
+    // another worker's half-submitted login form included. It gets the server to itself: one file,
+    // after everything else, so the second worker has nothing to run beside it.
+    { name: "chrome-alone", use: { ...devices["Desktop Chrome"], channel: "chrome" }, testMatch: /alone-.*\.spec\.ts/, dependencies: ["chrome-exclusive"], fullyParallel: false },
   ],
   webServer: {
     command: "pnpm dev",

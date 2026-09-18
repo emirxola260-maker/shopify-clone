@@ -10,6 +10,7 @@ import {
   applyUnsubscribe,
   audienceWhere,
   campaignJobKey,
+  campaignResumeBlocker,
   cancelCampaign,
   countAudience,
   createCampaign,
@@ -18,6 +19,7 @@ import {
   listCampaigns,
   runCampaignBatch,
   renderCampaignPreview,
+  resumeCampaign,
   scanDueCampaigns,
   scheduleCampaign,
   sendCampaignNow,
@@ -41,8 +43,9 @@ import { sweepDevMail } from "../support/dev-mail";
  * segment can narrow that set but never widen it; a send walks its audience in batches and leaves
  * exactly one delivery row per customer; a batch replayed after a lost response mails nobody twice;
  * consent read again immediately before the send turns a late unsubscribe into SKIPPED rather than
- * an email; cancel stops the rest; and the unsubscribe token flips consent and leaves the customer's
- * own timeline entry behind.
+ * an email; cancel stops the rest; a stopped campaign is resumed rather than replaced, so nobody it
+ * already reached is mailed a second time and its delivery log survives; and the unsubscribe token
+ * flips consent and leaves the customer's own timeline entry behind.
  *
  * Services only, like every other integration file here: the cached storefront reads call
  * cacheLife(), which throws outside a Next render, and the campaign path deliberately never touches
@@ -230,7 +233,7 @@ describe("writing a campaign", () => {
     const { id } = await createCampaign(other.store.id, draft({ title: "Theirs" }), null);
     expect(await getCampaign(storeId(), id)).toBeNull();
     await expect(updateCampaign(storeId(), id, draft(), null)).rejects.toThrow(UserError);
-    await expect(deleteCampaign(storeId(), id, null)).rejects.toThrow(UserError);
+    await expect(deleteCampaign(store(), id, null)).rejects.toThrow(UserError);
     await expect(cancelCampaign(storeId(), id, null)).rejects.toThrow(UserError);
     // and the other store still has it
     expect(await getCampaign(other.store.id, id)).not.toBeNull();
@@ -460,9 +463,9 @@ describe("sending", () => {
       await makeCustomer({ storeId: mine.store.id });
       const { id } = await createCampaign(mine.store.id, draft({ title: "Deletable", subject: "Deletable" }), null);
       await sendCampaignNow(context, id, null);
-      await expect(deleteCampaign(mine.store.id, id, null)).rejects.toThrow(/can't be deleted/i);
+      await expect(deleteCampaign(context, id, null)).rejects.toThrow(/can't be deleted/i);
       await cancelCampaign(mine.store.id, id, null);
-      await deleteCampaign(mine.store.id, id, null);
+      await deleteCampaign(context, id, null);
       expect(await getCampaign(mine.store.id, id)).toBeNull();
       // and a job left under its key finds nothing to do rather than burning eight attempts
       await expect(runCampaignBatch(jobFor(mine.store.id, id))).resolves.toBeUndefined();
@@ -516,6 +519,194 @@ describe("sending", () => {
       const event = await db.event.findFirst({ where: { storeId: mine.store.id, action: "campaign_send_failed" } });
       expect(event?.attributeToApp).toBe(true);
       expect(event?.message).toMatch(/connection reset/);
+    } finally {
+      await mine.cleanup();
+    }
+  });
+});
+
+// ───────────── resuming ─────────────
+
+/**
+ * The failure this whole area exists to prevent: a campaign that stopped halfway, replaced by a
+ * copy. A copy is a new campaignId, so the `@@unique([campaignId, customerId])` on the delivery log
+ * protects nobody and everyone already reached gets a second copy. Resuming is the same campaign,
+ * the same log, and only the recipients it never got to.
+ */
+describe("resuming a stopped campaign", () => {
+  it("mails only the customers it never reached, and keeps the log of the ones it did", async () => {
+    const mine = await createTestStore("Resumed");
+    try {
+      const context = { id: mine.store.id, currencyCode: mine.store.currencyCode, ianaTimezone: mine.store.ianaTimezone };
+      for (let i = 0; i < 25; i++) await makeCustomer({ storeId: mine.store.id });
+      const { id } = await createCampaign(mine.store.id, draft({ title: "Resumed", subject: "Resumed" }), null);
+      const since = Date.now() - 1;
+      await sendCampaignNow(context, id, null);
+      const job = jobFor(mine.store.id, id);
+
+      // twenty gone, five still queued, and then the merchant stops it
+      await runCampaignBatch(job);
+      const mailedFirst = await db.campaignDelivery.findMany({ where: { campaignId: id, status: "SENT" }, select: { recipient: true } });
+      expect(mailedFirst).toHaveLength(20);
+      expect((await cancelCampaign(mine.store.id, id, null)).cancelled).toBe(5);
+
+      // the log of who was mailed cascades on the campaign, so it cannot be deleted out from under
+      // the resume: this is the delete that used to be allowed
+      await expect(deleteCampaign(context, id, null)).rejects.toThrow(/can't be deleted/i);
+
+      expect((await resumeCampaign(context, id, null)).requeued).toBe(5);
+      const resumed = await getCampaign(mine.store.id, id);
+      expect(resumed?.status).toBe("SENDING");
+      expect(resumed?.cancelledAt).toBeNull();
+      expect(resumed?.finishedAt).toBeNull();
+      // not a fresh send: the cursor, the total and the counts of what already went out all survived
+      expect(resumed?.audienceSize).toBe(25);
+      expect(resumed?.sentCount).toBe(20);
+      expect(resumed?.sendCursor).not.toBeNull();
+      expect(await db.campaignDelivery.count({ where: { campaignId: id, status: "SENT" } })).toBe(20);
+      const event = await db.event.findFirst({ where: { storeId: mine.store.id, action: "campaign_send_resumed" } });
+      expect(event?.message).toContain("Resumed");
+
+      await runCampaignBatch(job);
+      const campaign = await getCampaign(mine.store.id, id);
+      expect(campaign?.status).toBe("SENT");
+      expect(campaign?.sentCount).toBe(25);
+
+      // one row per customer, all of them SENT
+      const rows = await db.campaignDelivery.findMany({ where: { campaignId: id }, select: { customerId: true, status: true } });
+      expect(rows).toHaveLength(25);
+      expect(new Set(rows.map((r) => r.customerId)).size).toBe(25);
+      expect(rows.every((r) => r.status === "SENT")).toBe(true);
+
+      // and on disk, which is where a second copy would actually show up
+      const recipients = mailSince(since)
+        .filter((m) => m.subject === "Resumed")
+        .flatMap((m) => m.to);
+      expect(recipients).toHaveLength(25);
+      expect(new Set(recipients).size).toBe(25);
+
+      // a campaign that finished is not a campaign to resume, and still cannot be deleted — with the
+      // refusal a SENT campaign deserves, not the one that sends the merchant to the Resume button
+      await expect(resumeCampaign(context, id, null)).rejects.toThrow(UserError);
+      await expect(deleteCampaign(context, id, null)).rejects.toThrow(/sending or has been sent/i);
+    } finally {
+      await mine.cleanup();
+    }
+  });
+
+  it("arms one job however many times it is resumed, and the batch it arms mails each customer once", async () => {
+    const mine = await createTestStore("Resumed twice");
+    try {
+      const context = { id: mine.store.id, currencyCode: mine.store.currencyCode, ianaTimezone: mine.store.ianaTimezone };
+      for (let i = 0; i < 25; i++) await makeCustomer({ storeId: mine.store.id });
+      const { id } = await createCampaign(mine.store.id, draft({ title: "Raced", subject: "Raced" }), null);
+      await sendCampaignNow(context, id, null);
+      const job = jobFor(mine.store.id, id);
+      await runCampaignBatch(job);
+      await cancelCampaign(mine.store.id, id, null);
+
+      // two merchants (or two clicks) on the Resume button: the claim is CANCELLED → SENDING, so one
+      // of them moves the row and the other finds nothing to move
+      const both = await Promise.allSettled([resumeCampaign(context, id, null), resumeCampaign(context, id, null)]);
+      expect(both.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+      const refused = both.find((r) => r.status === "rejected") as PromiseRejectedResult;
+      expect(refused.reason).toBeInstanceOf(UserError);
+      // and a third, while it is sending again, is refused for the same reason
+      await expect(resumeCampaign(context, id, null)).rejects.toThrow(UserError);
+      expect(await db.campaignDelivery.count({ where: { campaignId: id, status: "PENDING" } })).toBe(5);
+
+      // the resumed queue drained by two workers at once, the shape recoverStale() produces
+      const since = Date.now() - 1;
+      const runs = await Promise.allSettled([runCampaignBatch(job), runCampaignBatch(job)]);
+      expect(runs.every((r) => r.status === "fulfilled")).toBe(true);
+      const recipients = mailSince(since)
+        .filter((m) => m.subject === "Raced")
+        .flatMap((m) => m.to);
+      expect(recipients).toHaveLength(5);
+      expect(new Set(recipients).size).toBe(5);
+      const campaign = await getCampaign(mine.store.id, id);
+      expect(campaign?.status).toBe("SENT");
+      expect(campaign?.sentCount).toBe(25);
+      expect(await db.campaignDelivery.count({ where: { campaignId: id } })).toBe(25);
+    } finally {
+      await mine.cleanup();
+    }
+  });
+
+  it("refuses to resume a campaign whose segment has been deleted, instead of resuming into nothing", async () => {
+    const mine = await createTestStore("Resume broken segment");
+    try {
+      const context = { id: mine.store.id, currencyCode: mine.store.currencyCode, ianaTimezone: mine.store.ianaTimezone };
+      await makeCustomer({ storeId: mine.store.id, tags: ["vip"] });
+      const segment = await db.customerSegment.create({ data: { storeId: mine.store.id, name: "VIPs", query: "customer_tags CONTAINS 'vip'" }, select: { id: true } });
+      const { id } = await createCampaign(mine.store.id, draft({ title: "Segmented", subject: "Segmented", audience: "SEGMENT", segmentId: segment.id }), null);
+      await sendCampaignNow(context, id, null);
+      await db.customerSegment.delete({ where: { id: segment.id } });
+
+      // the batch abandons it, which is the other road into CANCELLED
+      await runCampaignBatch(jobFor(mine.store.id, id));
+      expect((await getCampaign(mine.store.id, id))?.status).toBe("CANCELLED");
+
+      // the commonest reason a campaign was abandoned is still true when the merchant hits Resume
+      await expect(resumeCampaign(context, id, null)).rejects.toThrow(/deleted/i);
+      expect((await getCampaign(mine.store.id, id))?.status).toBe("CANCELLED");
+      expect(await db.event.count({ where: { storeId: mine.store.id, action: "campaign_send_resumed" } })).toBe(0);
+    } finally {
+      await mine.cleanup();
+    }
+  });
+
+  it("refuses to resume a schedule that was cancelled before it mailed anybody, and lets it be deleted", async () => {
+    const mine = await createTestStore("Cancelled schedule");
+    try {
+      const context = { id: mine.store.id, currencyCode: mine.store.currencyCode, ianaTimezone: mine.store.ianaTimezone };
+      for (let i = 0; i < 3; i++) await makeCustomer({ storeId: mine.store.id });
+      const { id } = await createCampaign(mine.store.id, draft({ title: "Never sent", subject: "Never sent" }), null);
+      await scheduleCampaign(context, id, new Date(Date.now() + 3_600_000), null);
+      await cancelCampaign(mine.store.id, id, null);
+      expect((await getCampaign(mine.store.id, id))?.status).toBe("CANCELLED");
+      // the log is empty: this campaign never started walking its audience
+      expect(await db.campaignDelivery.count({ where: { campaignId: id } })).toBe(0);
+
+      // "Resume" here would not carry on from anywhere — it would mail the whole list
+      const since = Date.now() - 1;
+      await expect(resumeCampaign(context, id, null)).rejects.toThrow(/nothing to carry on from/i);
+      expect((await getCampaign(mine.store.id, id))?.status).toBe("CANCELLED");
+      expect(await db.campaignDelivery.count({ where: { campaignId: id } })).toBe(0);
+      expect(mailSince(since).filter((m) => m.subject === "Never sent")).toHaveLength(0);
+      expect(await campaignResumeBlocker(context, (await getCampaign(mine.store.id, id))!, 0)).toMatch(/nothing to carry on from/i);
+
+      // and with nothing to resume it is an ordinary deletable campaign
+      await deleteCampaign(context, id, null);
+      expect(await getCampaign(mine.store.id, id)).toBeNull();
+    } finally {
+      await mine.cleanup();
+    }
+  });
+
+  it("lets a half-sent campaign that can never be resumed be deleted, instead of leaving the merchant stuck with it", async () => {
+    const mine = await createTestStore("Unresumable");
+    try {
+      const context = { id: mine.store.id, currencyCode: mine.store.currencyCode, ianaTimezone: mine.store.ianaTimezone };
+      for (let i = 0; i < 25; i++) await makeCustomer({ storeId: mine.store.id, tags: ["vip"] });
+      const segment = await db.customerSegment.create({ data: { storeId: mine.store.id, name: "VIPs", query: "customer_tags CONTAINS 'vip'" }, select: { id: true } });
+      const { id } = await createCampaign(mine.store.id, draft({ title: "Stuck", subject: "Stuck", audience: "SEGMENT", segmentId: segment.id }), null);
+      await sendCampaignNow(context, id, null);
+      await runCampaignBatch(jobFor(mine.store.id, id));
+      expect((await cancelCampaign(mine.store.id, id, null)).cancelled).toBe(5);
+      expect(await db.campaignDelivery.count({ where: { campaignId: id, status: "SENT" } })).toBe(20);
+
+      // the audience it was sent to is gone, and a CANCELLED campaign cannot be edited to another
+      await db.customerSegment.delete({ where: { id: segment.id } });
+      await expect(resumeCampaign(context, id, null)).rejects.toThrow(/deleted/i);
+      await expect(updateCampaign(mine.store.id, id, draft({ title: "Stuck", subject: "Stuck" }), null)).rejects.toThrow(/can't be edited/i);
+      expect(await campaignResumeBlocker(context, (await getCampaign(mine.store.id, id))!, 25)).toMatch(/deleted/i);
+
+      // before this, the delete was refused too — and its refusal told the merchant to resume it
+      await deleteCampaign(context, id, null);
+      expect(await getCampaign(mine.store.id, id)).toBeNull();
+      expect(await db.campaignDelivery.count({ where: { campaignId: id } })).toBe(0);
+      await db.job.deleteMany({ where: { uniqueKey: campaignJobKey(id) } });
     } finally {
       await mine.cleanup();
     }

@@ -106,14 +106,20 @@ export interface DeliveryDestination {
   provinceCode: string | null;
 }
 
-/** A routed line that requires shipping. */
+/**
+ * A routed line that requires shipping. Routing can split one cart line over locations, and such a line
+ * arrives here once per part: each carries the units shipping from that location and that part's share of
+ * the money (the caller prorates — see pricing.ts), because `cartSubtotal` sums `discountedTotal` over
+ * every entry to decide price-based rate conditions and must see the cart exactly once.
+ */
 export interface ShippableLineInput {
-  /** Location the line ships from (routeLines output). */
+  /** Location the line (or this part of it) ships from (routeLines output). */
   locationId: string;
   /** null = the default profile. */
   deliveryProfileId: string | null;
-  /** Line total after product and order discounts, before tax (minor units). */
+  /** Total after product and order discounts, before tax (minor units), for the units in this entry. */
   discountedTotal: number;
+  /** Units shipping from this location. */
   quantity: number;
   /** Weight of ONE unit in grams. */
   weightGrams: number;

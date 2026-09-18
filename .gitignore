@@ -51,7 +51,7 @@ test-results/
 playwright-report/
 .data/
 
-# throwing routes written by tests/e2e/error-pages.spec.ts and removed again in afterAll; ignored so
+# throwing routes written by tests/e2e/alone-error-pages.spec.ts and removed again in afterAll; ignored so
 # that a run killed before its cleanup can never be committed with the next change. The alarm that
 # one is still on disk is in tests/unit/next-config.test.ts.
 src/app/**/e2e-error-probe*/

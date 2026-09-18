@@ -6,6 +6,7 @@ import {
   canCancelCampaign,
   canDeleteCampaign,
   canEditCampaign,
+  canResumeCampaign,
   canScheduleCampaign,
   canSendCampaign,
   escapeHtml,
@@ -70,6 +71,27 @@ describe("the campaign status machine", () => {
     expect(canDeleteCampaign("SENT")).toBe(false);
     expect(canDeleteCampaign("SENDING")).toBe(false);
     expect(canDeleteCampaign("SCHEDULED")).toBe(false);
+  });
+
+  it("stops short of deleting a stopped campaign that could still be resumed", () => {
+    // CampaignDelivery cascades on Campaign, so this delete would take the only record of who was
+    // mailed with it — and the resume that would finish the send
+    expect(canDeleteCampaign("CANCELLED", true)).toBe(false);
+    // …and lets it go once nothing can be done with it any more: not editable, not resumable, and
+    // otherwise a row the merchant is stuck with for good
+    expect(canDeleteCampaign("CANCELLED", false)).toBe(true);
+    // a draft has never mailed anybody and has nothing to resume; the flag cannot change its answer
+    expect(canDeleteCampaign("DRAFT", true)).toBe(true);
+    expect(canDeleteCampaign("SENT", false)).toBe(false);
+  });
+
+  it("resumes only a stopped campaign that has a send to carry on from", () => {
+    expect(canResumeCampaign("CANCELLED", 3)).toBe(true);
+    // a schedule cancelled before it ever fired has an empty delivery log: resuming it would mail
+    // the whole audience, which is a first send wearing the word "resume"
+    expect(canResumeCampaign("CANCELLED", 0)).toBe(false);
+    expect(canResumeCampaign("CANCELLED")).toBe(false);
+    for (const status of ["DRAFT", "SCHEDULED", "SENDING", "SENT"] as const) expect(canResumeCampaign(status, 5)).toBe(false);
   });
 });
 
