@@ -8,7 +8,7 @@ import { roles as builtInRoles, statement, type StoreRole } from "@/server/permi
  */
 
 /** Store resources in the permission matrix, in display order (Better Auth's own statements are derived). */
-export const STAFF_RESOURCES = ["products", "orders", "customers", "discounts", "content", "analytics", "settings", "staff"] as const;
+export const STAFF_RESOURCES = ["products", "orders", "customers", "discounts", "content", "analytics", "settings", "staff", "marketing"] as const;
 export type StaffResource = (typeof STAFF_RESOURCES)[number];
 export type ResourceAction = "read" | "write" | "refund";
 /** Granted actions per store resource. */
@@ -24,6 +24,7 @@ export const RESOURCE_ACTIONS: Record<StaffResource, readonly ResourceAction[]> 
   analytics: statement.analytics,
   settings: statement.settings,
   staff: statement.staff,
+  marketing: statement.marketing,
 };
 
 export const RESOURCE_LABELS: Record<StaffResource, { label: string; description: string }> = {
@@ -35,6 +36,7 @@ export const RESOURCE_LABELS: Record<StaffResource, { label: string; description
   analytics: { label: "Analytics", description: "Reports and dashboards" },
   settings: { label: "Settings", description: "Store settings, payments, shipping, taxes and the activity log" },
   staff: { label: "Staff", description: "Staff accounts, invitations and roles" },
+  marketing: { label: "Marketing", description: "Email campaigns to your subscribers" },
 };
 
 export const ACTION_LABELS: Record<ResourceAction, string> = { read: "View", write: "Manage", refund: "Refund" };
@@ -42,7 +44,7 @@ export const ACTION_LABELS: Record<ResourceAction, string> = { read: "View", wri
 export const BUILT_IN_ROLES: readonly { name: StoreRole; label: string; description: string }[] = [
   { name: "owner", label: "Owner", description: "Full access to the store, its staff and its settings." },
   { name: "admin", label: "Admin", description: "Full access, except making someone an owner." },
-  { name: "staff", label: "Staff", description: "Day-to-day work on products, orders, customers, discounts, content and analytics. No settings or staff access." },
+  { name: "staff", label: "Staff", description: "Day-to-day work on products, orders, customers, discounts, content, analytics and email campaigns. No settings or staff access." },
   { name: "limited", label: "Limited", description: "Can view products, orders and customers." },
 ];
 

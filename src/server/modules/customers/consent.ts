@@ -1,8 +1,9 @@
 import "server-only";
 import type { Prisma } from "@/generated/prisma/client";
+import type { db } from "@/server/db";
 import { UserError } from "@/lib/action";
 import { MARKETING_STATE_LABELS, OPT_IN_LEVEL_LABELS } from "@/lib/customers/format";
-import type { MarketingConsentInput } from "@/lib/customers/schemas";
+import { normalizeEmail, type MarketingConsentInput } from "@/lib/customers/schemas";
 import { emitWebhook } from "@/server/modules/webhooks/emit";
 import { customerPayload } from "@/server/modules/webhooks/payloads";
 import { CustomerFieldError, logCustomerEvent } from "./events";
@@ -27,6 +28,41 @@ import { CustomerFieldError, logCustomerEvent } from "./events";
  */
 
 type Tx = Prisma.TransactionClient;
+type Client = Prisma.TransactionClient | typeof db;
+
+/**
+ * The store's customer with this email address, or null — the one implementation of that question.
+ *
+ * It compares `lower("email")` in raw SQL, which is the expression the partial unique index behind
+ * it is built on (`Customer_storeId_email_lower_key`, 20260918090100_phase6_groundwork), so a lookup
+ * and the constraint can never disagree about which rows are the same address.
+ *
+ * It was written by lifting the query `findOrCreateCustomer` already ran, and both hands that had
+ * spelled it for themselves now call this one: `findOrCreateCustomer` (orders/core.ts), which
+ * re-reads the full row by id afterwards, and `customerIdForEmail` (notifications/suppression.ts),
+ * which keeps its own name for how that file reads and nothing else. A `grep` for
+ * `FROM "Customer"` and `lower("email")` in one file should find this line and — for a different
+ * question, "is there *another* customer with this address" — `customers/mutations.ts`; a third hit
+ * is a copy that will drift, and `tests/unit/customers/email-lookup.test.ts` fails when one appears.
+ *
+ * It is deliberately NOT Prisma's `{ equals, mode: "insensitive" }`. That compiles to
+ * `"email" ILIKE $1` with the *searched* address as the pattern, and `_` and `%` are ordinary,
+ * deliverable characters in a local part — so `j_hn@example.com` matches the store's `john@example.com`
+ * and `findFirst` does not even say which lookalike it picked. It is a pattern match wearing the
+ * clothes of an equality test. Never put it on an authorization decision: the rule
+ * `src/server/auth.ts` and `customers/mutations.ts:57-65` already write down, restated here because
+ * this is the helper people will reach for instead.
+ *
+ * Takes its client first so a caller already inside a transaction passes its own `tx` and reads what
+ * that transaction has written. Returns the id only; a caller that wants the row re-reads it by id,
+ * the way `findOrCreateCustomer` does, so nothing here decides which columns anyone needs.
+ */
+export async function findCustomerIdByEmail(client: Client, storeId: string, email: string | null | undefined): Promise<string | null> {
+  const folded = normalizeEmail(email);
+  if (!folded) return null;
+  const rows = await client.$queryRaw<{ id: string }[]>`SELECT "id" FROM "Customer" WHERE "storeId" = ${storeId} AND lower("email") = ${folded} LIMIT 1`;
+  return rows[0]?.id ?? null;
+}
 
 /**
  * Where a consent change came from, when it was not a staff member on the customer's own screen.

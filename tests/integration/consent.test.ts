@@ -20,6 +20,7 @@ import { db } from "@/server/db";
 import type { ProductInput, VariantInput } from "@/lib/schemas/product";
 import { customerCreateSchema, type CustomerCreateInput } from "@/lib/customers/schemas";
 import { createCustomer, updateCustomer, updateMarketingConsent } from "@/server/modules/customers/mutations";
+import { findCustomerIdByEmail } from "@/server/modules/customers/consent";
 import { updateCustomerProfile } from "@/server/modules/customer-accounts/profile";
 import { placeOrder, type PlaceOrderInput, type PlaceOrderLine } from "@/server/modules/orders/place";
 import { saveProduct } from "@/server/modules/products";
@@ -426,6 +427,35 @@ describe("the email fold", () => {
    * customer already in the store who is not them. Comparing `lower("email")` has no patterns in it
    * at all.
    */
+  /**
+   * `findCustomerIdByEmail` is that fold with a name: one query for the five surfaces that each used
+   * to spell their own lookup. It is added here with no call site yet — the rewiring is its own item
+   * — so this case is the only thing holding it to the contract. The two halves are the whole
+   * contract: `_` is a character (an ILIKE lookup would answer with the store's lookalike), and case
+   * is not (a case-sensitive lookup would miss the customer who is already there).
+   */
+  it("findCustomerIdByEmail folds case and reads _ as a character", async () => {
+    const local = `helper-${randomUUID().slice(0, 8)}`;
+    const stored = `john${local}@example.com`;
+    const { id } = await createCustomer(storeId(), adminForm({ email: stored }), null);
+
+    expect(await findCustomerIdByEmail(db, storeId(), `j_hn${local}@example.com`)).toBeNull();
+    expect(await findCustomerIdByEmail(db, storeId(), `JOHN${local}@Example.COM`)).toBe(id);
+    expect(await findCustomerIdByEmail(db, storeId(), `  ${stored.toUpperCase()}  `)).toBe(id);
+    expect(await findCustomerIdByEmail(db, storeId(), stored)).toBe(id);
+    // a blank address is not a question, and another store's customer is not this store's answer
+    expect(await findCustomerIdByEmail(db, storeId(), "")).toBeNull();
+    expect(await findCustomerIdByEmail(db, randomUUID(), stored)).toBeNull();
+    // and it reads its caller's own transaction, which is why the client comes first
+    const rolledBack = db.$transaction(async (tx) => {
+      const inside = await tx.customer.create({ data: { storeId: storeId(), email: `tx-${local}@example.com` } });
+      expect(await findCustomerIdByEmail(tx, storeId(), `TX-${local}@Example.com`)).toBe(inside.id);
+      throw new Error("rollback");
+    });
+    await expect(rolledBack).rejects.toThrow("rollback");
+    expect(await findCustomerIdByEmail(db, storeId(), `tx-${local}@example.com`)).toBeNull();
+  });
+
   it("treats _ and % in a searched address as characters, not wildcards", async () => {
     const local = `wild-${randomUUID().slice(0, 8)}`;
     const underscored = { stored: `axb${local}@example.com`, searched: `a_b${local}@example.com` };

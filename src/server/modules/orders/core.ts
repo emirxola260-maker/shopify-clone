@@ -4,7 +4,7 @@ import { randomBytes } from "node:crypto";
 import * as z from "zod";
 import type { Customer, Prisma } from "@/generated/prisma/client";
 import { normalizeEmail } from "@/lib/customers/schemas";
-import { applyMarketingConsent } from "@/server/modules/customers/consent";
+import { applyMarketingConsent, findCustomerIdByEmail } from "@/server/modules/customers/consent";
 import { logCustomerEvent } from "@/server/modules/customers/events";
 import { actorEventColumns, type ActorInput } from "@/server/modules/staff/actor";
 import { emitWebhook } from "@/server/modules/webhooks/emit";
@@ -87,11 +87,14 @@ export function formatAddressLines(a: AddressLike | null | undefined): string[] 
 /**
  * The store's customer for this order, by id or by email, created if there is none.
  *
- * The address is folded with normalizeEmail() — the one fold every writer shares — and looked up on
- * `lower("email")`, which is the expression the unique index behind it is built on. It is
- * deliberately not Prisma's `mode: "insensitive"`: that compiles to ILIKE, and an address is
- * allowed to contain `_` and `%`, which ILIKE would read as wildcards and attach the order to
- * somebody else.
+ * The address is folded with normalizeEmail() — the one fold every writer shares — and looked up
+ * through `findCustomerIdByEmail` (`customers/consent.ts`), which compares `lower("email")`, the
+ * expression the unique index behind it is built on. It is deliberately not Prisma's
+ * `mode: "insensitive"`: that compiles to ILIKE, and an address is allowed to contain `_` and `%`,
+ * which ILIKE would read as wildcards and attach the order to somebody else. This function is where
+ * that lookup was first written; it now calls the shared one rather than keeping its own copy, so
+ * the rule has one implementation and the id is re-read into a full row here, where the columns are
+ * known.
  *
  * A customer created here leaves the same trail the admin's new-customer form leaves: the `created`
  * timeline entry and a `customers/create`. Without the second one a receiver that syncs new
@@ -114,8 +117,8 @@ export async function findOrCreateCustomer(
   const email = normalizeEmail(input.email);
   if (!email) return null;
 
-  const match = await tx.$queryRaw<{ id: string }[]>`SELECT "id" FROM "Customer" WHERE "storeId" = ${storeId} AND lower("email") = ${email} LIMIT 1`;
-  const existing = match[0] ? await tx.customer.findUniqueOrThrow({ where: { id: match[0].id } }) : null;
+  const matchId = await findCustomerIdByEmail(tx, storeId, email);
+  const existing = matchId ? await tx.customer.findUniqueOrThrow({ where: { id: matchId } }) : null;
   if (existing) {
     return tx.customer.update({
       where: { id: existing.id },

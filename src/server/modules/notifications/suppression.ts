@@ -2,6 +2,7 @@ import "server-only";
 import type { EmailSuppressionReason, NotificationKind } from "@/generated/prisma/client";
 import { db } from "@/server/db";
 import { normalizeEmail } from "@/lib/customers/schemas";
+import { findCustomerIdByEmail } from "@/server/modules/customers/consent";
 import { actorEventColumns, actorLabel, type NamedActorInput } from "@/server/modules/staff/actor";
 import type { NotificationControl } from "./catalog";
 
@@ -183,13 +184,16 @@ export async function removeCustomerEmailSuppression(storeId: string, customerId
   return removeEmailSuppression(storeId, customer.email, actor);
 }
 
-/** The customer in this store whose address is this one, folded on both sides (see rule 2 above). */
+/**
+ * The customer in this store whose address is this one, folded on both sides (see rule 2 above).
+ *
+ * The query itself lives in `findCustomerIdByEmail` (`customers/consent.ts`) and this is the name
+ * this file reads best under. It used to be a second copy of that query, word for word, which is
+ * one copy too many: rule 2 is only worth writing down once, and two spellings of one lookup are
+ * two places for a later hand to reintroduce `mode: "insensitive"` in.
+ */
 export async function customerIdForEmail(storeId: string, email: string | null | undefined): Promise<string | null> {
-  const folded = normalizeEmail(email);
-  if (!folded) return null;
-  const rows = await db.$queryRaw<{ id: string }[]>`
-    SELECT "id" FROM "Customer" WHERE "storeId" = ${storeId} AND lower("email") = ${folded} LIMIT 1`;
-  return rows[0]?.id ?? null;
+  return findCustomerIdByEmail(db, storeId, email);
 }
 
 /** P2002: one of the two unique indexes on (storeId, email) already holds this address. */

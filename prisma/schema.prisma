@@ -1406,6 +1406,11 @@ model Dispute {
   reason                String
   status                String
   evidenceDueBy         DateTime?
+  /// When the bank opened the dispute (Stripe's `created`), as opposed to `createdAt` below, which is
+  /// when this app first heard of it. Nullable because rows written before this column existed have no
+  /// answer, and because a payload that omits `created` must not erase one we already have. Deliberately
+  /// NOT the sort key: @@index([storeId, createdAt]) still orders the merchant's own record.
+  stripeCreatedAt       DateTime?
   createdAt             DateTime  @default(now())
   updatedAt             DateTime  @updatedAt
 
