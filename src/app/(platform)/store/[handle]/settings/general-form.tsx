@@ -18,7 +18,18 @@ type General = {
 
 const TIMEZONES = typeof Intl.supportedValuesOf === "function" ? Intl.supportedValuesOf("timeZone") : ["UTC"];
 
-export function GeneralForm({ handle, currency, initial }: { handle: string; currency: string; initial: General }) {
+export function GeneralForm({
+  handle,
+  currency,
+  initial,
+  metafields,
+}: {
+  handle: string;
+  currency: string;
+  initial: General;
+  /** The shop's own custom data card, rendered on the server; it saves itself, not through the save bar below. */
+  metafields?: React.ReactNode;
+}) {
   const router = useRouter();
   const [form, setForm] = useState(initial);
   const [baseline, setBaseline] = useState(JSON.stringify(initial));
@@ -61,6 +72,7 @@ export function GeneralForm({ handle, currency, initial }: { handle: string; cur
               </Field>
             </div>
           </Card>
+          {metafields}
           <Card title="Billing address">
             <div className="grid gap-4 sm:grid-cols-2">
               <Field label="Address" htmlFor="address1" className="sm:col-span-2">

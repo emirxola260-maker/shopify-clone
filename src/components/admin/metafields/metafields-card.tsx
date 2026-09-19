@@ -103,7 +103,8 @@ export function MetafieldsCard({
           <Link href={settingsHref} className="text-[var(--p-link)] hover:underline">
             Add a definition
           </Link>{" "}
-          to give every one of these the same extra field.
+          {/* the shop is the one owner type there is exactly one of, so it is not "every one of these" */}
+          {ownerType === "SHOP" ? "to keep your own fields on the store itself." : "to give every one of these the same extra field."}
         </p>
       </Card>
     );

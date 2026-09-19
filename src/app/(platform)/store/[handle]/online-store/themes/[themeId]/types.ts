@@ -20,6 +20,7 @@ export const TEMPLATE_LABELS: Record<TemplateKind, string> = {
   ARTICLE: "Blog post",
   CART: "Cart",
   SEARCH: "Search results",
+  CUSTOMERS_ACCOUNT: "Account",
   PASSWORD: "Password",
   NOT_FOUND: "404 page",
 };

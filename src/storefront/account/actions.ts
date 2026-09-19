@@ -19,6 +19,9 @@ import {
   updateCustomerProfile,
   type LoginOutcome,
 } from "@/server/modules/customer-accounts";
+// straight from the session module, the way src/storefront/review-actions.ts reaches into it: this
+// one is for the login action alone and is deliberately not part of the module's public surface
+import { adoptCartOnLogin } from "@/server/modules/customer-accounts/session";
 
 /*
  * Customer account actions. The store always comes from the request host (the customer's session
@@ -65,11 +68,19 @@ function parseAddress(input: unknown) {
   return normalized.ok ? normalized : { ok: false as const, error: "Please fix the highlighted fields.", fieldErrors: normalized.fieldErrors };
 }
 
-/** After a successful code sign-in: link this store's customer to the session and record the login. */
+/**
+ * After a successful code sign-in: link this store's customer to the session, record the login, and
+ * bring their cart with them.
+ *
+ * The cart step goes here rather than inside `recordCustomerLogin` because that is also reached from
+ * a page render, and a render may neither move stock nor cancel a payment. It runs only once the
+ * login is good, before the `refresh()`, so the page that re-renders already shows the merged cart.
+ */
 export async function completeCustomerLogin(): Promise<ActionResult<void>> {
   const store = await storeForRequestHost();
   if (!store) return fail(NOT_HERE);
   const outcome = await recordCustomerLogin(store.id);
+  if (outcome.ok) await adoptCartOnLogin(store.id, outcome.customer);
   refresh();
   return outcome.ok ? ok(undefined) : fail(LOGIN_FAILURES[outcome.reason]);
 }

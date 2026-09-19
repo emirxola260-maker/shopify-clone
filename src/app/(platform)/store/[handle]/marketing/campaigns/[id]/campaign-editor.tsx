@@ -81,7 +81,7 @@ export function CampaignEditor({
   segments: SegmentChoice[];
   canWrite: boolean;
   storeLocked: boolean;
-  /** the store has a live market that prices differently from the base prices this block prints */
+  /** the store has a live market that prices differently, so the block's price depends on who is reading */
   repricingMarket: boolean;
   timeZone: string;
   status: "DRAFT" | "SCHEDULED";
@@ -378,7 +378,9 @@ export function CampaignEditor({
                 )}
                 {form.block !== "NONE" && repricingMarket && (
                   <p className="text-xs text-[var(--p-text-subdued)]">
-                    Prices here are your base prices. One email goes to everybody, so a subscriber in a market that prices differently sees another number when they follow the link.
+                    Each subscriber is quoted the price for the market their saved address is in. A subscriber with no address on file sees your base prices, and every email prints your store
+                    currency — a market that only changes the currency shown changes nothing here. The page they land on is priced for wherever they are browsing from, which need not be the
+                    address on file.
                   </p>
                 )}
                 {(errors.productId?.[0] || errors.collectionId?.[0] || errors.block?.[0]) && (

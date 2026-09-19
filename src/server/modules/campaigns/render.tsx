@@ -7,6 +7,7 @@ import { UserError } from "@/lib/action";
 import { sanitizeRichText } from "@/server/sanitize";
 import { money } from "@/emails/components";
 import { CampaignEmail, type CampaignBlockView } from "@/emails/templates";
+import { marketPrice, pickMarket, type RoutableMarket } from "@/lib/commerce/markets";
 import { cardInclude, toCard, visible } from "@/server/storefront/queries";
 import { TEST_SENDS_PER_MINUTE, TEST_SUBJECT_PREFIX } from "@/server/modules/notifications/catalog";
 import { cleanSubject, interpolate, type PlaceholderValues } from "@/server/modules/notifications/placeholders";
@@ -26,6 +27,18 @@ import { signUnsubscribeToken } from "./unsubscribe";
  * which throws outside a Next request, and a campaign batch runs in a job — so the featured product
  * is read with a plain query built from that file's exported `visible` filter and `toCard`, which
  * keeps one definition of "a published product" rather than two.
+ *
+ * The second asymmetry, added in Phase 7: the featured block is **read** once per batch and
+ * **priced** once per recipient. The product is the same for everybody, but the money on it is not —
+ * a subscriber whose saved address is in a market that adjusts prices is quoted that market's price,
+ * through the same `pickMarket` + `marketPrice` pair the storefront prices its cards with. Hence
+ * `campaignBlockView` returning raw minor units (`CampaignBlockSource`) and `buildCampaignEmail`
+ * doing the formatting.
+ *
+ * It quotes the market the recipient *belongs to*, which is not a promise about the page they open:
+ * the storefront routes by the country cookie, then the edge's IP header, then the store's own
+ * country (`countryFor`, src/server/modules/markets/index.ts) and never by a saved address. A
+ * subscriber reading the email somewhere else sees a page priced for where they are.
  */
 
 export type CampaignStore = {
@@ -52,7 +65,18 @@ export type CampaignContent = {
   collectionId: string | null;
 };
 
-export type CampaignRecipient = { customerId: string; email: string; firstName?: string | null };
+export type CampaignRecipient = {
+  customerId: string;
+  email: string;
+  firstName?: string | null;
+  /**
+   * The country on their saved default address, and the only signal this path has. Null — no address,
+   * or an address with no country on it — means base prices, which is also what a preview gets.
+   * Deliberately not the IP country: a campaign is queued minutes or hours before it is sent, and a
+   * price quoted in an email should not depend on where the recipient happened to be when it went out.
+   */
+  countryCode?: string | null;
+};
 
 /** The store as the mailer needs it, with its postal address when the merchant has filled one in. */
 export async function campaignStore(storeId: string): Promise<CampaignStore> {
@@ -98,6 +122,20 @@ export function campaignFrom(storeName: string) {
 
 const COLLECTION_PRODUCTS = 3;
 
+/** One card of a featured block before any market has touched it: money in the store's minor units. */
+type BlockCard = { title: string; url: string; imageUrl: string | null; price: number; compareAtPrice: number | null };
+
+/**
+ * The featured block as a batch reads it — once, for every recipient — with its prices still raw.
+ *
+ * The formatted twin is `CampaignBlockView` in src/emails/templates.tsx, which the template takes and
+ * which carries strings; `buildCampaignEmail` produces one of those per recipient, because the number
+ * inside the string now depends on which market the reader's country resolves to.
+ */
+export type CampaignBlockSource =
+  | { kind: "PRODUCT"; product: BlockCard }
+  | { kind: "COLLECTION"; title: string; url: string; products: BlockCard[] };
+
 /**
  * The product or collection under the body, or null.
  *
@@ -106,9 +144,8 @@ const COLLECTION_PRODUCTS = 3;
  * as a body without a block); and it was unpublished, which the send path refuses up front but a
  * batch already under way must not crash on.
  */
-export async function campaignBlockView(store: CampaignStore, campaign: CampaignContent): Promise<CampaignBlockView | null> {
+export async function campaignBlockView(store: CampaignStore, campaign: CampaignContent): Promise<CampaignBlockSource | null> {
   const base = store.url.replace(/\/$/, "");
-  const m = (amount: number) => money(amount, store.currencyCode);
 
   if (campaign.block === "PRODUCT" && campaign.productId) {
     const row = await db.product.findFirst({ where: { id: campaign.productId, storeId: store.id, ...visible }, include: cardInclude });
@@ -120,8 +157,8 @@ export async function campaignBlockView(store: CampaignStore, campaign: Campaign
         title: card.title,
         url: `${base}/products/${card.handle}`,
         imageUrl: card.image?.url ?? null,
-        price: m(card.price),
-        compareAtPrice: card.compareAtPrice ? m(card.compareAtPrice) : null,
+        price: card.price,
+        compareAtPrice: card.compareAtPrice,
       },
     };
   }
@@ -146,8 +183,8 @@ export async function campaignBlockView(store: CampaignStore, campaign: Campaign
         title: card.title,
         url: `${base}/products/${card.handle}`,
         imageUrl: card.image?.url ?? null,
-        price: m(card.price),
-        compareAtPrice: card.compareAtPrice ? m(card.compareAtPrice) : null,
+        price: card.price,
+        compareAtPrice: card.compareAtPrice,
       })),
     };
   }
@@ -166,11 +203,47 @@ const placeholderValues = (store: CampaignStore, recipient: { email: string; fir
 export type BuiltCampaignEmail = { subject: string; element: React.ReactElement; unsubscribeUrl: string };
 
 /**
- * The email this recipient gets: their placeholders filled in, the block as it is right now, and
- * their own unsubscribe link — one signed token per (campaign, customer), so following it names
- * exactly who to unsubscribe without a login and without a customer id from the browser.
+ * The featured block with this recipient's money in it.
+ *
+ * Only the market's **price adjustment** is applied. A market's display currency and rate are not:
+ * the email prints `store.currencyCode` for everybody, because presentment is a storefront decision
+ * the reader can see change under them, while an emailed number is frozen the moment it is sent and
+ * an unfamiliar currency in an inbox is worse than a familiar one. So a market that merely
+ * re-denominates changes nothing here, and a market that adjusts prices changes everything.
+ *
+ * A null country — no saved address, or an address with no country — resolves to the primary market,
+ * which is pinned to a zero adjustment, so it comes out at the base price without a special case.
  */
-export function buildCampaignEmail(store: CampaignStore, campaign: CampaignContent, recipient: CampaignRecipient, block: CampaignBlockView | null): BuiltCampaignEmail {
+function priceBlock(store: CampaignStore, block: CampaignBlockSource | null, markets: RoutableMarket[], countryCode: string | null | undefined): CampaignBlockView | null {
+  if (!block) return null;
+  const bps = pickMarket(markets, countryCode)?.priceAdjustmentBps ?? 0;
+  const card = (c: BlockCard) => ({
+    title: c.title,
+    url: c.url,
+    imageUrl: c.imageUrl,
+    price: money(marketPrice(c.price, bps), store.currencyCode),
+    compareAtPrice: c.compareAtPrice == null ? null : money(marketPrice(c.compareAtPrice, bps), store.currencyCode),
+  });
+  return block.kind === "PRODUCT" ? { kind: "PRODUCT", product: card(block.product) } : { ...block, products: block.products.map(card) };
+}
+
+/**
+ * The email this recipient gets: their placeholders filled in, the block as it is right now priced
+ * for the market their address is in, and their own unsubscribe link — one signed token per
+ * (campaign, customer), so following it names exactly who to unsubscribe without a login and without
+ * a customer id from the browser.
+ *
+ * Synchronous, and staying that way: `markets` is passed in because the caller holds a whole batch of
+ * recipients and one read of the store's markets serves all of them. A renderer that awaited its own
+ * rows would do that read per email.
+ */
+export function buildCampaignEmail(
+  store: CampaignStore,
+  campaign: CampaignContent,
+  recipient: CampaignRecipient,
+  block: CampaignBlockSource | null,
+  markets: RoutableMarket[],
+): BuiltCampaignEmail {
   const vars = placeholderValues(store, recipient);
   const unsubscribeUrl = storefrontUrl(store.handle, `/unsubscribe/${signUnsubscribeToken({ storeId: store.id, customerId: recipient.customerId, campaignId: campaign.id })}`);
   const subject = cleanSubject(interpolate(campaign.subject, vars)) || campaign.title;
@@ -183,7 +256,7 @@ export function buildCampaignEmail(store: CampaignStore, campaign: CampaignConte
         storeUrl={store.url}
         preheader={cleanSubject(interpolate(campaign.preheader ?? "", vars)) || subject}
         bodyHtml={interpolateHtml(campaign.bodyHtml, vars)}
-        block={block}
+        block={priceBlock(store, block, markets, recipient.countryCode)}
         unsubscribeUrl={unsubscribeUrl}
         postalAddress={store.postalAddress}
       />
@@ -197,8 +270,13 @@ export function buildCampaignEmail(store: CampaignStore, campaign: CampaignConte
  * The made-up recipient the editor previews with. The same person the notification editor's samples
  * use, so a merchant who has seen one preview recognises the other; her customer id is not a real
  * one, so the unsubscribe link in a preview verifies and then finds nobody (a 404, not a write).
+ *
+ * She lives nowhere in particular — `countryCode: null` — so a preview and a test send show the
+ * store's own base prices however many markets the store has. That is the right answer for a screen
+ * a merchant is proofreading: it is *their* catalogue price they are checking, and the editor says
+ * in words what each subscriber will see instead. Both callers therefore pass no markets at all.
  */
-const SAMPLE_RECIPIENT = { customerId: "sample-customer", email: "ada@example.com", firstName: "Ada" };
+const SAMPLE_RECIPIENT: CampaignRecipient = { customerId: "sample-customer", email: "ada@example.com", firstName: "Ada", countryCode: null };
 
 export type CampaignPreview = { subject: string; html: string; to: string };
 
@@ -218,7 +296,7 @@ export async function renderCampaignPreview(storeId: string, draft: CampaignCont
   const campaign = asStored(draft);
   const store = await campaignStore(storeId);
   const block = await campaignBlockView(store, campaign);
-  const { subject, element } = buildCampaignEmail(store, campaign, SAMPLE_RECIPIENT, block);
+  const { subject, element } = buildCampaignEmail(store, campaign, SAMPLE_RECIPIENT, block, []);
   return { subject, html: await render(element), to: SAMPLE_RECIPIENT.email };
 }
 
@@ -238,7 +316,7 @@ export async function sendCampaignTest(storeId: string, campaignId: string, draf
   const campaign = asStored(draft);
   const store = await campaignStore(storeId);
   const block = await campaignBlockView(store, campaign);
-  const { subject, element, unsubscribeUrl } = buildCampaignEmail(store, campaign, { ...SAMPLE_RECIPIENT, email: to }, block);
+  const { subject, element, unsubscribeUrl } = buildCampaignEmail(store, campaign, { ...SAMPLE_RECIPIENT, email: to }, block, []);
   const testSubject = `${TEST_SUBJECT_PREFIX}${subject}`;
 
   const delivery = await db.campaignDelivery.create({ data: { storeId, campaignId, customerId: null, recipient: to, test: true, status: "PENDING" }, select: { id: true } });

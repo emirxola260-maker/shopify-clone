@@ -30,7 +30,10 @@ export default suspended(async function CustomDataPage({ params }: PageProps<"/s
                     <span className="block text-[13px] font-medium">{owner.label}</span>
                     <span className="block text-xs text-[var(--p-text-subdued)]">
                       {count === 0 ? "No definitions yet" : `${count} definition${count === 1 ? "" : "s"}`}
-                      {owner.available ? "" : " · no admin pages for this resource yet"}
+                      {/* `available` means there is a page that renders the card — a variant has an
+                          admin screen (the product form's variant dialog) and still nowhere to fill
+                          these in, so the sentence is about the fields, not about the resource */}
+                      {owner.available ? "" : " · no place to fill these in yet"}
                     </span>
                   </span>
                 </span>

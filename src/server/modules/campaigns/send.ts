@@ -7,6 +7,7 @@ import { enqueue, type JobRow } from "@/server/jobs";
 import { claimAndEnqueue } from "@/server/jobs/scan";
 import { UserError } from "@/lib/action";
 import { emailSuppression, suppressionReasonText } from "@/server/modules/notifications/suppression";
+import { routableMarkets } from "@/server/modules/markets";
 import { nextAudienceBatch } from "./audience";
 import { assertSendable } from "./sendable";
 import { buildCampaignEmail, campaignFrom, campaignStore, campaignBlockView, type CampaignStore } from "./render";
@@ -178,6 +179,24 @@ async function materialize(store: CampaignStore, campaign: CampaignRow): Promise
 
 // ───────────── sending ─────────────
 
+/**
+ * The country each recipient in this batch is priced in: their saved default address's, or null.
+ *
+ * Once per batch rather than once per email, and that is the whole reason this is a function of its
+ * own. Hanging `defaultAddress: { select: { countryCode: true } }` off the per-recipient customer
+ * read would have looked free — it rides on a query the loop already does — but Prisma loads a
+ * relation as a **second** SELECT (no join strategy is enabled on this client), so it would be one
+ * extra round trip per recipient on the one loop in the app that is deliberately one-by-one. Here it
+ * is two queries for the whole batch, and the address a customer saves does not change in the
+ * seconds between this read and their email.
+ */
+async function recipientCountries(storeId: string, pending: { customerId: string | null }[]) {
+  const ids = [...new Set(pending.map((d) => d.customerId).filter((id): id is string => Boolean(id)))];
+  if (!ids.length) return new Map<string, string | null>();
+  const rows = await db.customer.findMany({ where: { storeId, id: { in: ids } }, select: { id: true, defaultAddress: { select: { countryCode: true } } } });
+  return new Map(rows.map((r) => [r.id, r.defaultAddress?.countryCode ?? null]));
+}
+
 /** True when the run stopped because the campaign is no longer SENDING (cancelled mid-batch). */
 async function sendPending(store: CampaignStore, campaign: CampaignRow, deadline: number): Promise<boolean> {
   const pending = await db.campaignDelivery.findMany({
@@ -191,6 +210,12 @@ async function sendPending(store: CampaignStore, campaign: CampaignRow, deadline
   // read once per batch, not once per recipient: a product unpublished mid-batch simply stops
   // appearing in the next batch's emails
   const block = await campaignBlockView(store, campaign);
+  // and the markets that price it, also once per batch. The block is the same product for everybody;
+  // the money on it is not, because each recipient's saved country resolves to its own market — so
+  // these rows are read here and the pricing itself happens per email, inside buildCampaignEmail.
+  // A campaign featuring nothing has no price to adjust and pays for none of this.
+  const markets = block ? await routableMarkets(db, store.id) : [];
+  const countries = block ? await recipientCountries(store.id, pending) : new Map<string, string | null>();
 
   for (const delivery of pending) {
     // out of time rather than out of work: the rest is still PENDING and the caller re-arms the job
@@ -230,7 +255,13 @@ async function sendPending(store: CampaignStore, campaign: CampaignRow, deadline
     const claimed = await settle(delivery.id, { status: "SENT", sentAt: new Date(), recipient: customer.email, error: null });
     if (!claimed.count) continue;
 
-    const built = buildCampaignEmail(store, campaign, { customerId: customer.id, email: customer.email, firstName: customer.firstName }, block);
+    const built = buildCampaignEmail(
+      store,
+      campaign,
+      { customerId: customer.id, email: customer.email, firstName: customer.firstName, countryCode: countries.get(customer.id) ?? null },
+      block,
+      markets,
+    );
     try {
       const [html, text] = await Promise.all([render(built.element), render(built.element, { plainText: true })]);
       const sent = await sendEmail({

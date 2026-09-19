@@ -43,6 +43,7 @@ export type TemplateKind =
   | "ARTICLE"
   | "CART"
   | "SEARCH"
+  | "CUSTOMERS_ACCOUNT"
   | "PASSWORD"
   | "NOT_FOUND";
 

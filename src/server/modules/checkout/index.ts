@@ -18,6 +18,7 @@ export {
   setContact,
   setDeliveryMode,
   setShippingAddress,
+  settleCartPayment,
   startCheckout,
   syncCheckoutCustomer,
 } from "./service";

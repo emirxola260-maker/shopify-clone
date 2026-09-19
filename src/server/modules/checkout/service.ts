@@ -390,28 +390,50 @@ async function retireIntent(id: string) {
  * holds released; checkout asks for a new intent at the new price. The intent id and last snapshot stay
  * on the cart, so a payment that was already going through still becomes an order when its webhook
  * arrives — and consumes both holds.
+ *
+ * The return value is that last sentence, as a boolean: **true** when this cart is now free of any
+ * payment that could still become an order, **false** when a payment moved past cancelling
+ * (`processing`, `succeeded`, `requires_capture`) and its reservation and gift card hold are
+ * therefore still owed to the order the webhook will place. Every caller that only re-prices ignores
+ * it; a caller that is about to take the cart's stock or money away must not (see `settleCartPayment`).
  */
-async function retireOpenPayment(storeId: string, cartId: string) {
-  if (!stripeConfigured()) return;
+async function retireOpenPayment(storeId: string, cartId: string): Promise<boolean> {
+  if (!stripeConfigured()) return true;
   const cart = await db.cart.findFirst({ where: { id: cartId, storeId, status: "ACTIVE" }, select: { stripePaymentIntentId: true } });
-  if (!cart?.stripePaymentIntentId) return;
+  if (!cart?.stripePaymentIntentId) return true;
   const pi = await getStripe().paymentIntents.retrieve(cart.stripePaymentIntentId);
-  if (!OPEN_PI_STATUSES.has(pi.status)) return;
+  // an intent already cancelled released its holds when it was cancelled; one that moved on has not
+  if (!OPEN_PI_STATUSES.has(pi.status)) return !MOVED_ON.has(pi.status);
   try {
     await retireIntent(pi.id);
   } catch (e) {
-    if (e instanceof UserError) return; // it went through after all: its order will consume the holds
+    if (e instanceof UserError) return false; // it went through after all: its order will consume the holds
     throw e;
   }
   await db.$transaction(async (tx) => {
     await releaseCartReservations(tx, storeId, cartId);
     await releaseCartGiftCardHolds(tx, storeId, cartId);
   }, TX_OPTIONS);
+  return true;
 }
 
 /** Called by the cart module after a line is added, changed or removed. */
 export async function onCartChanged(storeId: string, cartId: string) {
   await retireOpenPayment(storeId, cartId);
+}
+
+/**
+ * Settle a cart's open card payment on behalf of something that is about to take the cart's stock
+ * and gift card money away — today the login-time cart merge, which releases the losing cart's
+ * `InventoryReservation` and `GiftCardHold` rows.
+ *
+ * `false` means: don't. The payment moved past cancelling, the holds belong to the order its webhook
+ * is about to place, and the cart has to be left exactly as it is — ACTIVE, with its intent id and
+ * both holds. Re-reading `stripePaymentIntentId` is not a substitute: `retireIntent` cancels at
+ * Stripe and never clears the column.
+ */
+export async function settleCartPayment(storeId: string, cartId: string): Promise<boolean> {
+  return retireOpenPayment(storeId, cartId);
 }
 
 // ───────────────────────── manual payment ─────────────────────────

@@ -43,6 +43,11 @@ export type DraftEditorProps = {
   initial: DraftEditorState;
   taxContext: DraftTaxContext;
   defaultCountry: string;
+  /**
+   * The draft's custom data card, rendered on the server. Optional and omitted on the "Create
+   * order" page: a draft that has never been saved has no id to hang metafield values on.
+   */
+  metafields?: React.ReactNode;
 };
 
 type OpenDialog =
@@ -558,6 +563,7 @@ export function DraftEditor(props: DraftEditorProps) {
                 <TagInput value={form.tags} onChange={(tags) => set("tags", tags)} ariaLabel="Tags" />
               )}
             </Card>
+            {props.metafields}
           </div>
         </div>
       </AdminPage>

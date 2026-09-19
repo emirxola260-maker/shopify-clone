@@ -10,6 +10,7 @@ import { findCustomerIdByEmail } from "@/server/modules/customers/consent";
 import { kickJobs } from "@/server/jobs/kick";
 import { enqueueEmailOnce } from "@/server/modules/notifications/enqueue";
 import { syncCheckoutCustomer } from "@/server/modules/checkout";
+import { mergeCartsForCustomer } from "@/server/modules/cart";
 
 /**
  * Customer sessions for storefront accounts.
@@ -170,6 +171,49 @@ async function unlinkCartOnLogout() {
   const cartId = (await cookies()).get(cartCookieName(store.id))?.value;
   if (!cartId) return;
   await syncCheckoutCustomer(store.id, cartId, null);
+}
+
+/**
+ * Logging in brings the customer's cart with them.
+ *
+ * Two things, in this order. The cart this browser is holding takes in the lines of the most recent
+ * other cart of theirs (`mergeCartsForCustomer`), so a cart started on a phone is here on the
+ * laptop; then that cart is linked to the customer. `syncCheckoutCustomer` is the only thing that
+ * writes `Cart.customerId`, and until now the checkout page was the only caller that linked one —
+ * so linking at login is what lets a *later* login, in a third browser, find this cart at all.
+ *
+ * What this is not: a customer-keyed cart. Clearing the cookie still loses the cart, because there
+ * is nothing left to merge *into* — the merge never adopts the other cart wholesale, it only folds
+ * lines into the one in front of the shopper.
+ *
+ * Never throws. By the time this runs the person is signed in — the Better Auth session exists and
+ * `recordCustomerLogin` has said so — and telling them the login failed would send them back to a
+ * code that has already been spent. A cart that did not follow them is a cart they re-add to; the
+ * checkout page links it either way.
+ *
+ * It is called from the login Server Action and from nowhere else, deliberately: it moves stock and
+ * money (the losing cart's reservations and gift card holds go back), which is exactly what the
+ * comment on `endCustomerSession` says a page render may never do. `recordCustomerLogin` is reached
+ * from renders through `resolveCustomer`, so this must not live there.
+ *
+ * It answers what the merge did — null when there was no cookie cart, nothing to fold, or the fold
+ * failed. The login action ignores it; it is what lets a test see that logging in actually merged
+ * something rather than that the function returned quietly.
+ */
+export async function adoptCartOnLogin(storeId: string, customer: { id: string; email: string | null }) {
+  let cartId: string | null = null;
+  try {
+    cartId = (await cookies()).get(cartCookieName(storeId))?.value ?? null;
+    if (!cartId) return null;
+    const merged = await mergeCartsForCustomer(storeId, cartId, customer.id);
+    await syncCheckoutCustomer(storeId, cartId, { id: customer.id, email: customer.email });
+    return merged;
+  } catch (e) {
+    // the swallow is the point (see above); the ids are what makes it findable afterwards, and the
+    // merge itself logs which cart it stopped on
+    console.error("[customer-accounts] could not bring the customer's cart across", { storeId, cartId, customerId: customer.id }, e);
+    return null;
+  }
 }
 
 /**

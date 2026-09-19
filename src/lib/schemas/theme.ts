@@ -30,7 +30,7 @@ export const templateDataSchema = z.object({
   order: z.array(idField).max(30),
 });
 
-export const TEMPLATE_KINDS = ["INDEX", "PRODUCT", "COLLECTION", "LIST_COLLECTIONS", "PAGE", "BLOG", "ARTICLE", "CART", "SEARCH", "PASSWORD", "NOT_FOUND"] as const;
+export const TEMPLATE_KINDS = ["INDEX", "PRODUCT", "COLLECTION", "LIST_COLLECTIONS", "PAGE", "BLOG", "ARTICLE", "CART", "SEARCH", "CUSTOMERS_ACCOUNT", "PASSWORD", "NOT_FOUND"] as const;
 export const templateKindSchema = z.enum(TEMPLATE_KINDS);
 
 /** What the editor is editing: one of the theme's templates, or the header/footer group. */

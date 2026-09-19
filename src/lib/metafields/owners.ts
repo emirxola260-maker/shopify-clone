@@ -32,14 +32,21 @@ export type OwnerInfo = {
   singular: string;
   slug: string;
   resource: OwnerResource;
-  /** The app has admin pages for this owner, so its definitions are useful (linked from Custom data). */
+  /**
+   * There is an admin page that renders the metafields card for this owner, so a definition here
+   * can actually be filled in (the row links to its definitions from Custom data). `false` shows
+   * the "Coming later" badge instead and closes the definitions page.
+   * `tests/unit/metafield-owner-pages.test.ts` holds the flag to that meaning, page by page.
+   */
   available: boolean;
 };
 
 /** Owner types listed under Settings › Custom data, in display order. */
 export const OWNERS: OwnerInfo[] = [
   { type: "PRODUCT", label: "Products", singular: "product", slug: "products", resource: "products", available: true },
-  { type: "PRODUCTVARIANT", label: "Variants", singular: "variant", slug: "variants", resource: "products", available: true },
+  // a variant is a row in the product form's variant dialog, and a new row has no id until the
+  // product is saved, so its card would need save semantics that fight the form's own save bar
+  { type: "PRODUCTVARIANT", label: "Variants", singular: "variant", slug: "variants", resource: "products", available: false },
   { type: "COLLECTION", label: "Collections", singular: "collection", slug: "collections", resource: "products", available: true },
   { type: "CUSTOMER", label: "Customers", singular: "customer", slug: "customers", resource: "customers", available: true },
   { type: "ORDER", label: "Orders", singular: "order", slug: "orders", resource: "orders", available: true },

@@ -1039,14 +1039,16 @@ describe("the unsubscribe link", () => {
 // ───────────── the featured block ─────────────
 
 describe("the featured product or collection", () => {
-  it("builds the product card a job can read, with its price and its storefront link", async () => {
+  it("builds the product card a job can read, with its price in minor units and its storefront link", async () => {
     const mine = await createTestStore("Blocks");
     try {
       const product = await saveProduct(mine.store.id, null, productInput({ title: "Harbour Mug", handle: "harbour-mug" }), null);
       const { id } = await createCampaign(mine.store.id, draft({ title: "Featured", block: "PRODUCT", productId: product.id }), null);
       const campaign = await getCampaign(mine.store.id, id);
       const block = await campaignBlockView(await campaignStore(mine.store.id), campaign!);
-      expect(block).toMatchObject({ kind: "PRODUCT", product: { title: "Harbour Mug", price: "$18.00" } });
+      // raw, not formatted: the block is read once per batch and the money on it is applied per
+      // recipient, so the string a reader sees is made later, in buildCampaignEmail
+      expect(block).toMatchObject({ kind: "PRODUCT", product: { title: "Harbour Mug", price: 1800 } });
       expect(block && "product" in block && block.product.url).toContain("/products/harbour-mug");
 
       // an unpublished product leaves a body with no block rather than a broken one
@@ -1069,11 +1071,145 @@ describe("the featured product or collection", () => {
       const block = await campaignBlockView(await campaignStore(mine.store.id), campaign!);
       expect(block).toMatchObject({ kind: "COLLECTION", title: "Spring picks" });
       expect(block && "products" in block && block.products.map((p) => p.title)).toEqual(["Camp Mug"]);
-      expect(block && "products" in block && block.products[0].price).toBe("$18.00");
+      expect(block && "products" in block && block.products[0].price).toBe(1800);
 
       // and an unpublished collection is no block at all
       await db.collection.update({ where: { id: collection.id }, data: { publishedAt: null } });
       expect(await campaignBlockView(await campaignStore(mine.store.id), campaign!)).toBeNull();
+    } finally {
+      await mine.cleanup();
+    }
+  });
+});
+
+// ───────────── the block's price, per recipient ─────────────
+
+/**
+ * One email, two prices.
+ *
+ * The block is still read once per batch — it is the same product for everybody — but the money on
+ * it is now applied per recipient, from the country on their saved default address, through the
+ * `pickMarket` + `marketPrice` pair the storefront the link lands on already uses. So the number in
+ * the email and the number on the page agree for a subscriber who has told the store where they are.
+ *
+ * Two deliberate silences are asserted as much as the adjustment: a recipient with no saved address
+ * has no country and keeps the base price, and so does a country no market claims. Only the price
+ * adjustment travels — the email still prints the store's own currency either way.
+ */
+describe("pricing the featured block for each recipient", () => {
+  /** An ACTIVE market that claims one country and prices it differently. */
+  const makeMarket = (marketStoreId: string, countryCode: string, priceAdjustmentBps: number) =>
+    db.market.create({
+      data: {
+        storeId: marketStoreId,
+        name: `${countryCode} market`,
+        handle: `m-${countryCode.toLowerCase()}-${seq++}`,
+        status: "ACTIVE",
+        priceAdjustmentBps,
+        regions: { create: { storeId: marketStoreId, countryCode } },
+      },
+      select: { id: true },
+    });
+
+  /** The saved address the send path reads a recipient's country from. */
+  async function giveDefaultAddress(addressStoreId: string, customerId: string, countryCode: string) {
+    const address = await db.customerAddress.create({
+      data: { storeId: addressStoreId, customerId, address1: "1 Market Row", city: "Somewhere", countryCode },
+      select: { id: true },
+    });
+    await db.customer.update({ where: { id: customerId }, data: { defaultAddressId: address.id } });
+  }
+
+  const htmlFor = (mail: { to: string[]; html: string }[], email: string) => mail.find((m) => m.to.includes(email))?.html ?? "";
+
+  it("charges a subscriber in a repricing market that market's price, and one with no address the base price", async () => {
+    const mine = await createTestStore("Market pricing");
+    try {
+      const context = { id: mine.store.id, currencyCode: mine.store.currencyCode, ianaTimezone: mine.store.ianaTimezone };
+      const product = await saveProduct(mine.store.id, null, productInput({ title: "Harbour Mug", handle: "harbour-mug" }), null);
+      await makeMarket(mine.store.id, "DE", 2000);
+
+      const abroad = await makeCustomer({ storeId: mine.store.id });
+      await giveDefaultAddress(mine.store.id, abroad.id, "DE");
+      const unaddressed = await makeCustomer({ storeId: mine.store.id });
+
+      const subject = `Market priced ${seq++}`;
+      const { id } = await createCampaign(mine.store.id, draft({ title: "Priced", subject, block: "PRODUCT", productId: product.id }), null);
+      const since = Date.now() - 1;
+      await sendCampaignNow(context, id, null);
+      await runCampaignBatch(jobFor(mine.store.id, id));
+
+      const mail = mailSince(since).filter((m) => m.subject === subject);
+      expect(mail).toHaveLength(2);
+      // $18.00 plus a fifth, in the store's own currency: the adjustment travels, the display currency does not
+      expect(htmlFor(mail, abroad.email!)).toContain("$21.60");
+      expect(htmlFor(mail, abroad.email!)).not.toContain("$18.00");
+      // no saved address is no country, and no country is the base price
+      expect(htmlFor(mail, unaddressed.email!)).toContain("$18.00");
+      expect(htmlFor(mail, unaddressed.email!)).not.toContain("$21.60");
+    } finally {
+      await mine.cleanup();
+    }
+  });
+
+  it("keeps the base price for a country no market claims, and reads the markets once for the whole batch", async () => {
+    const mine = await createTestStore("Unclaimed country");
+    try {
+      const context = { id: mine.store.id, currencyCode: mine.store.currencyCode, ianaTimezone: mine.store.ianaTimezone };
+      const product = await saveProduct(mine.store.id, null, productInput({ title: "Harbour Mug", handle: "harbour-mug" }), null);
+      await makeMarket(mine.store.id, "DE", 2000);
+
+      const elsewhere = [];
+      for (let i = 0; i < 3; i++) {
+        const customer = await makeCustomer({ storeId: mine.store.id });
+        await giveDefaultAddress(mine.store.id, customer.id, "FR");
+        elsewhere.push(customer);
+      }
+
+      const subject = `Unclaimed country ${seq++}`;
+      const { id } = await createCampaign(mine.store.id, draft({ title: "Unclaimed", subject, block: "PRODUCT", productId: product.id }), null);
+      const since = Date.now() - 1;
+      await sendCampaignNow(context, id, null);
+
+      const marketReads = vi.spyOn(db.market, "findMany");
+      const customerReads = vi.spyOn(db.customer, "findMany");
+      try {
+        await runCampaignBatch(jobFor(mine.store.id, id));
+        // once for the batch, not once for each of the three recipients
+        expect(marketReads).toHaveBeenCalledTimes(1);
+        // and the same for the countries those recipients are priced in. Hanging `defaultAddress`
+        // off the per-recipient customer read would look free and cost a second SELECT per email:
+        // Prisma loads a relation as its own query, on the one loop that is deliberately one-by-one
+        const addressReads = customerReads.mock.calls.filter(([args]) => Boolean((args as { select?: Record<string, unknown> } | undefined)?.select?.defaultAddress));
+        expect(addressReads).toHaveLength(1);
+      } finally {
+        marketReads.mockRestore();
+        customerReads.mockRestore();
+      }
+
+      const mail = mailSince(since).filter((m) => m.subject === subject);
+      expect(mail).toHaveLength(3);
+      for (const customer of elsewhere) {
+        expect(htmlFor(mail, customer.email!)).toContain("$18.00");
+        expect(htmlFor(mail, customer.email!)).not.toContain("$21.60");
+      }
+    } finally {
+      await mine.cleanup();
+    }
+  });
+
+  it("previews at the store's own prices, however many markets it has", async () => {
+    const mine = await createTestStore("Previewed prices");
+    try {
+      const product = await saveProduct(mine.store.id, null, productInput({ title: "Harbour Mug", handle: "harbour-mug" }), null);
+      await makeMarket(mine.store.id, "DE", 2000);
+
+      const drafty = draft({ title: "Previewed", subject: "Previewed", block: "PRODUCT", productId: product.id });
+      const { id } = await createCampaign(mine.store.id, drafty, null);
+      // the sample recipient lives nowhere, so the merchant proofreads their own catalogue price
+      const preview = await renderCampaignPreview(mine.store.id, { id, ...drafty } as CampaignContent);
+      expect(preview.html).toContain("$18.00");
+      expect(preview.html).not.toContain("$21.60");
     } finally {
       await mine.cleanup();
     }

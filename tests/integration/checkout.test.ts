@@ -26,7 +26,9 @@ import { saveProduct } from "@/server/modules/products";
 import { saveDiscount } from "@/server/modules/discounts";
 import { ensureDefaultDeliveryProfile, syncDefaultProfileLocations } from "@/server/modules/shipping";
 import { releaseCartReservations } from "@/server/modules/inventory/reservations";
-import { addToCart, updateCartLine } from "@/server/modules/cart";
+import { holdGiftCardsForCart, issueGiftCard } from "@/server/modules/gift-cards";
+import { addToCart, mergeCartsForCustomer, updateCartLine } from "@/server/modules/cart";
+import { giftCardRecipientAttributes, giftCardRecipientFrom } from "@/server/modules/cart/attributes";
 import {
   applyDiscountCode,
   beginCardPayment,
@@ -531,6 +533,169 @@ describe("logged-in customers", () => {
     expect(view.shippingAddress?.address1).toBe("12 Market St");
     await setContact(storeId(), cartId, { email: "guest-again@example.com", acceptsMarketing: false });
     expect((await db.cart.findUniqueOrThrow({ where: { id: cartId } })).customerId).toBeNull();
+  });
+});
+
+/**
+ * A cart that follows the customer to a second browser (Appendix V, `cart-merge-on-login`). The cart
+ * cookie is per browser per store, so signing in elsewhere otherwise shows an empty cart next to an
+ * account that has one. The cookie cart always wins; the other one's lines are folded into it and it
+ * is marked MERGED. Only `CartLine` rows move.
+ */
+describe("merging the customer's other cart", () => {
+  /** A gift card product: never tracked, and the one thing a line's attributes may be put on. */
+  async function giftVariant(title: string) {
+    const { id } = await saveProduct(storeId(), null, productInput({ title, variants: [variantInput({ price: 5000, tracked: false, requiresShipping: false, taxable: false, weightGrams: 0 })] }));
+    await db.product.update({ where: { id }, data: { publishedAt: new Date(), isGiftCard: true } });
+    return db.productVariant.findFirstOrThrow({ where: { productId: id } });
+  }
+
+  const openHolds = (cartId: string) => db.giftCardHold.count({ where: { cartId, consumedAt: null, releasedAt: null } });
+  const balanceOf = async (id: string) => (await db.giftCard.findUniqueOrThrow({ where: { id } })).balance;
+
+  it("folds the other cart in, gives back what it was holding and marks it MERGED", async () => {
+    const customer = await db.customer.create({ data: { storeId: storeId(), email: "two-devices@example.com" } });
+    const a = await makeVariant("Reading Lamp", { price: 3000, available: 10 });
+    const b = await makeVariant("Lamp Shade", { price: 900, available: 4 });
+
+    // the cart left on the other device: linked to the account, at checkout, and holding stock, gift
+    // card money and an open card payment
+    const theirs = await readyCart([{ variantId: a.id, quantity: 2 }], "two-devices@example.com");
+    await syncCheckoutCustomer(storeId(), theirs, { id: customer.id, email: customer.email });
+    const { paymentIntentId } = await beginCardPayment(storeId(), theirs);
+    const { giftCard } = await issueGiftCard(db, storeId(), { initialValue: 2000 });
+    await db.$transaction((tx) => holdGiftCardsForCart(tx, storeId(), theirs, [{ giftCardId: giftCard.id, amount: 2000 }], { expiresAt: new Date(Date.now() + 30 * 60_000), currencyCode: "USD" }));
+    expect(await level(a.inventoryItemId)).toEqual({ available: 8, reserved: 2, committed: 0 });
+    expect(await balanceOf(giftCard.id)).toBe(0);
+
+    // the cart this browser is holding
+    const mine = await makeCart([
+      { variantId: a.id, quantity: 1 },
+      { variantId: b.id, quantity: 1 },
+    ]);
+
+    expect(await mergeCartsForCustomer(storeId(), mine, customer.id)).toEqual({ mergedCartId: theirs, linesMoved: 1 });
+    expect((await db.cartLine.findMany({ where: { cartId: mine }, orderBy: { createdAt: "asc" } })).map((l) => [l.variantId, l.quantity])).toEqual([
+      [a.id, 3],
+      [b.id, 1],
+    ]);
+
+    // nothing the losing cart was holding is still held, and nothing can still be paid on it
+    const loser = await db.cart.findUniqueOrThrow({ where: { id: theirs } });
+    expect(loser.status).toBe("MERGED");
+    expect(loser.stripePaymentIntentId).toBeNull();
+    expect(fake.intents.get(paymentIntentId)!.status).toBe("canceled");
+    expect(await db.inventoryReservation.count({ where: { cartId: theirs, consumedAt: null, releasedAt: null } })).toBe(0);
+    expect(await openHolds(theirs)).toBe(0);
+    expect(await balanceOf(giftCard.id)).toBe(2000);
+    expect(await level(a.inventoryItemId)).toEqual({ available: 10, reserved: 0, committed: 0 });
+
+    // the merged cart still checks out, and still has somewhere to ship to
+    const view = (await getCheckoutView(storeId(), mine))!;
+    expect(view.totals.subtotal).toBe(3 * 3000 + 900);
+    expect(view.countries.length).toBeGreaterThan(0);
+
+    // logging in again finds nothing left to merge
+    expect(await mergeCartsForCustomer(storeId(), mine, customer.id)).toBeNull();
+  });
+
+  it("takes what the stock allows, drops what can't be sold, and never fails the login", async () => {
+    const customer = await db.customer.create({ data: { storeId: storeId(), email: "last-two@example.com" } });
+    const pin = await makeVariant("Enamel Pin", { price: 800, available: 2 });
+    const gone = await makeVariant("Discontinued Mug", { price: 1000, available: 5 });
+    const theirs = await makeCart([
+      { variantId: pin.id, quantity: 2 },
+      { variantId: gone.id, quantity: 1 },
+    ]);
+    await syncCheckoutCustomer(storeId(), theirs, { id: customer.id, email: customer.email });
+    const mine = await makeCart([{ variantId: pin.id, quantity: 1 }]);
+    // the mug left the catalogue while that cart sat on the other device
+    await db.product.update({ where: { id: gone.productId }, data: { status: "DRAFT" } });
+
+    expect(await mergeCartsForCustomer(storeId(), mine, customer.id)).toEqual({ mergedCartId: theirs, linesMoved: 1 });
+    // 1 held + 2 offered is more than the 2 on hand, so the line takes the 2
+    expect((await db.cartLine.findMany({ where: { cartId: mine } })).map((l) => [l.variantId, l.quantity])).toEqual([[pin.id, 2]]);
+    expect((await db.cart.findUniqueOrThrow({ where: { id: theirs } })).status).toBe("MERGED");
+  });
+
+  it("leaves a cart whose payment already went through completely alone", async () => {
+    const customer = await db.customer.create({ data: { storeId: storeId(), email: "paying@example.com" } });
+    const v = await makeVariant("Brass Hook", { price: 1200, available: 6 });
+    const theirs = await readyCart([{ variantId: v.id, quantity: 2 }], "paying@example.com");
+    await syncCheckoutCustomer(storeId(), theirs, { id: customer.id, email: customer.email });
+    const { paymentIntentId } = await beginCardPayment(storeId(), theirs);
+    const { giftCard } = await issueGiftCard(db, storeId(), { initialValue: 500 });
+    await db.$transaction((tx) => holdGiftCardsForCart(tx, storeId(), theirs, [{ giftCardId: giftCard.id, amount: 500 }], { expiresAt: new Date(Date.now() + 30 * 60_000), currencyCode: "USD" }));
+    // the shopper confirmed the card on their phone; the webhook has not landed yet, so the cart is
+    // still ACTIVE and its reservation and gift card hold are owed to the order that webhook places
+    fake.succeed(paymentIntentId);
+
+    const mine = await makeCart([{ variantId: v.id, quantity: 1 }]);
+    expect(await mergeCartsForCustomer(storeId(), mine, customer.id)).toBeNull();
+
+    const loser = await db.cart.findUniqueOrThrow({ where: { id: theirs } });
+    expect(loser.status).toBe("ACTIVE");
+    expect(loser.customerId).toBe(customer.id);
+    expect(loser.stripePaymentIntentId).toBe(paymentIntentId);
+    expect(fake.intents.get(paymentIntentId)!.status).toBe("succeeded");
+    expect(await db.inventoryReservation.count({ where: { cartId: theirs, consumedAt: null, releasedAt: null } })).toBe(1);
+    expect(await openHolds(theirs)).toBe(1);
+    expect(await balanceOf(giftCard.id)).toBe(0);
+    expect(await level(v.inventoryItemId)).toEqual({ available: 4, reserved: 2, committed: 0 });
+    // and nothing was folded into the cart in front of the shopper either
+    expect((await db.cartLine.findMany({ where: { cartId: mine } })).map((l) => l.quantity)).toEqual([1]);
+    expect((await db.cartLine.count({ where: { cartId: theirs } }))).toBe(1);
+  });
+
+  it("never cuts down a line this browser already holds, however little is left in stock", async () => {
+    const customer = await db.customer.create({ data: { storeId: storeId(), email: "already-holding@example.com" } });
+    const v = await makeVariant("Cedar Hanger", { price: 700, available: 3 });
+    const mine = await makeCart([{ variantId: v.id, quantity: 3 }]);
+    const theirs = await makeCart([{ variantId: v.id, quantity: 1 }]);
+    await syncCheckoutCustomer(storeId(), theirs, { id: customer.id, email: customer.email });
+    // the shelf empties out from under both carts
+    await db.inventoryLevel.update({ where: { inventoryItemId_locationId: { inventoryItemId: v.inventoryItemId, locationId: ctx.location.id } }, data: { available: 1 } });
+
+    expect(await mergeCartsForCustomer(storeId(), mine, customer.id)).toEqual({ mergedCartId: theirs, linesMoved: 0 });
+    // the merge takes nothing, and takes nothing away: 3 was in this cart before the login
+    expect((await db.cartLine.findMany({ where: { cartId: mine } })).map((l) => l.quantity)).toEqual([3]);
+    // what did not come across is still readable on the merged cart
+    expect((await db.cartLine.findMany({ where: { cartId: theirs } })).map((l) => l.quantity)).toEqual([1]);
+  });
+
+  it("re-hashes a line's attributes key on the way across, so the next add-to-cart finds it", async () => {
+    const customer = await db.customer.create({ data: { storeId: storeId(), email: "stale-key@example.com" } });
+    const gift = await giftVariant("Gift Card (stale key)");
+    const mine = await makeCart([]);
+    const theirs = await makeCart([]);
+    await syncCheckoutCustomer(storeId(), theirs, { id: customer.id, email: customer.email });
+    // a line written before (or outside) the normalizing path: the value has a trailing space and the
+    // stored key hashes that untrimmed pair, which is not what normalizeLineAttributes would produce
+    const attributes = giftCardRecipientAttributes({ email: "cleo@example.com" }).map((a) => ({ ...a, value: `${a.value} ` }));
+    await db.cartLine.create({ data: { storeId: storeId(), cartId: theirs, variantId: gift.id, quantity: 1, attributes, attributesKey: `legacy-${Date.now()}` } });
+
+    expect(await mergeCartsForCustomer(storeId(), mine, customer.id)).toEqual({ mergedCartId: theirs, linesMoved: 1 });
+    // adding the same gift for the same person again finds that line rather than making a second one
+    await addToCart(storeId(), mine, gift.id, 1, giftCardRecipientAttributes({ email: "cleo@example.com" }));
+    const lines = await db.cartLine.findMany({ where: { cartId: mine } });
+    expect(lines).toHaveLength(1);
+    expect(lines[0].quantity).toBe(2);
+    expect(giftCardRecipientFrom(lines[0].attributes)?.recipientEmail).toBe("cleo@example.com");
+  });
+
+  it("keeps two gift cards addressed to two people as two lines", async () => {
+    const customer = await db.customer.create({ data: { storeId: storeId(), email: "gifter@example.com" } });
+    const gift = await giftVariant("Gift Card (merge)");
+    const theirs = await addToCart(storeId(), null, gift.id, 1, giftCardRecipientAttributes({ email: "ana@example.com" }));
+    await syncCheckoutCustomer(storeId(), theirs, { id: customer.id, email: customer.email });
+    const mine = await addToCart(storeId(), null, gift.id, 1, giftCardRecipientAttributes({ email: "ben@example.com" }));
+
+    expect(await mergeCartsForCustomer(storeId(), mine, customer.id)).toEqual({ mergedCartId: theirs, linesMoved: 1 });
+    const lines = await db.cartLine.findMany({ where: { cartId: mine }, orderBy: { createdAt: "asc" } });
+    expect(lines.map((l) => [giftCardRecipientFrom(l.attributes)?.recipientEmail, l.quantity])).toEqual([
+      ["ben@example.com", 1],
+      ["ana@example.com", 1],
+    ]);
   });
 });
 

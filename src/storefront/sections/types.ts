@@ -1,6 +1,7 @@
 import type { StorefrontContext } from "@/server/storefront/context";
 import type { PublishedTheme } from "@/server/modules/theme";
 import type { StorefrontProduct, ProductFilters, SortKey, StorefrontArticleCard } from "@/server/storefront/queries";
+import type { CustomerOrderRow } from "@/server/modules/customer-accounts";
 import type { SectionData, SectionSchema } from "@/storefront/theme/types";
 import type { CardOptions } from "@/storefront/components/product-card";
 
@@ -17,6 +18,12 @@ export type RenderContext = {
     search?: { q: string; page: number };
     html?: { title: string; body: string };
     password?: { message: string | null };
+    /**
+     * The signed-in customer's order history. The page runs `requireCustomer` and reads the orders
+     * itself, then hands them to the section here — a section takes a RenderContext, never props,
+     * and nothing inside a section may decide who is signed in.
+     */
+    account?: { orders: CustomerOrderRow[]; page: number; pageCount: number; total: number };
     blog?: {
       blog: { id: string; title: string; handle: string };
       articles: StorefrontArticleCard[];
