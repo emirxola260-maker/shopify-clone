@@ -7,6 +7,8 @@ import {
   pickupHandle,
   resolveDeliveryOptions,
   revalidateDeliveryOption,
+  shippingCountryCodes,
+  shipsEverywhere,
   type DeliveryConditionInput,
   type DeliveryDestination,
   type DeliveryLocationGroupInput,
@@ -17,7 +19,9 @@ import {
   type DeliveryZoneInput,
   type PickupLocationInput,
   type ShippableLineInput,
+  type ShippingCountryRule,
 } from "@/lib/commerce/shipping";
+import { COUNTRIES } from "@/lib/countries";
 
 // ---------- builders ----------
 
@@ -187,6 +191,72 @@ describe("destinationIsRestOfWorld", () => {
     ];
     expect(destinationIsRestOfWorld(profiles, { countryCode: "JP", provinceCode: null })).toBe(false);
     expect(destinationIsRestOfWorld(profiles, { countryCode: "DE", provinceCode: null })).toBe(true);
+  });
+});
+
+// ---------- shipsEverywhere / shippingCountryCodes ----------
+
+describe("shipsEverywhere / shippingCountryCodes", () => {
+  // exactly how checkout's shippingCountries() reaches the rows: every profile, group and zone, flat
+  const rowsOf = (profiles: DeliveryProfileInput[]) => profiles.flatMap((p) => p.locationGroups.flatMap((g) => g.zones.flatMap((z) => z.countries)));
+  const oneProfile = (zones: DeliveryZoneInput[]) => [profile("p-general", true, [group("g-general", ["L1"], zones)])];
+
+  it("ships everywhere when the merchant has drawn no zones at all", () => {
+    expect(shipsEverywhere([])).toBe(true);
+    expect(shipsEverywhere(rowsOf([]))).toBe(true);
+    expect(shipsEverywhere(rowsOf(oneProfile([])))).toBe(true);
+    expect(shippingCountryCodes([])).toEqual(new Set());
+  });
+
+  it("ships everywhere when any zone anywhere carries a rest-of-world row", () => {
+    expect(shipsEverywhere(rowsOf(oneProfile([zone("z-row", [ROW])])))).toBe(true);
+    // a named country beside the catch-all does not narrow it
+    expect(shipsEverywhere(rowsOf(oneProfile([zone("z-us", [country("US")]), zone("z-row", [ROW])])))).toBe(true);
+    // and a second profile's catch-all counts too, because the list is flat on purpose
+    const custom = profile("p-custom", false, [group("g-custom", ["L2"], [zone("z-row", [ROW])])]);
+    expect(shipsEverywhere(rowsOf([...oneProfile([zone("z-us", [country("US")])]), custom]))).toBe(true);
+    // the marker itself names no country, so it never joins the union
+    expect(shippingCountryCodes([ROW, country("US")])).toEqual(new Set(["US"]));
+  });
+
+  it("drops the marker by its flag, not by its code happening to be null", () => {
+    // `countryCode` and `restOfWorld` are independent columns: only the two write sites in
+    // src/server/modules/shipping/index.ts keep a marker's code null, and a caller asking for codes
+    // without asking shipsEverywhere first should not have to inherit that discipline.
+    const malformed: ShippingCountryRule = { countryCode: "US", restOfWorld: true };
+    expect(shippingCountryCodes([malformed])).toEqual(new Set());
+    expect(shippingCountryCodes([malformed, country("CA")])).toEqual(new Set(["CA"]));
+    // checkout cannot see the difference: such a row already answers everywhere before the union is built
+    expect(shipsEverywhere([malformed])).toBe(true);
+  });
+
+  it("is the union of the named countries across profiles, groups and zones, deduped", () => {
+    const custom = profile("p-custom", false, [group("g-custom", ["L2"], [zone("z-jp", [country("JP"), country("US")])])]);
+    const profiles = [
+      profile("p-general", true, [
+        group("g-a", ["L1"], [zone("z-na", [country("US"), country("CA")])]),
+        group("g-b", ["L3"], [zone("z-mx", [country("MX", ["ROO"])])]),
+      ]),
+      custom,
+    ];
+    const rows = rowsOf(profiles);
+    expect(shipsEverywhere(rows)).toBe(false);
+    expect(shippingCountryCodes(rows)).toEqual(new Set(["US", "CA", "MX", "JP"]));
+    // a country named for only some of its provinces is still a country this store ships to
+    expect(shippingCountryCodes(rows).has("MX")).toBe(true);
+  });
+
+  it("leaves an unrecognised union to the caller's fallback rather than answering nowhere", () => {
+    // the two empty shapes never reach the fallback: they ship everywhere outright
+    expect(shipsEverywhere(rowsOf(oneProfile([zone("z-empty", [])])))).toBe(true);
+    // what does reach it is a union COUNTRIES holds nothing for — the caller then offers every country,
+    // because an address form with no countries on it cannot be completed at all
+    const rows = rowsOf(oneProfile([zone("z-odd", [country("XX")])]));
+    expect(shipsEverywhere(rows)).toBe(false);
+    const codes = shippingCountryCodes(rows);
+    expect(COUNTRIES.filter((c) => codes.has(c.code))).toEqual([]);
+    // and a real code does resolve, so the filter is not vacuous
+    expect(COUNTRIES.filter((c) => shippingCountryCodes(rowsOf(oneProfile([zone("z-us", [country("US")])]))).has(c.code)).map((c) => c.code)).toEqual(["US"]);
   });
 });
 

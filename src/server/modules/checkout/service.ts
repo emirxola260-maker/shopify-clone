@@ -5,6 +5,7 @@ import { UserError } from "@/lib/action";
 import { COUNTRIES } from "@/lib/countries";
 import { normalizeDiscountCode } from "@/lib/commerce/discounts";
 import type { PricingResult } from "@/lib/commerce/pricing";
+import { shippingCountryCodes, shipsEverywhere } from "@/lib/commerce/shipping";
 import { getStripe, stripeConfigured } from "@/server/payments/stripe";
 import { releaseCartReservations, reserveForCart } from "@/server/modules/inventory/reservations";
 import { afterOrderPlaced, placeOrder } from "@/server/modules/orders/place";
@@ -62,9 +63,11 @@ function settingsView(ctx: CheckoutContext): CheckoutSettingsView {
 
 /** Countries the store ships to (every country when a rest-of-world zone exists). */
 function shippingCountries(ctx: CheckoutContext) {
-  const zones = ctx.profiles.flatMap((p) => p.locationGroups.flatMap((g) => g.zones));
-  if (!zones.length || zones.some((z) => z.countries.some((c) => c.restOfWorld))) return COUNTRIES;
-  const codes = new Set(zones.flatMap((z) => z.countries.map((c) => c.countryCode).filter((c): c is string => Boolean(c))));
+  // the rule itself lives in shipping.ts so the admin's markets warning asks the same question; what
+  // stays here is the answer's shape — real COUNTRIES rows, and every country when the union is empty
+  const rows = ctx.profiles.flatMap((p) => p.locationGroups.flatMap((g) => g.zones.flatMap((z) => z.countries)));
+  if (shipsEverywhere(rows)) return COUNTRIES;
+  const codes = shippingCountryCodes(rows);
   const list = COUNTRIES.filter((c) => codes.has(c.code));
   return list.length ? list : COUNTRIES;
 }

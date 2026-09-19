@@ -256,6 +256,48 @@ export function destinationIsRestOfWorld(profiles: readonly DeliveryProfileInput
   return matches.some((m) => m?.restOfWorld === true);
 }
 
+/**
+ * The two fields the "where does this store ship at all" rule reads. A `Pick<>` of the zone country
+ * shape above rather than a second vocabulary, so any caller holding `DeliveryZoneCountryInput` rows —
+ * the checkout context's profiles, or a settings screen reading `DeliveryZoneCountry` straight from the
+ * database — passes them structurally.
+ */
+export type ShippingCountryRule = Pick<DeliveryZoneCountryInput, "countryCode" | "restOfWorld">;
+
+/**
+ * Does the store ship everywhere? True when it has no zone country rows at all (a store that has not
+ * drawn a map yet offers every country rather than none) or when any row is the rest-of-world marker.
+ *
+ * Takes a FLAT list of rows across every profile, location group and zone, which is why "no zones" and
+ * "zones that name no country" are the same answer here: the caller's own empty-union fallback already
+ * gave both of them every country.
+ *
+ * This is the shipping-country rule for the whole app. `shippingCountries` in checkout asks it for the
+ * country list on the address form; the admin asks it before warning that a market names a country the
+ * store does not ship to. Two copies of it would be two answers to one money-adjacent question.
+ */
+export function shipsEverywhere(rows: readonly ShippingCountryRule[]): boolean {
+  return rows.length === 0 || rows.some((r) => r.restOfWorld);
+}
+
+/**
+ * The union of the country codes those rows name, rest-of-world rows and nulls dropped.
+ *
+ * The marker is dropped by reading `restOfWorld`, not by trusting that its `countryCode` is null: the
+ * schema holds the two fields independently, so only the two write sites in `@/server/modules/shipping`
+ * keep them consistent, and a caller that asks for codes without asking `shipsEverywhere` first should
+ * not inherit that discipline. Checkout cannot tell the difference either way — a marker row answers
+ * `shipsEverywhere` before the union is ever built.
+ *
+ * Deliberately unnormalized: it returns the codes as stored, because both callers compare against
+ * `COUNTRIES` codes written the same way, and folding case here would quietly differ from what
+ * `matchZone` does with the same rows. An empty set means "these zones name no country", which the
+ * callers read as everywhere — never as nowhere.
+ */
+export function shippingCountryCodes(rows: readonly ShippingCountryRule[]): Set<string> {
+  return new Set(rows.flatMap((r) => (!r.restOfWorld && r.countryCode ? [r.countryCode] : [])));
+}
+
 /** A matched zone with how it was reached (`restOfWorld`: no zone names the country). */
 interface ZoneMatch<Z extends MatchableZone> {
   zone: Z;

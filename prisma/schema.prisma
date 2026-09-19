@@ -1470,6 +1470,7 @@ model InventoryReservation {
 
   @@index([storeId, expiresAt])
   @@index([cartId])
+  @@index([draftOrderId])
   @@index([inventoryItemId, locationId])
 }
 
