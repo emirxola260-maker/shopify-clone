@@ -54,9 +54,22 @@ const OPEN_FO = new Set(["OPEN", "IN_PROGRESS", "SCHEDULED", "ON_HOLD", "INCOMPL
 /** The `Dispute` columns the payment card reads (see buildOrderView's `disputes` option). */
 export type DisputeRow = { id: string; status: string; amount: number; currencyCode: string; reason: string; evidenceDueBy: Date | null; stripeCreatedAt: Date | null; createdAt: Date };
 
-/** Images, tag suggestions, the customer's order ordinal, the source draft, any chargebacks and an unfinished edit (small storeId-scoped reads). */
+/** A location a shipment could be moved to (see `FulfillmentOrderCardView.moveTargets`). */
+export type LocationOption = { id: string; name: string };
+
+/**
+ * A fulfillment order card plus the locations this shipment may be moved to — empty when the store
+ * has only one active location, or when this shipment cannot be moved at all (see `moveTargets`).
+ *
+ * It is declared here rather than in `./types` because it is not a property of a fulfillment order:
+ * it is what *this loader* could find out about the store around it, and the card is the only
+ * reader. An empty list is the whole answer for "don't draw the control".
+ */
+export type FulfillmentOrderCardView = FulfillmentOrderView & { moveTargets: LocationOption[] };
+
+/** Images, tag suggestions, the customer's order ordinal, the source draft, any chargebacks, an unfinished edit and the store's active locations (small storeId-scoped reads). */
 export async function loadOrderExtras(storeId: string, order: Order) {
-  const [images, tagRows, ordinalCount, draftOrder, disputes, unfinishedEdit] = await Promise.all([
+  const [images, tagRows, ordinalCount, draftOrder, disputes, unfinishedEdit, locations] = await Promise.all([
     lineItemImages(storeId, order.lineItems),
     db.$queryRaw<{ tag: string }[]>`SELECT DISTINCT t AS "tag" FROM "Order", unnest("tags") AS t WHERE "storeId" = ${storeId} ORDER BY 1 LIMIT 250`,
     order.customerId ? db.order.count({ where: { storeId, customerId: order.customerId, createdAt: { lte: order.createdAt } } }) : Promise.resolve(0),
@@ -70,9 +83,13 @@ export async function loadOrderExtras(storeId: string, order: Order) {
     }),
     // an edit whose second transaction never ran: one indexed lookup, and the rest only when it hits
     findUnfinishedEdit(storeId, order.id),
+    // where an open shipment could be moved to. Read for every order page and not only when the
+    // control is drawn, because "is there anywhere else to move it?" is the question that decides
+    // whether to draw it; a store has a handful of locations, so this is an indexed read of a few rows.
+    db.location.findMany({ where: { storeId, isActive: true }, select: { id: true, name: true }, orderBy: [{ fulfillmentPriority: "asc" }, { name: "asc" }] }),
   ]);
   const imageFor = (l: Line) => images.get(l.id)?.url ?? null;
-  return { imageFor, tagSuggestions: tagRows.map((r) => r.tag), customerOrdinal: ordinalCount, draftOrder, disputes, unfinishedEdit };
+  return { imageFor, tagSuggestions: tagRows.map((r) => r.tag), customerOrdinal: ordinalCount, draftOrder, disputes, unfinishedEdit, locations };
 }
 
 export function buildOrderView(
@@ -91,6 +108,16 @@ export function buildOrderView(
      * forced to read it; the page itself always passes it.
      */
     unfinishedEdit?: UnfinishedOrderEdit | null;
+    /**
+     * The store's active locations (loadOrderExtras), for the "Move to another location" control.
+     *
+     * **Required, unlike `unfinishedEdit`**, and that is the whole guard: an omitted list is not a
+     * one-location store, it is a page that forgot to read them, and the control then silently
+     * renders nowhere. The page did forget exactly that, and nothing went red — the control was
+     * dead in the running app while every `moveTargets` assertion passed, because the tests built
+     * the view themselves. A caller with nothing to offer passes `[]` and says so.
+     */
+    locations: LocationOption[];
   },
 ) {
   const { order } = detail;
@@ -141,7 +168,20 @@ export function buildOrderView(
   });
 
   // ── open fulfillment orders ──
-  const fulfillmentOrders: FulfillmentOrderView[] = order.fulfillmentOrders
+  /**
+   * Where this shipment may be moved to, which is also whether the control is drawn at all. The
+   * rules are `moveFulfillmentOrder`'s own (orders/operations.ts), read off what the page already
+   * holds: nowhere else to go, a hold, a pickup promise, or units already picked here — the last one
+   * counting *any* fulfillment row, cancelled parcels included, exactly as the service does. The
+   * service re-checks every one of them under its lock; this only decides what to offer.
+   */
+  const fulfilledFrom = new Set(order.fulfillments.map((f) => f.fulfillmentOrderId));
+  const moveTargetsFor = (fo: Order["fulfillmentOrders"][number]) =>
+    fo.holds.length || fo.deliveryMethodType === "PICK_UP" || fo.status === "IN_PROGRESS" || fulfilledFrom.has(fo.id) || cancelled
+      ? []
+      : opts.locations.filter((l) => l.id !== fo.assignedLocationId);
+
+  const fulfillmentOrders: FulfillmentOrderCardView[] = order.fulfillmentOrders
     .filter((fo) => OPEN_FO.has(fo.status) && fo.lineItems.some((l) => l.remainingQuantity > 0))
     .map((fo) => {
       const lines = fo.lineItems
@@ -166,6 +206,7 @@ export function buildOrderView(
         // exactly the shipment that needed it and left it ON_HOLD for ever.
         holds: fo.holds.map((h) => ({ id: h.id, reason: holdReasonLabel(h.reason), notes: h.reasonNotes, releasedByPayment: h.reason === "AWAITING_PAYMENT" && order.totalOutstanding > 0 })),
         fulfillAtLabel: fo.fulfillAt ? longDateLabel(fo.fulfillAt, tz) : null,
+        moveTargets: moveTargetsFor(fo),
         itemCount: lines.reduce((s, l) => s + l.quantity, 0),
         lines,
       };

@@ -4,8 +4,12 @@ import type { Prisma } from "@/generated/prisma/client";
 import { db } from "@/server/db";
 import { UserError } from "@/lib/action";
 import { storefrontUrl } from "@/lib/hosts";
+import { indexStock, routeLines } from "@/lib/commerce/routing";
+import { invalidate, tags } from "@/server/cache";
 import { enqueue } from "@/server/jobs";
 import { kickJobs } from "@/server/jobs/kick";
+import { lockStockRows } from "@/server/modules/inventory";
+import { releaseDraftOrderReservations, reserveForDraftOrder, retimeDraftOrderReservations, type Allocation } from "@/server/modules/inventory/reservations";
 import type { EmailJobPayload } from "@/server/modules/notifications";
 import { addressInputSchema, allocateDraftOrderNumber, snapshotAddress, type AddressInput } from "@/server/modules/orders/core";
 import { afterOrderPlaced, placeOrder, type PlaceOrderDiscountApplication, type PlaceOrderInput, type PlacedOrder } from "@/server/modules/orders/place";
@@ -58,6 +62,32 @@ export const draftDiscountSchema = z
 
 export const draftShippingSchema = z.object({ title: z.string().trim().min(1, "Enter a shipping rate name").max(255), price: money });
 
+/**
+ * "YYYY-MM-DD" (empty or null: no hold) → the last instant of that day, UTC. A merchant reserving
+ * stock "until the 30th" means through the 30th, and the sweep that gives lapsed holds back compares
+ * against exactly this instant — midnight would expire the hold before the day the control names.
+ *
+ * The precedent for storing the last instant of a named day is `AccessToken` expiry
+ * (src/server/modules/api-tokens/index.ts, `expiryFromDay`). **Gift cards take the other route** —
+ * they store midnight (gift-cards/admin.ts) and add a day when reading (gift-cards/index.ts) — so do
+ * not describe this as "the rule gift cards use": the two store opposite ends of the same day.
+ *
+ * **The transform has to be idempotent, and that is not decoration.** The Server Action parses this
+ * schema and hands `saveDraftOrder` the parsed *output*, which parses it again — so a `Date` must
+ * come back through unchanged. Without the `z.date()` arm the second parse threw a raw ZodError the
+ * moment a merchant actually picked a date, and the feature was unreachable from its only writer
+ * while every test that called the service with a raw string passed. Pinned in
+ * tests/integration/draft-holds.test.ts.
+ *
+ * Whether the date is far enough ahead to be worth holding is not asked here: only a *changed* date
+ * has to be in the future, which `saveDraftOrder` checks, so a draft whose hold has already lapsed
+ * can still be saved.
+ */
+const reserveInventoryUntilSchema = z
+  .union([z.literal(""), z.iso.date("Enter a valid date"), z.date()])
+  .nullish()
+  .transform((v) => (v instanceof Date ? v : v ? new Date(`${v}T23:59:59.999Z`) : null));
+
 const emailField = z
   .string()
   .trim()
@@ -80,6 +110,8 @@ export const draftOrderInputSchema = z.object({
     .max(250)
     .default([])
     .transform((list) => list.filter((t, i) => list.findIndex((x) => x.toLowerCase() === t.toLowerCase()) === i)),
+  /** the merchant's "Reserve stock until" date; null on every draft that does not hold stock */
+  reserveInventoryUntil: reserveInventoryUntilSchema,
 });
 export type DraftOrderInput = z.input<typeof draftOrderInputSchema>;
 
@@ -247,6 +279,8 @@ function toEditorState(d: DraftRow): DraftEditorState {
     shipping: shippingOf(d),
     note: d.note ?? "",
     tags: d.tags,
+    // the stored instant is the last of its day, so the calendar date the control edits is its prefix
+    reserveInventoryUntil: d.reserveInventoryUntil ? d.reserveInventoryUntil.toISOString().slice(0, 10) : null,
   };
 }
 
@@ -482,11 +516,125 @@ async function buildLineRows(tx: Tx, storeId: string, lines: LineInput[], previo
 /** What a draft copies off its customer: the contact and the tax flag the pricing needs. */
 const customerContact = { id: true, email: true, phone: true, taxExempt: true } as const;
 
+// ───────────────────────── stock holds ─────────────────────────
+
+type LineRow = Awaited<ReturnType<typeof buildLineRows>>[number];
+
+/**
+ * Where a draft's stock would be taken from, if it were an order right now: the same routing
+ * (`routeLines` over `indexStock`) `placeOrder` runs, over the lines about to be stored, summed per
+ * (inventory item, location) the way the checkout snapshot does it.
+ *
+ * Custom lines and untracked variants have no stock to hold and are carried only so routing sees the
+ * whole order — a line that needs no stock never produces an allocation.
+ */
+async function draftAllocations(tx: Tx, storeId: string, rows: LineRow[]) {
+  const variantIds = [...new Set(rows.flatMap((r) => (r.custom || !r.variantId ? [] : [r.variantId])))];
+  const variants = variantIds.length
+    ? await tx.productVariant.findMany({
+        where: { storeId, id: { in: variantIds } },
+        select: { id: true, inventoryItemId: true, inventoryPolicy: true, inventoryItem: { select: { tracked: true } }, title: true, product: { select: { title: true } } },
+      })
+    : [];
+  const byId = new Map(variants.map((v) => [v.id, v]));
+  const lines = rows.map((r) => {
+    const v = r.variantId ? byId.get(r.variantId) : undefined;
+    const tracked = v?.inventoryItem.tracked ?? false;
+    return {
+      inventoryItemId: tracked ? v!.inventoryItemId : null,
+      quantity: r.quantity,
+      tracked,
+      inventoryPolicy: v?.inventoryPolicy ?? ("CONTINUE" as const),
+      requiresShipping: r.requiresShipping,
+    };
+  });
+  const itemIds = await lockStockRows(tx, storeId, lines.map((l) => l.inventoryItemId));
+  if (!itemIds.length) return { allocations: [] as Allocation[], strict: new Set<string>(), titles: new Map<string, string>() };
+
+  const [locations, levels] = await Promise.all([
+    tx.location.findMany({ where: { storeId }, select: { id: true, isActive: true, fulfillsOnlineOrders: true, fulfillmentPriority: true, isDefault: true } }),
+    tx.inventoryLevel.findMany({ where: { storeId, inventoryItemId: { in: itemIds } }, select: { inventoryItemId: true, locationId: true, available: true } }),
+  ]);
+  if (!locations.length) throw new UserError("Add a location before reserving stock");
+
+  const groups = routeLines({ lines, locations, stock: indexStock(levels) });
+  const allocations = new Map<string, Allocation>();
+  for (const g of groups) {
+    for (const l of g.lines) {
+      if (!l.tracked || !l.inventoryItemId) continue;
+      const key = `${l.inventoryItemId}:${g.locationId}`;
+      const a = allocations.get(key) ?? { inventoryItemId: l.inventoryItemId, locationId: g.locationId, quantity: 0 };
+      a.quantity += l.quantity;
+      allocations.set(key, a);
+    }
+  }
+  return {
+    allocations: [...allocations.values()],
+    // only a DENY item may refuse the hold; CONTINUE has already said `available` may go negative
+    strict: new Set(variants.filter((v) => v.inventoryItem.tracked && v.inventoryPolicy === "DENY").map((v) => v.inventoryItemId)),
+    titles: new Map(variants.map((v) => [v.inventoryItemId, v.title && v.title !== "Default Title" ? `${v.product.title} (${v.title})` : v.product.title])),
+  };
+}
+
+const dayOf = (d: Date) => d.toISOString().slice(0, 10);
+
+/**
+ * Bring the draft's stock hold in line with the date on the form. Answers two things: whether stock
+ * moved, and **the date the hold is actually keeping** — which is what gets stored, so the card can
+ * never promise a reservation that was not taken. Four states, one rule each:
+ *
+ *  - no date, an open hold → give the units back;
+ *  - a date, no open hold → take one, as long as the date is still ahead (a lapsed hold's date is
+ *    history the merchant has not cleared, not an instruction to hold again in the past);
+ *  - a date, an open hold, the date moved → move the hold's expiry with it, moving no stock;
+ *  - anything else → nothing at all.
+ *
+ * The one case where `heldUntil` is not the date that came in: a draft with **nothing to reserve** —
+ * only custom lines, or only untracked variants. `draftAllocations` produces no allocations, so
+ * there is no hold and there never will be for that date; storing it anyway made the editor read
+ * "Reserve stock until <date>" over an order holding nothing, for ever.
+ *
+ * Deliberately not here: re-reserving because the *lines* changed. A hold covers the units it took
+ * when it was taken, and `placeOrder` reconciles any difference at completion — it commits what the
+ * hold holds, takes the rest from `available` and gives back whatever the order did not use. Moving
+ * stock on every edit of an unrelated field would be the alternative.
+ */
+async function syncInventoryHold(
+  tx: Tx,
+  storeId: string,
+  draftId: string,
+  rows: LineRow[],
+  until: Date | null,
+  before: Date | null,
+  userId: string | null,
+): Promise<{ movedStock: boolean; heldUntil: Date | null }> {
+  const open = await tx.inventoryReservation.count({ where: { storeId, draftOrderId: draftId, consumedAt: null, releasedAt: null } });
+  if (!until) {
+    if (!open) return { movedStock: false, heldUntil: null };
+    await releaseDraftOrderReservations(tx, storeId, draftId);
+    await logDraftEvent(tx, storeId, draftId, "stock_released", "The stock reserved for this order was released", userId);
+    return { movedStock: true, heldUntil: null };
+  }
+  if (!open) {
+    // already lapsed: the date stays on the draft as the history of a hold that ended
+    if (until.getTime() <= Date.now()) return { movedStock: false, heldUntil: until };
+    const { allocations, strict, titles } = await draftAllocations(tx, storeId, rows);
+    if (!allocations.length) return { movedStock: false, heldUntil: null };
+    await reserveForDraftOrder(tx, storeId, draftId, allocations, { expiresAt: until, strict, titles });
+    await logDraftEvent(tx, storeId, draftId, "stock_reserved", `Stock was reserved for this order until ${dayOf(until)}`, userId);
+    return { movedStock: true, heldUntil: until };
+  }
+  if (before && before.getTime() === until.getTime()) return { movedStock: false, heldUntil: until };
+  await retimeDraftOrderReservations(tx, storeId, draftId, until);
+  await logDraftEvent(tx, storeId, draftId, "stock_reserved", `The stock reserved for this order now runs until ${dayOf(until)}`, userId);
+  return { movedStock: false, heldUntil: until };
+}
+
 /** Create (draftId null) or update a draft order. Completed drafts are read-only. */
 export async function saveDraftOrder(storeId: string, draftId: string | null, raw: unknown, userId: string | null): Promise<{ id: string; name: string }> {
   const input = draftOrderInputSchema.parse(raw);
-  return db.$transaction(async (tx) => {
-    let existing: { id: string; name: string; lineItems: PreviousLine[]; shippingAddress: AddressRow | null; shippingAddressId: string | null } | null = null;
+  const saved = await db.$transaction(async (tx) => {
+    let existing: { id: string; name: string; lineItems: PreviousLine[]; shippingAddress: AddressRow | null; shippingAddressId: string | null; reserveInventoryUntil: Date | null } | null = null;
     if (draftId) {
       await lockDraft(tx, storeId, draftId);
       const row = await tx.draftOrder.findFirst({ where: { id: draftId, storeId }, include: { lineItems: true, shippingAddress: true, order: { select: { id: true } } } });
@@ -536,7 +684,16 @@ export async function saveDraftOrder(storeId: string, draftId: string | null, ra
       appliedDiscountValue: input.discount?.value ?? null,
       shippingLineTitle: input.shipping?.title ?? null,
       shippingLinePrice: input.shipping?.price ?? null,
+      reserveInventoryUntil: input.reserveInventoryUntil,
     };
+
+    // only a date the merchant just chose has to be ahead: a draft whose hold already lapsed still
+    // saves, with the date it lapsed on, until they clear or move it
+    const heldUntil = existing?.reserveInventoryUntil ?? null;
+    const movedDate = (input.reserveInventoryUntil?.getTime() ?? null) !== (heldUntil?.getTime() ?? null);
+    if (movedDate && input.reserveInventoryUntil && input.reserveInventoryUntil.getTime() <= Date.now()) {
+      throw new UserError("Choose a date in the future to reserve stock until");
+    }
 
     let id: string;
     let name: string;
@@ -554,14 +711,23 @@ export async function saveDraftOrder(storeId: string, draftId: string | null, ra
       await logDraftEvent(tx, storeId, id, "created", "Draft order was created", userId);
     }
     await tx.draftOrderLineItem.createMany({ data: rows.map((r, position) => ({ ...r, storeId, draftOrderId: id, position })) });
-    return { id, name };
+    const hold = await syncInventoryHold(tx, storeId, id, rows, input.reserveInventoryUntil, heldUntil, userId);
+    // the column says what is held, not what was typed: a draft with nothing reservable in it keeps
+    // no date, so the editor never shows a reservation that was never taken
+    if ((hold.heldUntil?.getTime() ?? null) !== (input.reserveInventoryUntil?.getTime() ?? null)) {
+      await tx.draftOrder.update({ where: { id }, data: { reserveInventoryUntil: hold.heldUntil } });
+    }
+    return { id, name, movedStock: hold.movedStock };
   }, TX);
+  // a hold takes units out of `available`, which is what the storefront sells from
+  if (saved.movedStock) invalidate(tags.products(storeId));
+  return { id: saved.id, name: saved.name };
 }
 
 /** Delete drafts that are not completed; returns how many were deleted. */
 export async function deleteDraftOrders(storeId: string, ids: string[]) {
   if (ids.length === 0) return 0;
-  return db.$transaction(async (tx) => {
+  const { count, released } = await db.$transaction(async (tx) => {
     // resolved first, because the filter below deletes fewer drafts than were asked for and only
     // the ones that actually go may lose their metafields
     const deletable = await tx.draftOrder.findMany({
@@ -569,13 +735,19 @@ export async function deleteDraftOrders(storeId: string, ids: string[]) {
       select: { id: true },
     });
     const deletableIds = deletable.map((d) => d.id);
-    if (deletableIds.length === 0) return 0;
+    if (deletableIds.length === 0) return { count: 0, released: 0 };
+    // before the rows go, not after: InventoryReservation cascades from the draft, so deleting first
+    // would take the hold's rows away with the units still missing from `available`
+    let released = 0;
+    for (const id of deletableIds) released += await releaseDraftOrderReservations(tx, storeId, id);
     const res = await tx.draftOrder.deleteMany({ where: { storeId, id: { in: deletableIds } } });
     // a draft order has no metafield card in the admin yet, but its owner type accepts values and
     // metafields have a polymorphic owner, so nothing in the database would take them away
     await deleteOwnerMetafields(tx, storeId, "DRAFTORDER", deletableIds);
-    return res.count;
+    return { count: res.count, released };
   }, TX);
+  if (released) invalidate(tags.products(storeId));
+  return count;
 }
 
 /** Queue the invoice email (links to {storefront}/invoices/{invoiceToken}) and mark the draft as sent. */

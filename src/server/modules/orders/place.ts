@@ -10,7 +10,7 @@ import { invalidate, tags } from "@/server/cache";
 import { enqueue } from "@/server/jobs";
 import { kickJobs } from "@/server/jobs/kick";
 import { lockStockRows, moveInventory } from "@/server/modules/inventory";
-import { consumeCartReservations } from "@/server/modules/inventory/reservations";
+import { consumeCartReservations, consumeDraftOrderReservations } from "@/server/modules/inventory/reservations";
 import {
   consumeCartGiftCardHolds,
   creditGiftCard,
@@ -575,12 +575,19 @@ export async function placeOrder(tx: Tx, input: PlaceOrderInput): Promise<Placed
     storeId,
     input.lines.filter((l) => l.tracked && l.inventoryItemId && liveItemIds.has(l.inventoryItemId)).map((l) => l.inventoryItemId),
   );
+  // Both claim paths hand back the same map and are read the same way below, so a purchase that
+  // somehow carried both (a cart made from a draft) commits each hold once rather than stranding one.
   const consumed = input.cartId ? await consumeCartReservations(tx, storeId, input.cartId, orderId) : new Map<string, number>();
+  if (input.draftOrderId) {
+    for (const [key, quantity] of await consumeDraftOrderReservations(tx, storeId, input.draftOrderId, orderId)) {
+      consumed.set(key, (consumed.get(key) ?? 0) + quantity);
+    }
+  }
   const locations = await tx.location.findMany({ where: { storeId }, select: { id: true, isActive: true, fulfillsOnlineOrders: true, fulfillmentPriority: true, isDefault: true } });
   if (!locations.length) throw new Error("Store has no locations");
   const itemIds = lockItemIds;
   const levels = itemIds.length ? await tx.inventoryLevel.findMany({ where: { storeId, inventoryItemId: { in: itemIds } }, select: { inventoryItemId: true, locationId: true, available: true } }) : [];
-  // this cart's own (now committed) reservations count as stock for this order
+  // the hold this order's own cart or draft just consumed counts as stock for routing it
   const reservedRows = [...consumed].map(([k, qty]) => {
     const [inventoryItemId, locationId] = k.split(":");
     return { inventoryItemId, locationId, available: qty };

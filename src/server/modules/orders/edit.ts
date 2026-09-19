@@ -32,6 +32,12 @@ import { returnStatesOf } from "./returns";
  *    already has — the maximum refundable, the gateways, gift-card credit, the fulfillment order,
  *    the inventory ledger — keeps working, and no REFUND_DISCREPANCY adjustment is ever written.
  *
+ * One postage charge may be added the same way: a custom `ShippingLine` at the price the merchant
+ * typed, taxed at the order's own rates, counted inside the added half (`OrderEdit.addedTotal`) so
+ * that "Mark as paid" is offered for it and collects it to the cent. Only adding — see
+ * `writeShippingAddition`, and `shippingBlockedReason` in the engine for the three orders that
+ * refuse it outright rather than getting SHIPPING-class allocations or a pickup order wrong.
+ *
  * `OrderEdit.id` is the idempotency key for the whole edit *and* the id of the refund it creates,
  * so re-submitting the same edit returns the first one and changes nothing.
  *
@@ -62,7 +68,12 @@ const EDIT_INCLUDE = {
       variant: { include: { inventoryItem: true } },
     },
   },
-  shippingLines: { include: { taxLines: true, refundShippingLines: true, pickupLocation: { select: { id: true, countryCode: true, provinceCode: true } } } },
+  // oldest first: `deliveryPlan` and `taxAddressOf` below both read shippingLines[0] and mean "the
+  // line the order was placed with", which a postage charge an edit added must never displace.
+  // ShippingLine ids are uuid(7), so id order is creation order.
+  shippingLines: { orderBy: { id: "asc" }, include: { taxLines: true, refundShippingLines: true, pickupLocation: { select: { id: true, countryCode: true, provinceCode: true } } } },
+  // only their class: a SHIPPING-class one refuses a postage charge rather than being re-evaluated
+  discountApplications: { select: { discountClass: true } },
   transactions: true,
   returns: { include: { lineItems: true } },
   // oldest first, so the fulfillment order an added line joins is the same one in the preview and
@@ -192,6 +203,12 @@ async function editState(client: Client, storeId: string, order: EditOrder, vari
       archived: Boolean(order.archivedAt),
       taxesIncluded: order.taxesIncluded,
       taxExempt: order.taxExempt,
+      // the store's setting, not the order's: there is no per-order column for it, and it is the
+      // same one that decided whether the order's own postage carried tax
+      taxShipping: tax.taxShipping,
+      shippingLineCount: order.shippingLines.length,
+      isPickupOrder: order.shippingLines.some((s) => s.deliveryMethodType === "PICK_UP"),
+      hasShippingDiscount: order.discountApplications.some((a) => a.discountClass === "SHIPPING"),
       marketPriceAdjustmentBps: order.marketPriceAdjustmentBps,
       taxAddress: taxAddressOf(order, tax.storeAddress),
       rates: tax.rates,
@@ -250,6 +267,13 @@ async function variantNames(client: Client, storeId: string, ids: readonly strin
 
 const lockedAdditionsMessage = (names: readonly string[]) =>
   `Part of this edit is already saved, so ${names.join(", ")} can't be added to it. Take ${names.length === 1 ? "it" : "them"} out of this edit and save to finish it, then add ${names.length === 1 ? "it" : "them"} in a new edit.`;
+
+/**
+ * A resume never writes the added half again, and a shipping charge leaves no marker on the order
+ * saying which edit put it there — so a request that still carries one is named rather than
+ * silently dropped, exactly as an item the merchant picked after the refusal is.
+ */
+const LOCKED_SHIPPING_MESSAGE = "Part of this edit is already saved, so a shipping charge can't be added to it. Take it out of this edit and save to finish it, then add it in a new edit.";
 
 type ResumeAnchor = OrderEditResume & { byVariant: Map<string, number> };
 
@@ -367,12 +391,16 @@ export async function previewOrderEdit(storeId: string, orderId: string, raw: un
   const order = await loadOrder(db, storeId, orderId);
   const resume = editId ? await resumeAnchor(db, storeId, orderId, editId) : null;
   // the same narrowing `editOrder` does: a resumed edit owes only the half its first attempt missed
-  const planned: OrderEditRequestInput = resume ? { additions: [], removals: resume.refunded ? [] : request.removals } : request;
+  const planned: OrderEditRequestInput = resume ? { additions: [], removals: resume.refunded ? [] : request.removals, shippingAdditions: [] } : request;
   const { state } = await editState(db, storeId, order, planned.additions.map((a) => a.variantId));
   const plan = planOrderEdit(state, planned);
   if (!resume) return plan;
   const locked = await variantNames(db, storeId, unwrittenAdditions(request.additions, resume.byVariant));
-  const errors = locked.length ? [...plan.errors, { code: "RESUME_ADDITIONS_LOCKED" as const, message: lockedAdditionsMessage(locked) }] : plan.errors;
+  const errors = [
+    ...plan.errors,
+    ...(locked.length ? [{ code: "RESUME_ADDITIONS_LOCKED" as const, message: lockedAdditionsMessage(locked) }] : []),
+    ...(request.shippingAdditions.length ? [{ code: "RESUME_ADDITIONS_LOCKED" as const, message: LOCKED_SHIPPING_MESSAGE }] : []),
+  ];
   return { ...plan, errors, resuming: { additions: resume.additions, added: resume.added, refunded: resume.refunded } };
 }
 
@@ -653,6 +681,57 @@ async function writeAdditions(tx: Tx, storeId: string, order: EditOrder, plan: O
   });
 }
 
+/**
+ * Write the one postage charge an edit may add: a custom `ShippingLine` at the price the merchant
+ * typed, its own tax rows, and the order's shipping columns.
+ *
+ * All three prices are that one price. `currentDiscountedPrice` is what `suggestRefund` offers back
+ * and what `RefundShippingLine` rows accumulate against, `discountedPrice` is what analytics sum,
+ * and `originalPrice` is the figure the order page's payment card prints — so a line whose three
+ * disagreed would corrupt refunds, reporting and the screen at once. Nothing discounts it: the
+ * engine refuses an order that carries a SHIPPING-class discount rather than re-evaluating one.
+ *
+ * The order's columns move the way Appendix Q moves them for an addition — the as-placed twins as
+ * well as the `current*` ones — which is what keeps `totalPrice = subtotalPrice + totalShippingPrice
+ * + totalTax` true, and the payment card's rows summing to the total it prints.
+ */
+async function writeShippingAddition(tx: Tx, storeId: string, order: EditOrder, addition: OrderEditPlan["shippingAdditions"][number]) {
+  const row = await tx.shippingLine.create({
+    data: {
+      storeId,
+      orderId: order.id,
+      title: addition.title,
+      code: null,
+      source: "platform",
+      // it is not a rate this store offers: no handle, and never re-rated against Appendix G
+      custom: true,
+      shippingRateHandle: null,
+      deliveryMethodType: "SHIPPING",
+      pickupLocationId: null,
+      originalPrice: addition.price,
+      discountedPrice: addition.price,
+      currentDiscountedPrice: addition.price,
+    },
+  });
+  for (const t of addition.taxLines) {
+    if (t.price === 0 && t.ratePpm === 0) continue;
+    // orderId as well as shippingLineId, the same rule an added item's tax line follows: orderId is
+    // required, and it is what the payment card and the analytics SQL sum
+    await tx.taxLine.create({ data: { storeId, orderId: order.id, shippingLineId: row.id, title: t.title, ratePpm: t.ratePpm, price: t.price, taxRateId: t.taxRateId } });
+  }
+  await tx.order.update({
+    where: { id: order.id },
+    data: {
+      totalShippingPrice: { increment: addition.price },
+      currentShippingPrice: { increment: addition.price },
+      totalTax: { increment: addition.tax },
+      currentTotalTax: { increment: addition.tax },
+      totalPrice: { increment: addition.total },
+      currentTotalPrice: { increment: addition.total },
+    },
+  });
+}
+
 export type OrderEditResult = {
   orderEditId: string;
   refundId: string | null;
@@ -669,11 +748,21 @@ export type OrderEditResult = {
  *
  * Built from the rows the edit wrote, not from the plan this attempt made: an edit that resumes
  * only re-plans the half that is still missing, and the timeline has to describe the whole thing.
+ *
+ * `shippingLabel` is the postage half of what was added, when there was one. The money is not split
+ * out for it: `result.added.total` is everything this edit added and both belong to that one figure.
  */
-function editMessage(added: readonly { name: string; quantity: number }[], removed: readonly { name: string; quantity: number }[], result: OrderEditResult, currency: string) {
+function editMessage(
+  added: readonly { name: string; quantity: number }[],
+  removed: readonly { name: string; quantity: number }[],
+  result: OrderEditResult,
+  currency: string,
+  shippingLabel: string | null,
+) {
   const units = (rows: readonly { quantity: number; name: string }[]) => rows.map((r) => `${r.quantity} × ${r.name}`).join(", ");
   const parts: string[] = [];
-  if (added.length) parts.push(`added ${units(added)} (${formatMoney(result.added.total, currency)} owed)`);
+  const addedParts = [...(added.length ? [units(added)] : []), ...(shippingLabel ? [shippingLabel] : [])];
+  if (addedParts.length) parts.push(`added ${addedParts.join(", ")} (${formatMoney(result.added.total, currency)} owed)`);
   if (removed.length) parts.push(`removed ${units(removed)}${result.amountRefunded > 0 ? ` (${formatMoney(result.amountRefunded, currency)} refunded)` : ""}`);
   // Both halves can be empty, and the banner invites exactly that: an edit that only ever meant to
   // take items off, whose refund was refused, is finished "as it stands" to clear the banner. It is
@@ -700,8 +789,15 @@ export async function editOrder(storeId: string, orderId: string, raw: unknown, 
         replayed: false;
         /** the removal half is already committed: a resumed edit whose refund went through */
         refunded: boolean;
-        /** items are already on the order, so a refusal must not invite a second copy of them */
-        hasAdditions: boolean;
+        /**
+         * What the added half has already put on the order, so a refusal can say so without
+         * inviting a second copy of it — and **name what it was**. An edit that charged postage and
+         * added no items was still told "the items you added are already on this order", which is a
+         * sentence about items that do not exist.
+         */
+        wroteAdditions: "items" | "shipping" | null;
+        /** the postage charge this attempt wrote, for the timeline entry the last transaction makes */
+        shippingAdded: string | null;
         removed: Money;
         expectFulfilled: Record<string, number>;
         removalLines: RemovalLine[];
@@ -730,12 +826,15 @@ export async function editOrder(storeId: string, orderId: string, raw: unknown, 
     // removal half; planning the additions again would gate them against stock they already took
     const resuming = Boolean(existing);
     const alreadyAdded = resuming ? await tx.lineItem.findMany({ where: { orderId, orderEditId: editId }, select: { variantId: true, quantity: true } }) : [];
+    /** What a resume's first attempt already wrote: items if it wrote any, else the postage its total must then be. */
+    const writtenKind = (): "items" | "shipping" | null => (alreadyAdded.length > 0 ? "items" : existing && existing.addedTotal > 0 ? "shipping" : null);
     // An item the merchant picked *after* the refusal belongs to no half of this edit: the added
     // half is written and closed. Dropping it silently would report a save that did less than the
     // screen asked for, so it is named and refused instead.
     if (resuming) {
       const locked = unwrittenAdditions(input.additions, addedByVariant(alreadyAdded));
       if (locked.length) throw new UserError(lockedAdditionsMessage(await variantNames(tx, storeId, locked)));
+      if (input.shippingAdditions.length) throw new UserError(LOCKED_SHIPPING_MESSAGE);
     }
     // …and an attempt that got as far as the refund owes nothing more at all. Re-planning those
     // removals would measure them against rows the refund has already decremented, and refuse an
@@ -747,14 +846,15 @@ export async function editOrder(storeId: string, orderId: string, raw: unknown, 
       return {
         replayed: false,
         refunded: true,
-        hasAdditions: alreadyAdded.length > 0,
+        wroteAdditions: writtenKind(),
+        shippingAdded: null,
         removed: { subtotal, tax, total: subtotal + (order.taxesIncluded ? 0 : tax) },
         expectFulfilled: {},
         removalLines: [],
       };
     }
 
-    const request: OrderEditRequestInput = resuming ? { additions: [], removals: input.removals } : input;
+    const request: OrderEditRequestInput = resuming ? { additions: [], removals: input.removals, shippingAdditions: [] } : input;
     const { state, variants } = await editState(tx, storeId, order, request.additions.map((a) => a.variantId));
     const plan = planOrderEdit(state, request);
     if (plan.errors.length) throw new UserError(plan.errors[0].message);
@@ -768,6 +868,7 @@ export async function editOrder(storeId: string, orderId: string, raw: unknown, 
       return { lineItemId: r.lineItemId, quantity: r.quantity, restockType: li.variant?.inventoryItem.tracked ? ("CANCEL" as const) : ("NO_RESTOCK" as const) };
     });
 
+    const shippingAddition = plan.shippingAdditions[0] ?? null;
     if (!resuming) {
       await tx.orderEdit.create({
         data: {
@@ -776,20 +877,24 @@ export async function editOrder(storeId: string, orderId: string, raw: unknown, 
           orderId,
           reason: input.reason,
           notifyCustomer: input.notifyCustomer,
-          addedSubtotal: plan.added.subtotal,
-          addedTax: plan.added.tax,
-          addedTotal: plan.added.total,
+          // the postage is part of what this edit added: `addedTotal` is what the order page reads
+          // to offer "Mark as paid" again, and what the edited-order email calls the new balance
+          addedSubtotal: plan.added.subtotal + plan.addedShipping.price,
+          addedTax: plan.added.tax + plan.addedShipping.tax,
+          addedTotal: plan.amountDue,
           createdByUserId: userId,
         },
       });
       if (plan.additions.length) await writeAdditions(tx, storeId, order, plan, variants, editId, userId);
+      if (shippingAddition) await writeShippingAddition(tx, storeId, order, shippingAddition);
       // the edit's last transaction describes the whole change: this one stays quiet
       await recomputeOrder(tx, orderId, { suppressOrderUpdated: true });
     }
     return {
       replayed: false,
       refunded: false,
-      hasAdditions: resuming ? alreadyAdded.length > 0 : plan.additions.length > 0,
+      wroteAdditions: resuming ? writtenKind() : plan.additions.length > 0 ? "items" : shippingAddition ? "shipping" : null,
+      shippingAdded: resuming ? null : (shippingAddition?.title ?? null),
       removed: { subtotal: plan.removed.subtotal, tax: plan.removed.tax, total: plan.removed.total },
       expectFulfilled,
       removalLines,
@@ -814,8 +919,11 @@ export async function editOrder(storeId: string, orderId: string, raw: unknown, 
       // The first transaction has already committed the added items. Telling the merchant to start
       // again would put a second copy of them on the order; the screen keeps this submission's id,
       // so saving again resumes this edit and only retries the half that failed.
-      if (step1.hasAdditions && e instanceof UserError) {
-        throw new UserError(`${e.message} The items you added are already on this order; change what you're taking off and save again to finish the edit.`);
+      if (step1.wroteAdditions && e instanceof UserError) {
+        // named by what was actually written: an edit that only charged postage added no items, and
+        // telling the merchant to look for items that are not there is how they lose the thread
+        const written = step1.wroteAdditions === "items" ? "The items you added are" : "The shipping charge you added is";
+        throw new UserError(`${e.message} ${written} already on this order; change what you're taking off and save again to finish the edit.`);
       }
       throw e;
     }
@@ -824,7 +932,7 @@ export async function editOrder(storeId: string, orderId: string, raw: unknown, 
   // ── 3) apply the edit: link the refund, write the timeline entry, emit ──
   const finished = await db.$transaction(async (tx) => {
     await lockOrder(tx, storeId, orderId);
-    const order = await tx.order.findFirstOrThrow({ where: { id: orderId, storeId }, select: { currencyCode: true } });
+    const order = await tx.order.findFirstOrThrow({ where: { id: orderId, storeId }, select: { currencyCode: true, taxesIncluded: true } });
     const refund = refundId ? await tx.refund.findFirst({ where: { id: refundId, orderId, storeId }, select: { id: true, totalRefunded: true } }) : null;
     const applied = await tx.orderEdit.updateMany({
       where: { id: editId, appliedAt: null },
@@ -850,14 +958,19 @@ export async function editOrder(storeId: string, orderId: string, raw: unknown, 
 
     // what the edit actually wrote, whichever attempt wrote which half
     const [addedRows, removedRows] = await Promise.all([
-      tx.lineItem.findMany({ where: { orderId, orderEditId: editId }, select: { name: true, quantity: true }, orderBy: { createdAt: "asc" } }),
+      tx.lineItem.findMany({ where: { orderId, orderEditId: editId }, select: { name: true, quantity: true, discountedTotal: true, taxLines: { select: { price: true } } }, orderBy: { createdAt: "asc" } }),
       refund ? tx.refundLineItem.findMany({ where: { refundId: refund.id }, select: { quantity: true, lineItem: { select: { name: true } } }, orderBy: { id: "asc" } }) : Promise.resolve([]),
     ]);
+    // A shipping charge leaves no marker saying which edit wrote it, so a resumed save names it by
+    // arithmetic rather than by row: everything this edit added, less what its line items came to.
+    const addedItemsTotal = sum(addedRows.map((r) => r.discountedTotal + (order.taxesIncluded ? 0 : sum(r.taxLines.map((t) => t.price)))));
+    const shippingLabel = step1.shippingAdded ? `shipping "${step1.shippingAdded}"` : edit.addedTotal > addedItemsTotal ? "shipping" : null;
     const message = editMessage(
       addedRows,
       removedRows.map((r) => ({ name: r.lineItem.name, quantity: r.quantity })),
       result,
       order.currencyCode,
+      shippingLabel,
     );
     await logOrderEvent(tx, storeId, orderId, "edited", message, { userId });
     let queued = await emitWebhook(tx, storeId, "ORDER_EDITS_CREATE", () => orderEditPayload(tx, storeId, edit.id));

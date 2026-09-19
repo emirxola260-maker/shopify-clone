@@ -5,7 +5,7 @@ import { storefrontUrl } from "@/lib/hosts";
 import { resolveStorefront, type StorefrontContext, type StorefrontParams } from "@/server/storefront/context";
 import { getCustomerAccountsSetting, getStorefrontCustomer } from "@/server/modules/customer-accounts";
 
-export type AccountPath = "/account" | "/account/login" | "/account/addresses" | "/account/profile";
+export type AccountPath = "/account" | "/account/login" | "/account/addresses" | "/account/profile" | "/account/reviews";
 
 type Unavailable = { sf: StorefrontContext; available: false };
 

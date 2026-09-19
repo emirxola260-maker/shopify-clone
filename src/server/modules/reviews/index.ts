@@ -4,7 +4,7 @@ import { db } from "@/server/db";
 import { UserError } from "@/lib/action";
 import { invalidate, tags } from "@/server/cache";
 import { enqueue } from "@/server/jobs";
-import { deleteReviewsSchema, moderateReviewsSchema, replyReviewSchema, submitReviewSchema } from "@/lib/schemas/reviews";
+import { deleteReviewsSchema, moderateReviewsSchema, replyReviewSchema, reviseReviewSchema, submitReviewSchema } from "@/lib/schemas/reviews";
 import { EMPTY_RATING_COUNTS, RATINGS, averageRating, ratingSum, totalRatings, type Rating, type RatingCounts, type ReviewStatus } from "@/lib/commerce/reviews";
 
 /**
@@ -153,8 +153,10 @@ export async function submitReview(storeId: string, productId: string, raw: unkn
       return review;
     });
   } catch (e) {
-    // the partial unique index on (productId, customerId): this customer has reviewed this product
-    if (isUniqueViolation(e)) throw new UserError("You've already reviewed this product");
+    // The partial unique index on (productId, customerId): this customer has reviewed this product.
+    // It is partial on a non-null customerId, so whoever sees this sentence is signed in and the
+    // Reviews page in their account really does have their review on it.
+    if (isUniqueViolation(e)) throw new UserError("You've already reviewed this product. You can edit or remove your review in your account.");
     throw e;
   }
 }
@@ -177,13 +179,23 @@ async function loadForModeration(tx: Tx, storeId: string, ids: string[]) {
 }
 
 /**
- * Expire everything a review change is visible through: the store's lists and the product's page.
+ * Expire everything a review change is visible through: the pages of the products it is on.
+ *
+ * The named products and nothing else. Every caller already knows exactly which products changed —
+ * the moderation paths from the rows they loaded, `redactReviewsOf` from its own RETURNING clause —
+ * so the store-wide `tags.reviews` that used to be fired here as well expired the cached review
+ * summary of every other product in the store for no reader: nothing is cached under it. It stays
+ * reserved in src/server/cache.ts for a store-wide review list that does not exist yet, and
+ * tests/unit/reviews-cache-tag.test.ts fails if a read is ever cached under it again.
+ *
+ * `storeId` is kept in the signature because it is the tenant every one of these ids was read under,
+ * and a future store-wide read would need it back here rather than at nine call sites.
  *
  * Exported because redactCustomer (src/server/modules/customers/mutations.ts) rewrites reviews from
  * outside this module and owes the storefront the same expiry every write in here does.
  */
 export function invalidateReviews(storeId: string, productIds: string[]) {
-  invalidate(tags.reviews(storeId), ...[...new Set(productIds)].map(tags.productReviews));
+  invalidate(...[...new Set(productIds)].map(tags.productReviews));
 }
 
 /**
@@ -216,6 +228,135 @@ export async function moderateReviews(storeId: string, raw: unknown, userId: str
   });
   invalidateReviews(storeId, result.productIds);
   return { count: result.count };
+}
+
+// ───────────────────────── the reviewer's own review ─────────────────────────
+
+/**
+ * One answer for "that isn't yours", "that's gone" and "that's another store's".
+ *
+ * Deliberately one sentence for all three: the account page has no business telling a signed-in
+ * customer whether a review id they did not write exists.
+ */
+const NOT_YOURS = "That review is no longer here";
+
+export type MyReview = {
+  id: string;
+  rating: number;
+  title: string | null;
+  body: string;
+  /** the name this review is signed with, which the customer may read here but not change */
+  authorName: string;
+  status: ReviewStatus;
+  createdAt: Date;
+  updatedAt: Date;
+  product: { id: string; title: string; handle: string };
+};
+
+/**
+ * The reviews this signed-in customer wrote, newest first, for the account area's Reviews page.
+ *
+ * Filtered on `customerId` and never on the address: `Review.customerId` is set only for a reviewer
+ * the session proved (schema: `onDelete: SetNull`), while `email` is typed into a form by whoever is
+ * holding the keyboard. It is the ownership proof for all three functions here.
+ */
+export async function myReviews(storeId: string, customerId: string): Promise<MyReview[]> {
+  if (!customerId) return [];
+  const rows = await db.review.findMany({
+    where: { storeId, customerId },
+    orderBy: { createdAt: "desc" },
+    select: { id: true, rating: true, title: true, body: true, authorName: true, status: true, createdAt: true, updatedAt: true, product: { select: { id: true, title: true, handle: true } } },
+  });
+  return rows.map((r) => ({ ...r, status: r.status as ReviewStatus }));
+}
+
+/**
+ * This customer's own review, inside the caller's transaction, or a refusal.
+ *
+ * The `customerId` in the where clause is the entire authorization check, which is why the empty
+ * string is refused before the query rather than passed into it: `where: { customerId: undefined }`
+ * is a filter Prisma *drops*, and a dropped filter here would hand one customer every review in the
+ * store. A row whose `customerId` is null (a review left while signed out) matches no value at all,
+ * so guests' reviews are unreachable from here by construction.
+ */
+async function ownReview(tx: Tx, storeId: string, customerId: string, reviewId: string) {
+  if (!customerId || !reviewId) throw new UserError(NOT_YOURS);
+  const review = await tx.review.findFirst({
+    where: { id: reviewId, storeId, customerId },
+    select: { id: true, productId: true, authorName: true, product: { select: { title: true } } },
+  });
+  if (!review) throw new UserError(NOT_YOURS);
+  return review;
+}
+
+/**
+ * Rewrite the rating, headline and body of a review this customer wrote.
+ *
+ * The rewrite sends the row back to PENDING and clears `publishedAt` — the two move together because
+ * `Review_published_pair` insists, and because the point is that published words cannot be swapped
+ * for different ones without a staff member seeing them first. `moderatedByUserId` is cleared for the
+ * same reason: this row has not been moderated since it changed, and leaving the last moderator's
+ * name on it would say otherwise.
+ *
+ * What it leaves alone: `authorName` and `email` (the identity the queue trusts), `verifiedPurchase`
+ * and `orderId` (the purchase happened, and rewording the review does not unhappen it), and the
+ * store's reply if there is one — staff wrote those words and only staff take them back, and they see
+ * the reply beside the new text in the queue before they publish it again.
+ */
+export async function reviseOwnReview(storeId: string, customerId: string, reviewId: string, raw: unknown): Promise<{ id: string }> {
+  const input = reviseReviewSchema.parse(raw);
+  const result = await db.$transaction(async (tx) => {
+    const review = await ownReview(tx, storeId, customerId, reviewId);
+    await tx.review.update({
+      where: { id: review.id },
+      data: { rating: input.rating, title: input.title, body: input.body, status: "PENDING", publishedAt: null, moderatedByUserId: null },
+      select: { id: true },
+    });
+    await tx.event.create({
+      data: {
+        storeId,
+        subjectType: "PRODUCT",
+        subjectId: review.productId,
+        action: "review_revised",
+        message: `${review.authorName} rewrote their review of "${review.product.title}", waiting to be approved`,
+        // the same attribution submitReview uses: no staff member did this, the online store did
+        attributeToApp: true,
+        appTitle: "Online Store",
+      },
+    });
+    return { id: review.id, productId: review.productId };
+  });
+  invalidateReviews(storeId, [result.productId]);
+  return { id: result.id };
+}
+
+/**
+ * Take a review back for good. The row goes, which is also what gives the customer their
+ * one-review-per-product slot back — the partial unique index is on (productId, customerId), so
+ * withdrawing is the only way a customer can start again from a blank form.
+ *
+ * Not undoable, exactly like `deleteReviews`: the words are gone and the PRODUCT event is all that is
+ * left of them.
+ */
+export async function withdrawOwnReview(storeId: string, customerId: string, reviewId: string): Promise<{ id: string }> {
+  const result = await db.$transaction(async (tx) => {
+    const review = await ownReview(tx, storeId, customerId, reviewId);
+    await tx.review.delete({ where: { id: review.id } });
+    await tx.event.create({
+      data: {
+        storeId,
+        subjectType: "PRODUCT",
+        subjectId: review.productId,
+        action: "review_withdrawn",
+        message: `${review.authorName} withdrew their review of "${review.product.title}"`,
+        attributeToApp: true,
+        appTitle: "Online Store",
+      },
+    });
+    return { id: review.id, productId: review.productId };
+  });
+  invalidateReviews(storeId, [result.productId]);
+  return { id: result.id };
 }
 
 // ───────────────────────── redaction ─────────────────────────

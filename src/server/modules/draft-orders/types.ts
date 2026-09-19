@@ -63,6 +63,8 @@ export type DraftEditorState = {
   shipping: DraftShipping | null;
   note: string;
   tags: string[];
+  /** "YYYY-MM-DD" while the merchant is holding stock for this draft, null when it holds none */
+  reserveInventoryUntil: string | null;
 };
 
 /** A product with its variants, as listed by the editor's product picker. */
@@ -89,4 +91,4 @@ export type DraftPickerProduct = {
 
 export const emptyDraftAddress = (): DraftAddressForm => ({ firstName: "", lastName: "", company: "", address1: "", address2: "", city: "", provinceCode: "", countryCode: "", zip: "", phone: "" });
 
-export const emptyDraftEditorState = (): DraftEditorState => ({ lines: [], customer: null, email: "", shippingAddress: null, discount: null, shipping: null, note: "", tags: [] });
+export const emptyDraftEditorState = (): DraftEditorState => ({ lines: [], customer: null, email: "", shippingAddress: null, discount: null, shipping: null, note: "", tags: [], reserveInventoryUntil: null });

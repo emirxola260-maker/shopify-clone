@@ -361,6 +361,15 @@ async function prepare(payload: EmailJobPayload): Promise<Prepared | null> {
       const data = await toEmailOrder(order, ctx);
       // line totals read like every other email's: what the item costs, before any tax on top
       const added = edit.lineItems.map((l) => ({ title: l.title, variantTitle: l.variantTitle, quantity: l.quantity, total: l.discountedTotal, imageUrl: l.imageUrl && /^https?:/.test(l.imageUrl) ? l.imageUrl : null }));
+      /*
+       * An edit may also have added POSTAGE, and a `ShippingLine` carries no column saying which
+       * edit wrote it — so it is named by the same arithmetic the timeline entry uses (orders/edit.ts):
+       * everything the edit added, less what its line items came to. Without this row the email said
+       * "$16.00 is still to pay for the items that were added" over a list that came to $9.00, and a
+       * postage-only edit said it over no list at all.
+       */
+      const addedShipping = edit.addedSubtotal - edit.lineItems.reduce((total, l) => total + l.discountedTotal, 0);
+      if (addedShipping > 0) added.push({ title: "Shipping", variantTitle: null, quantity: 1, total: addedShipping, imageUrl: null });
       const removed = (edit.refund?.lineItems ?? []).map((rl) => ({ title: rl.lineItem.title, variantTitle: rl.lineItem.variantTitle, quantity: rl.quantity, total: rl.subtotal, imageUrl: null }));
       return {
         kind: payload.kind,

@@ -11,6 +11,7 @@ import {
   capturePayment,
   holdFulfillmentOrder,
   markAsPaid,
+  moveFulfillmentOrder,
   releaseFulfillmentHold,
   updateOrderNote,
   updateOrderTags,
@@ -174,6 +175,22 @@ export async function releaseFulfillmentHoldAction(handle: string, holdId: strin
   return orderAction(async () => {
     const { store, session } = await requireStore(handle, { orders: ["write"] });
     return releaseFulfillmentHold(store.id, id.data, session.user.id);
+  });
+}
+
+/**
+ * Re-route one shipment. The location is only checked for shape here — that it belongs to this
+ * store, is active, and is not the one the shipment is already at is the service's to decide under
+ * its own lock, because this side of the wire cannot know any of it.
+ */
+export async function moveFulfillmentOrderAction(handle: string, fulfillmentOrderId: string, locationId: unknown): Promise<ActionResult<string>> {
+  const id = idSchema.safeParse(fulfillmentOrderId);
+  if (!id.success) return fail("Fulfillment not found");
+  const target = idSchema.safeParse(locationId);
+  if (!target.success) return fail("Choose a location");
+  return orderAction(async () => {
+    const { store, session } = await requireStore(handle, { orders: ["write"] });
+    return moveFulfillmentOrder(store.id, id.data, target.data, session.user.id);
   });
 }
 

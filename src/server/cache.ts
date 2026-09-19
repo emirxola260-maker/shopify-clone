@@ -17,10 +17,19 @@ export const tags = {
   markets: (storeId: string) => `store:${storeId}:markets`,
   /**
    * Reviews are their own tags, deliberately not folded into product()/products(): publishing one
-   * review would otherwise expire the whole product catalogue read. `reviews` covers the store's
-   * review lists, `productReviews` the one product page the review is on — moderating a review
-   * expires both. (Campaigns need no tag at all: nothing under src/app/(platform) reads a campaign
-   * through "use cache", so a campaign write invalidates nothing.)
+   * review would otherwise expire the whole product catalogue read. `productReviews` is the one in
+   * service — the product page a review is on, which is the only thing any cached read is about, and
+   * what moderating a review expires.
+   *
+   * `reviews` is **reserved and passed to no `cacheTag`**: the name a store-wide review list would
+   * cache under, kept for the day one exists, in the same spirit as the reserved `JobType` values
+   * Phase 6 kept with no handler. It used to be fired by `invalidateReviews` and carried by both
+   * storefront reads, which made publishing one review expire the cached review summary of every
+   * product in the store — a cost with no reader behind it. tests/unit/reviews-cache-tag.test.ts
+   * holds the reservation: put this on a read and the write that expires it has to come back too.
+   *
+   * (Campaigns need no tag at all: nothing under src/app/(platform) reads a campaign through
+   * "use cache", so a campaign write invalidates nothing.)
    */
   reviews: (storeId: string) => `store:${storeId}:reviews`,
   productReviews: (productId: string) => `product-reviews:${productId}`,

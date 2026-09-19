@@ -3,7 +3,9 @@
 import { refresh } from "next/cache";
 import * as z from "zod";
 import { fail, guarded, ok, parseInput, UserError, type ActionResult } from "@/lib/action";
+import { reviseReviewSchema } from "@/lib/schemas/reviews";
 import { addressInputSchema } from "@/server/modules/orders/core";
+import { reviseOwnReview, withdrawOwnReview } from "@/server/modules/reviews";
 import {
   createCustomerAddress,
   customerProfileSchema,
@@ -32,6 +34,8 @@ import { adoptCartOnLogin } from "@/server/modules/customer-accounts/session";
 const NOT_HERE = "Customer accounts aren't available on this address.";
 const ACCOUNTS_OFF = "This store doesn't offer customer accounts.";
 const SIGNED_OUT = "You've been logged out. Log in again to continue.";
+/** An id the client sent that is not even shaped like one — the same thing a stale list looks like. */
+const REVIEW_GONE = "That review is no longer here.";
 
 const LOGIN_FAILURES: Record<Extract<LoginOutcome, { ok: false }>["reason"], string> = {
   SIGNED_OUT: "We couldn't log you in. Request a new code and try again.",
@@ -142,6 +146,36 @@ export async function updateProfileAction(input: unknown): Promise<ActionResult<
     const profile = parseInput(customerProfileSchema, input);
     if (!profile.ok) return profile;
     await updateCustomerProfile(storeId, customerId, profile.data);
+    refresh();
+    return ok(undefined);
+  });
+}
+
+/*
+ * The two writes behind Account › Reviews. Both take a review id from the client and neither trusts
+ * it for anything: `asCustomer` resolves the store from the request host and the customer from the
+ * session, and the service matches the row on `(id, storeId, customerId)` — so an id belonging to
+ * another customer, to a guest, or to another store is a sentence and not a write. There is no
+ * "review someone else's" path to get wrong here, because there is no path that takes a customer id.
+ */
+
+export async function reviseReviewAction(reviewId: unknown, input: unknown): Promise<ActionResult<void>> {
+  return asCustomer(async ({ storeId, customerId }) => {
+    const id = idSchema.safeParse(reviewId);
+    if (!id.success) return fail(REVIEW_GONE);
+    const revision = parseInput(reviseReviewSchema, input);
+    if (!revision.ok) return revision;
+    await reviseOwnReview(storeId, customerId, id.data, revision.data);
+    refresh();
+    return ok(undefined);
+  });
+}
+
+export async function withdrawReviewAction(reviewId: unknown): Promise<ActionResult<void>> {
+  return asCustomer(async ({ storeId, customerId }) => {
+    const id = idSchema.safeParse(reviewId);
+    if (!id.success) return fail(REVIEW_GONE);
+    await withdrawOwnReview(storeId, customerId, id.data);
     refresh();
     return ok(undefined);
   });

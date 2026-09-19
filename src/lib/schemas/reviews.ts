@@ -42,6 +42,19 @@ export const submitReviewSchema = z.object({
   elapsedMs: z.number().int().min(0).max(86_400_000).nullish(),
 });
 
+/**
+ * What a customer may change about the review they left: the three fields that are their opinion,
+ * and nothing else.
+ *
+ * Deliberately `submitReviewSchema` picked apart rather than a second declaration, so the rewrite is
+ * held to the same limits the first draft was. `authorName` and `email` are left out because they are
+ * the identity the moderation queue trusts — the name shown beside the words and the address staff
+ * would answer at — and a published review whose author could be renamed is a different review. The
+ * honeypot and the dwell timer are left out too: both belong to the anonymous product-page form, and
+ * this edit happens behind a session.
+ */
+export const reviseReviewSchema = submitReviewSchema.pick({ rating: true, title: true, body: true });
+
 const idList = z.array(z.string().trim().min(1).max(64)).min(1, "Choose a review").max(100, "That is more reviews than one go can take");
 
 export const moderateReviewsSchema = z.object({

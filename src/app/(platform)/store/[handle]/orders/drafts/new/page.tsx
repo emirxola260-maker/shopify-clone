@@ -1,4 +1,5 @@
 import { requireStoreOrRedirect } from "@/server/session";
+import { isoDate } from "@/lib/dates";
 import { getNewDraftContext } from "@/server/modules/draft-orders";
 import { emptyDraftEditorState } from "@/server/modules/draft-orders/types";
 import { suspended } from "@/components/suspended";
@@ -26,6 +27,7 @@ export default suspended(async function NewDraftOrderPage({ params }: PageProps<
       initial={emptyDraftEditorState()}
       taxContext={ctx.taxContext}
       defaultCountry={ctx.defaultCountry}
+      today={isoDate(new Date())}
     />
   );
 });

@@ -1,20 +1,27 @@
+import { readFileSync, readdirSync } from "node:fs";
+import path from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { db } from "@/server/db";
 import { UserError } from "@/lib/action";
 import { saveProduct } from "@/server/modules/products";
-import { placeOrder, type PlaceOrderInput, type PlaceOrderLine } from "@/server/modules/orders/place";
+import { placeOrder, type PlaceOrderInput, type PlaceOrderLine, type PlaceOrderShipping } from "@/server/modules/orders/place";
 import { cancelOrder, createFulfillment, createRefund, markAsPaid, setOrdersArchived } from "@/server/modules/orders/operations";
 import { createReturn } from "@/server/modules/orders/returns";
 import { editOrder, findUnfinishedEdit, getOrderEditState, previewOrderEdit } from "@/server/modules/orders/edit";
 import { getOrderDetail } from "@/server/modules/orders/queries";
 import { buildOrderView, loadOrderExtras } from "@/app/(platform)/store/[handle]/orders/[id]/_components/order-view";
 import { createSubscription, deleteSubscription } from "@/server/modules/webhooks";
-import { renderNotificationPreview } from "@/server/modules/notifications";
+import { renderNotificationPreview, sendNotification } from "@/server/modules/notifications";
+import { DEV_MAIL_DIR } from "@/server/email";
 import { NOTIFICATIONS, SENDABLE_KINDS, kindFromSlug, notificationSlug } from "@/server/modules/notifications/catalog";
 import { saveNotificationSchema } from "@/server/modules/notifications/validation";
 import { EMITTED_TOPICS, topicWire } from "@/server/modules/webhooks/topics";
+import { orderSumsByBucket, totalOrderSums } from "@/server/modules/analytics/queries";
+import { orderSumsOf, type OrderRecord } from "@/lib/analytics/metrics";
+import { presetRange } from "@/lib/analytics/dates";
 import type { ProductInput, VariantInput } from "@/lib/schemas/product";
 import { createTestStore } from "../support/fixtures";
+import { sweepDevMail } from "../support/dev-mail";
 import { NEVER_SENT } from "../support/webhook-secrets";
 
 /**
@@ -179,6 +186,27 @@ const orderRow = (orderId: string) => db.order.findUniqueOrThrow({ where: { id: 
 const lineRows = (orderId: string) => db.lineItem.findMany({ where: { orderId }, orderBy: { createdAt: "asc" } });
 const actions = async (orderId: string) => (await db.event.findMany({ where: { subjectType: "ORDER", subjectId: orderId }, orderBy: { createdAt: "asc" } })).map((e) => e.action);
 const ledgerFor = (orderId: string) => db.inventoryAdjustment.findMany({ where: { referenceDocumentUri: `order:${orderId}` }, orderBy: [{ createdAt: "asc" }, { name: "asc" }] });
+
+/** Every order of this store as the analytics reference implementation wants it. */
+async function orderRecords(): Promise<OrderRecord[]> {
+  const orders = await db.order.findMany({
+    where: { storeId: ctx.store.id },
+    include: { lineItems: { include: { discountAllocations: { include: { discountApplication: true } } } }, shippingLines: true, taxLines: true },
+  });
+  return orders.map((o) => ({
+    processedAt: o.processedAt,
+    test: o.test,
+    taxesIncluded: o.taxesIncluded,
+    customerId: o.customerId,
+    lines: o.lineItems.map((l) => ({
+      originalTotal: l.originalTotal,
+      productDiscount: l.totalDiscount,
+      orderDiscount: l.discountAllocations.filter((a) => a.discountApplication.discountClass === "ORDER").reduce((s, a) => s + a.allocatedAmount, 0),
+    })),
+    shipping: o.shippingLines.map((s) => s.discountedPrice),
+    taxes: o.taxLines.map((t) => t.price),
+  }));
+}
 
 async function userError(p: Promise<unknown>) {
   const e = await p.then(
@@ -346,6 +374,277 @@ describe("adding an item to a paid order", () => {
     const extra = await makeVariant("Spender Mug", { price: 1100 });
     await edit(placed.orderId, { additions: [{ variantId: extra.id, quantity: 1 }] });
     expect((await db.customer.findUniqueOrThrow({ where: { id: customer.id } })).amountSpent).toBe(before + 1100);
+  });
+});
+
+// ───────────── adding a shipping charge ─────────────
+
+/** A shipping line for `place()`; the pieces every case here varies are the two prices. */
+const postage = (over: Partial<PlaceOrderShipping> = {}): PlaceOrderShipping => ({
+  title: "Standard",
+  code: "standard",
+  handle: null,
+  deliveryMethodType: "SHIPPING",
+  pickupLocationId: null,
+  originalPrice: 500,
+  discountedPrice: 500,
+  ...over,
+});
+
+const shippingRows = (orderId: string) => db.shippingLine.findMany({ where: { orderId }, orderBy: { id: "asc" } });
+const addShipping = (title: string, price: number) => ({ additions: [], removals: [], shippingAdditions: [{ title, price }] });
+
+/** The address every order here is placed with (`orderInput`), and so the one its emails go to. */
+const BUYER = "buyer@example.com";
+
+/**
+ * The newest email this run wrote for `to`, as the file transport left it in `.data/mail`. Vitest
+ * runs with no RESEND_API_KEY and NODE_ENV="test", so `sendEmail` takes the file branch — which is
+ * the only way to read the rendered HTML back: `NotificationDelivery` keeps the recipient and the
+ * subject, never the body.
+ */
+function latestMailHtml(since: number, to: string): string {
+  const files = readdirSync(DEV_MAIL_DIR)
+    .filter((f) => f.endsWith(".json") && Number(f.split("-")[0]) >= since)
+    .sort()
+    .reverse();
+  for (const file of files) {
+    const mail = JSON.parse(readFileSync(path.join(DEV_MAIL_DIR, file), "utf8")) as { to: string[]; html: string };
+    if (mail.to.includes(to)) return mail.html;
+  }
+  throw new Error(`no email to ${to} written since ${since}`);
+}
+
+/** The store's own tax setup for one case, undone afterwards so the rest of the file is untouched. */
+async function withTaxedShipping<T>(ratePpm: number, run: () => Promise<T>): Promise<T> {
+  const rate = await db.taxRate.create({ data: { storeId: ctx.store.id, countryCode: "US", provinceCode: "IL", title: "IL state tax", ratePpm, position: 0 } });
+  await db.store.update({ where: { id: ctx.store.id }, data: { taxShipping: true } });
+  try {
+    return await run();
+  } finally {
+    await db.store.update({ where: { id: ctx.store.id }, data: { taxShipping: false } });
+    await db.taxRate.delete({ where: { id: rate.id } });
+  }
+}
+
+describe("adding a shipping charge to a placed order", () => {
+  it("writes the line and its tax, and moves exactly the order's shipping and total columns", async () => {
+    await withTaxedShipping(62_500, async () => {
+      const v = await makeVariant("Postage Tee", { price: 2500 });
+      const placed = await place([orderLine(v, 1)], { shipping: postage(), expectedTotal: 3000 });
+      const before = await orderRow(placed.orderId);
+      expect([before.totalShippingPrice, before.currentShippingPrice, before.totalPrice, before.currentTotalPrice]).toEqual([500, 500, 3000, 3000]);
+
+      // the preview the merchant approves, through the request schema the preview action parses
+      const request = addShipping("Express post", 800);
+      const plan = await previewOrderEdit(ctx.store.id, placed.orderId, request);
+      expect(plan.errors).toEqual([]);
+      expect(plan.shippingBlocked).toBeNull();
+      expect(plan.addedShipping).toEqual({ price: 800, tax: 50, total: 850 });
+      expect(plan.amountDue).toBe(850);
+
+      const result = await edit(placed.orderId, request);
+      // the number on the screen is the number that was written
+      expect(result.amountDue).toBe(plan.amountDue);
+      expect(result.added).toEqual({ subtotal: 800, tax: 50, total: 850 });
+      expect(result.refundId).toBeNull();
+
+      const lines = await shippingRows(placed.orderId);
+      expect(lines).toHaveLength(2);
+      const added = lines[1];
+      expect(added).toMatchObject({
+        title: "Express post",
+        custom: true,
+        source: "platform",
+        deliveryMethodType: "SHIPPING",
+        pickupLocationId: null,
+        // nothing discounts it, so all three prices are the one the merchant typed
+        originalPrice: 800,
+        discountedPrice: 800,
+        currentDiscountedPrice: 800,
+      });
+      // its tax belongs to the shipping line and to the order: orderId is what the payment card sums
+      const taxLines = await db.taxLine.findMany({ where: { shippingLineId: added.id } });
+      expect(taxLines.map((t) => [t.orderId, t.lineItemId, t.title, t.ratePpm, t.price])).toEqual([[placed.orderId, null, "IL state tax", 62_500, 50]]);
+
+      const order = await orderRow(placed.orderId);
+      expect(order.currentShippingPrice).toBe(before.currentShippingPrice + 800);
+      expect(order.currentTotalPrice).toBe(before.currentTotalPrice + 850);
+      expect(order.currentTotalTax).toBe(before.currentTotalTax + 50);
+      // and the as-placed twins with them: Appendix Q's rule for an addition, which is what keeps
+      // totalPrice = subtotalPrice + totalShippingPrice + totalTax true on an edited order
+      expect(order.totalShippingPrice).toBe(before.totalShippingPrice + 800);
+      expect(order.totalPrice).toBe(before.totalPrice + 850);
+      expect(order.totalTax).toBe(before.totalTax + 50);
+      expect(order.totalPrice).toBe(order.subtotalPrice + order.totalShippingPrice + order.totalTax);
+      // no item column moved: a postage charge is not a line item
+      expect([order.totalLineItemsPrice, order.subtotalPrice, order.currentSubtotalPrice]).toEqual([before.totalLineItemsPrice, before.subtotalPrice, before.currentSubtotalPrice]);
+
+      expect(order.financialStatus).toBe("PARTIALLY_PAID");
+      expect(order.totalOutstanding).toBe(850);
+      const event = await db.event.findFirstOrThrow({ where: { subjectId: placed.orderId, action: "edited" } });
+      expect(event.message).toBe('Order edited: added shipping "Express post" ($8.50 owed)');
+
+      // …and Mark as paid collects it to the cent and no more
+      await markAsPaid(ctx.store.id, placed.orderId, null);
+      const paid = await orderRow(placed.orderId);
+      expect(paid.financialStatus).toBe("PAID");
+      expect(paid.totalOutstanding).toBe(0);
+      expect(paid.totalReceived).toBe(before.totalReceived + 850);
+    });
+  });
+
+  it("keeps the admin's payment card adding up, and the dashboard's shipping total with it", async () => {
+    await withTaxedShipping(62_500, async () => {
+      const v = await makeVariant("Card Tee", { price: 2000 });
+      const placed = await place([orderLine(v, 1)], { shipping: postage({ originalPrice: 0, discountedPrice: 0 }), expectedTotal: 2000 });
+      await edit(placed.orderId, addShipping("Courier", 1200));
+
+      // the order page's payment card: its rows still sum to the total it prints
+      const detail = await getOrderDetail(ctx.store.id, placed.orderId);
+      const extras = await loadOrderExtras(ctx.store.id, detail!.order);
+      const view = buildOrderView(detail!, { handle: "demo", timeZone: "UTC", imageFor: extras.imageFor, customerOrdinal: extras.customerOrdinal, draftOrder: extras.draftOrder, disputes: extras.disputes, unfinishedEdit: extras.unfinishedEdit, locations: extras.locations });
+      const rows = (xs: { amount: number }[]) => xs.reduce((s, r) => s + r.amount, 0);
+      expect(view.payment.shipping.map((r) => [r.detail, r.amount])).toEqual([
+        ["Standard", 0],
+        ["Courier", 1200],
+      ]);
+      expect(view.payment.subtotal + rows(view.payment.discounts) + rows(view.payment.shipping) + rows(view.payment.taxes)).toBe(view.payment.total);
+
+      // analytics read the ShippingLine and TaxLine rows, never the order's columns: the SQL sums
+      // and the reference implementation still agree about this store once an edit has added postage
+      const range = presetRange("last_30_days", "UTC", new Date());
+      const [buckets, records] = await Promise.all([orderSumsByBucket(ctx.store.id, range), orderRecords()]);
+      const reference = orderSumsOf(records, range.start, range.end);
+      expect(totalOrderSums(buckets)).toEqual(reference);
+      expect(reference.shipping).toBeGreaterThanOrEqual(1200);
+    });
+  });
+
+  it("is owed on top of an item addition, and independently of what the same save refunds", async () => {
+    const { orderId, lineId, total } = await sold("Mixed Tee", 2);
+    const extra = await makeVariant("Mixed Mug", { price: 900 });
+    const before = await orderRow(orderId);
+    const request = { additions: [{ variantId: extra.id, quantity: 1 }], removals: [{ lineItemId: lineId, quantity: 1 }], shippingAdditions: [{ title: "Next day", price: 700 }] };
+    const plan = await previewOrderEdit(ctx.store.id, orderId, request);
+    expect(plan.amountDue).toBe(1600);
+    expect(plan.amountToRefund).toBe(2500);
+
+    const result = await edit(orderId, request);
+    expect(result.amountDue).toBe(1600);
+    expect(result.amountRefunded).toBe(2500);
+    const order = await orderRow(orderId);
+    // the two halves are never netted: the postage and the added mug are owed, the unit went back
+    expect(order.totalPrice).toBe(total + 1600);
+    expect(order.currentTotalPrice).toBe(total + 1600 - 2500);
+    expect(order.totalShippingPrice).toBe(before.totalShippingPrice + 700);
+    expect(order.currentShippingPrice).toBe(before.currentShippingPrice + 700);
+    expect(order.totalOutstanding).toBe(plan.newTotalOutstanding);
+    const event = await db.event.findFirstOrThrow({ where: { subjectId: orderId, action: "edited" } });
+    expect(event.message).toBe('Order edited: added 1 × Mixed Mug, shipping "Next day" ($16.00 owed); removed 1 × Mixed Tee ($25.00 refunded)');
+  });
+
+  it("stays on the order when the refund half is refused, and no second charge can join that edit", async () => {
+    const { orderId, lineId } = await sold("Halfway Tee", 2);
+    const before = await orderRow(orderId);
+    const id = crypto.randomUUID();
+    const draft = { additions: [], removals: [{ lineItemId: lineId, quantity: 1 }], shippingAdditions: [{ title: "Courier", price: 600 }] };
+
+    refundHook.before = async () => {
+      throw new UserError("The refund was declined.");
+    };
+    // and the sentence names what was written. No items were added here — a shipping charge was —
+    // so "the items you added are already on this order" would send the merchant looking for rows
+    // that do not exist.
+    const refused = await userError(editOrder(ctx.store.id, orderId, { id, ...draft }, null));
+    expect(refused).toContain("The shipping charge you added is already on this order");
+    expect(refused).not.toContain("items you added");
+    // the charge committed with the first transaction, and the edit is unapplied
+    expect(await shippingRows(orderId)).toHaveLength(1);
+    expect((await orderRow(orderId)).currentTotalPrice).toBe(before.currentTotalPrice + 600);
+    expect((await db.orderEdit.findUniqueOrThrow({ where: { id } })).appliedAt).toBeNull();
+
+    // the same draft, previewed with that id: the charge is written and this half can take no more
+    const resumed = await previewOrderEdit(ctx.store.id, orderId, draft, id);
+    expect(resumed.resuming).toMatchObject({ added: { total: 600 }, refunded: false });
+    expect(resumed.errors.map((e) => e.code)).toContain("RESUME_ADDITIONS_LOCKED");
+    expect(await userError(editOrder(ctx.store.id, orderId, { id, ...draft }, null))).toContain("Part of this edit is already saved");
+    expect(await shippingRows(orderId)).toHaveLength(1);
+
+    // …and taking the charge back out is a way forward the engine accepts, which is the whole
+    // reason the screen must keep that control reachable on a resume: a plan with an error the
+    // merchant cannot clear is a dead end, not a refusal.
+    const escaped = await previewOrderEdit(ctx.store.id, orderId, { ...draft, shippingAdditions: [] }, id);
+    expect(escaped.errors, "a resumed plan with the charge removed is clean").toEqual([]);
+    expect(escaped.resuming).toMatchObject({ added: { total: 600 } });
+
+    // finishing it without the charge writes nothing more and still describes the postage
+    const finished = await editOrder(ctx.store.id, orderId, { id, additions: [], removals: [], shippingAdditions: [] }, null);
+    expect(finished.orderEditId).toBe(id);
+    expect(finished.added.total).toBe(600);
+    expect(await shippingRows(orderId)).toHaveLength(1);
+    expect((await db.event.findFirstOrThrow({ where: { subjectId: orderId, action: "edited" } })).message).toBe("Order edited: added shipping ($6.00 owed)");
+  });
+
+  it("refuses an order that already carries more than one shipping charge", async () => {
+    const v = await makeVariant("Twice Tee", { price: 2000 });
+    const placed = await place([orderLine(v, 1)], { shipping: postage(), expectedTotal: 2500 });
+    await edit(placed.orderId, addShipping("Second", 300));
+    expect(await shippingRows(placed.orderId)).toHaveLength(2);
+
+    const plan = await previewOrderEdit(ctx.store.id, placed.orderId, addShipping("Third", 300));
+    expect(plan.shippingBlocked).toMatch(/already carries more than one shipping charge/);
+    expect(plan.errors.map((e) => e.code)).toEqual(["SHIPPING_NOT_EDITABLE"]);
+    expect(await userError(edit(placed.orderId, addShipping("Third", 300)))).toMatch(/already carries more than one shipping charge/);
+    expect(await shippingRows(placed.orderId)).toHaveLength(2);
+  });
+
+  it("refuses an order that carries a free-shipping discount", async () => {
+    const v = await makeVariant("Freeship Tee", { price: 2000 });
+    const placed = await place([orderLine(v, 1)], {
+      shipping: postage({ discountedPrice: 0 }),
+      applications: [
+        {
+          index: 0,
+          type: "AUTOMATIC",
+          discountId: null,
+          title: "Free shipping",
+          code: null,
+          discountClass: "SHIPPING",
+          allocationMethod: "ACROSS",
+          targetSelection: "ALL",
+          targetType: "SHIPPING_LINE",
+          valueType: "PERCENTAGE",
+          percentageBps: 10_000,
+          amount: null,
+        },
+      ],
+      allocations: [{ applicationIndex: 0, lineKey: null, amount: 500 }],
+      expectedTotal: 2000,
+    });
+    const plan = await previewOrderEdit(ctx.store.id, placed.orderId, addShipping("Express post", 800));
+    expect(plan.shippingBlocked).toMatch(/shipping discount/);
+    expect(plan.errors.map((e) => e.code)).toEqual(["SHIPPING_NOT_EDITABLE"]);
+    expect(await userError(edit(placed.orderId, addShipping("Express post", 800)))).toMatch(/shipping discount/);
+    expect(await shippingRows(placed.orderId)).toHaveLength(1);
+  });
+
+  it("refuses an order the customer collects in person", async () => {
+    const pickup = await db.location.create({ data: { storeId: ctx.store.id, name: "Counter B", countryCode: "US" } });
+    try {
+      const v = await makeVariant("Collected Tee", { locationId: pickup.id });
+      const placed = await place([orderLine(v, 1)], {
+        shipping: postage({ title: "Pickup", code: "pickup", deliveryMethodType: "PICK_UP", pickupLocationId: pickup.id, originalPrice: 0, discountedPrice: 0 }),
+        expectedTotal: 2500,
+      });
+      const plan = await previewOrderEdit(ctx.store.id, placed.orderId, addShipping("Express post", 800));
+      expect(plan.shippingBlocked).toMatch(/collected in person/);
+      expect(await userError(edit(placed.orderId, addShipping("Express post", 800)))).toMatch(/collected in person/);
+      expect(await shippingRows(placed.orderId)).toHaveLength(1);
+    } finally {
+      await db.order.deleteMany({ where: { storeId: ctx.store.id, shippingLines: { some: { pickupLocationId: pickup.id } } } });
+      await db.location.delete({ where: { id: pickup.id } });
+    }
   });
 });
 
@@ -628,6 +927,7 @@ describe("an interrupted edit, found again from the order page", () => {
       draftOrder: extras.draftOrder,
       disputes: extras.disputes,
       unfinishedEdit: extras.unfinishedEdit,
+      locations: extras.locations,
     });
   }
 
@@ -1084,6 +1384,55 @@ describe("notifying the customer", () => {
     const job = await db.job.findFirstOrThrow({ where: { storeId: ctx.store.id, uniqueKey: `order-edited:${loud.orderEditId}` } });
     expect(job.payload).toMatchObject({ kind: "ORDER_EDITED", orderId, orderEditId: loud.orderEditId });
     await db.job.deleteMany({ where: { storeId: ctx.store.id, type: "SEND_EMAIL" } });
+  });
+
+  it("names the postage it charged instead of asserting items that were never added", async () => {
+    /*
+     * The email builds its "Added to your order" list from `OrderEdit.lineItems`, and `addedTotal`
+     * now carries the postage too — so a shipping-only edit used to mail a "Here's what changed"
+     * with nothing listed under it and "$7.00 is still to pay for the items that were added". The
+     * notification checkbox is on by default whenever the order has an address, so that was the
+     * ordinary path, not an opt-in.
+     */
+    const since = Date.now() - 1;
+    const { orderId } = await sold("Postage Only Tee", 1);
+    const charged = await edit(orderId, { ...addShipping("Courier", 700), notifyCustomer: true });
+    expect(charged.added.total).toBe(700);
+
+    expect((await sendNotification({ kind: "ORDER_EDITED", orderId, orderEditId: charged.orderEditId }, null))?.status).toBe("SENT");
+    const html = latestMailHtml(since, BUYER);
+    expect(html).toContain("Your order has changed");
+    // the postage is a row of its own, so the list adds up to the figure below it…
+    expect(html).toContain("Added to your order");
+    expect(html).toContain("Shipping");
+    expect(html).toContain("$7.00");
+    // …and the figure no longer claims to be for items
+    expect(html).toContain("is still to pay for what was added to your order");
+    expect(html).not.toContain("for the items that were added");
+
+    // a mixed edit lists both halves, and they still come to the amount due
+    const mug = await makeVariant("Mailed Mug", { price: 900 });
+    const { orderId: mixedId, lineId } = await sold("Mixed Mail Tee", 2);
+    const mixed = await edit(mixedId, {
+      additions: [{ variantId: mug.id, quantity: 1 }],
+      removals: [{ lineItemId: lineId, quantity: 1 }],
+      shippingAdditions: [{ title: "Next day", price: 700 }],
+      notifyCustomer: true,
+    });
+    expect((await sendNotification({ kind: "ORDER_EDITED", orderId: mixedId, orderEditId: mixed.orderEditId }, null))?.status).toBe("SENT");
+    const mixedHtml = latestMailHtml(since, BUYER);
+    expect(mixedHtml).toContain("Mailed Mug");
+    expect(mixedHtml).toContain("Shipping");
+    expect(mixedHtml).toContain("$9.00");
+    expect(mixedHtml).toContain("$7.00");
+    // $9.00 + $7.00, and the two rows above are now the whole of it (react-email splits the amount
+    // from the sentence with an HTML comment, so the figure is asserted on its own)
+    expect(mixed.added.total).toBe(1600);
+    expect(mixedHtml).toContain("$16.00");
+    expect(mixedHtml).toContain("is still to pay for what was added to your order");
+
+    await db.job.deleteMany({ where: { storeId: ctx.store.id, type: "SEND_EMAIL" } });
+    sweepDevMail(since, (to) => to.includes(BUYER));
   });
 });
 

@@ -5,10 +5,11 @@ import { fulfillmentStatusLabel } from "@/lib/commerce/order-status";
 import { FulfillmentStatusBadge, fulfillmentOrderBadgeStatus } from "../../_lib/status-badges";
 import { HoldFulfillmentButton, ReleaseHoldButton } from "./fulfillment-holds";
 import { LineItemList } from "./line-items";
-import type { FulfillmentOrderView } from "./types";
+import { MoveFulfillmentButton } from "./move-fulfillment";
+import type { FulfillmentOrderCardView } from "./order-view";
 
 /** One open / on-hold / scheduled fulfillment order with its remaining items and the Fulfill action. */
-export function FulfillmentOrderCard({ handle, orderId, fo, currency, canWrite, cancelled }: { handle: string; orderId: string; fo: FulfillmentOrderView; currency: string; canWrite: boolean; cancelled: boolean }) {
+export function FulfillmentOrderCard({ handle, orderId, fo, currency, canWrite, cancelled }: { handle: string; orderId: string; fo: FulfillmentOrderCardView; currency: string; canWrite: boolean; cancelled: boolean }) {
   const onHold = fo.status === "ON_HOLD";
   const scheduled = fo.status === "SCHEDULED";
   const badgeStatus = fulfillmentOrderBadgeStatus(fo.status);
@@ -68,6 +69,8 @@ export function FulfillmentOrderCard({ handle, orderId, fo, currency, canWrite, 
           <div className="mt-3 flex flex-wrap items-center justify-end gap-3 border-t border-[var(--p-border)] pt-3">
             {onHold && <span className="text-xs text-[var(--p-text-subdued)]">Items can be fulfilled once the hold is released</span>}
             {scheduled && <span className="text-xs text-[var(--p-text-subdued)]">Items can be fulfilled on the scheduled date</span>}
+            {/* re-routing is per shipment too, and only offered while there is somewhere to move to */}
+            <MoveFulfillmentButton handle={handle} fulfillmentOrderId={fo.id} currentLocationName={fo.locationName} targets={fo.moveTargets} />
             {/* holding is per shipment: this one waits while the order's other shipments carry on */}
             <HoldFulfillmentButton handle={handle} fulfillmentOrderId={fo.id} held={onHold} />
             {blocked ? (

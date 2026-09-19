@@ -179,7 +179,9 @@ export function OrderEditedEmail({
         </>
       )}
       {amountRefunded > 0 && <Paragraph>{money(amountRefunded, order.currency)} has been refunded to your original payment method. Depending on your bank, it can take up to 10 business days to appear.</Paragraph>}
-      {amountDue > 0 && <Paragraph>{money(amountDue, order.currency)} is still to pay for the items that were added. We&apos;ll be in touch about settling it.</Paragraph>}
+      {/* "what was added", not "the items that were added": an edit may have added postage and no
+          items at all, and the sentence used to assert items the customer could not see listed. */}
+      {amountDue > 0 && <Paragraph>{money(amountDue, order.currency)} is still to pay for what was added to your order. We&apos;ll be in touch about settling it.</Paragraph>}
       <Cta href={order.statusUrl}>View your order</Cta>
     </EmailLayout>
   );

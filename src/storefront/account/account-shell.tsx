@@ -3,12 +3,13 @@ import { cn } from "@/lib/utils";
 import { LogoutButton } from "./logout-button";
 import { cardClass } from "./styles";
 
-export type AccountSection = "orders" | "addresses" | "profile";
+export type AccountSection = "orders" | "addresses" | "profile" | "reviews";
 
 const SECTIONS: { key: AccountSection; label: string; path: string }[] = [
   { key: "orders", label: "Orders", path: "/account" },
   { key: "addresses", label: "Addresses", path: "/account/addresses" },
   { key: "profile", label: "Profile", path: "/account/profile" },
+  { key: "reviews", label: "Reviews", path: "/account/reviews" },
 ];
 
 const navItem = "block whitespace-nowrap rounded-[var(--sf-radius)] px-3 py-2 text-sm transition hover:bg-[var(--sf-muted)]";

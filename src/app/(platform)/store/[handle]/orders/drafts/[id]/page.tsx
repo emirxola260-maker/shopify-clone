@@ -1,5 +1,6 @@
 import { notFound } from "next/navigation";
 import { requireStoreOrRedirect } from "@/server/session";
+import { isoDate } from "@/lib/dates";
 import { getDraftOrderForEdit } from "@/server/modules/draft-orders";
 import { MetafieldsCard } from "@/components/admin/metafields/metafields-card";
 import { loadMetafieldCard } from "@/server/modules/metafields/card";
@@ -33,6 +34,7 @@ export default suspended(async function DraftOrderPage({ params }: PageProps<"/s
       initial={draft.state}
       taxContext={draft.taxContext}
       defaultCountry={draft.defaultCountry}
+      today={isoDate(new Date())}
       metafields={
         <MetafieldsCard
           handle={handle}

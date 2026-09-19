@@ -38,6 +38,7 @@ export default suspended(async function OrderPage({ params }: PageProps<"/store/
     draftOrder: extras.draftOrder,
     disputes: extras.disputes,
     unfinishedEdit: extras.unfinishedEdit,
+    locations: extras.locations,
   });
   const { header, payment, currency } = view;
 

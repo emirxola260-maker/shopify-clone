@@ -22,6 +22,26 @@ export const orderEditRequestSchema = z.object({
     .array(z.object({ lineItemId: z.string().min(1).max(64), quantity: lineQuantity }))
     .max(250)
     .default([]),
+  /**
+   * One postage charge to put on the order, at a price the merchant types. It belongs here rather
+   * than on `orderEditInputSchema` below so that the PREVIEW prices it too: the preview action
+   * parses this schema alone, and a field only the save could see would be money the merchant
+   * approves without ever being shown it. The engine refuses the orders that can't carry one.
+   */
+  shippingAdditions: z
+    .array(
+      z.object({
+        title: z.string().trim().min(1, "Name the shipping charge").max(255),
+        // The project's money ceiling (src/lib/schemas/product.ts), and it is a ceiling for a
+        // reason: every column this lands in is an INTEGER — `ShippingLine.originalPrice`,
+        // `Order.totalPrice` — so anything above 2,147,483,647 previews a price and a tax happily
+        // and then fails the save with a raw Prisma P2020 that `guarded()` rethrows: an unexplained
+        // server-action failure after the merchant was shown a number, rather than a field message.
+        price: z.number().int("Enter a whole amount").min(0, "A shipping charge can't be negative").max(1_000_000_000, "Amount is too large"),
+      }),
+    )
+    .max(1, "You can add one shipping charge in one edit")
+    .default([]),
 });
 export type OrderEditRequestInput = z.infer<typeof orderEditRequestSchema>;
 

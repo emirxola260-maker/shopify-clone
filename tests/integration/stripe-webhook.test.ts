@@ -81,6 +81,7 @@ async function orderView(orderId: string) {
     customerOrdinal: extras.customerOrdinal,
     draftOrder: extras.draftOrder,
     disputes: extras.disputes,
+    locations: extras.locations,
   });
 }
 

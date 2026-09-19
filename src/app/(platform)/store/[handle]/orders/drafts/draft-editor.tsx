@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useLayoutEffect, useMemo, useRef, useState, useTransition } from "react";
+import { useId, useLayoutEffect, useMemo, useRef, useState, useTransition } from "react";
 import { ChevronDown, ExternalLink, ImageIcon, Pencil, Search, X } from "lucide-react";
 import { toast } from "sonner";
 import { AdminPage, Card } from "@/components/admin/page";
@@ -44,6 +44,14 @@ export type DraftEditorProps = {
   taxContext: DraftTaxContext;
   defaultCountry: string;
   /**
+   * Today as the *server* reckons it, "YYYY-MM-DD" UTC, for the "Reserve stock until" control's
+   * `min`. Passed down rather than read from `new Date()` during render, the way the two gift card
+   * screens pass `today`: this is a client component that is still server-prerendered, so a browser
+   * clock would emit one `min` on the server and another on hydration for a few hours of every day.
+   * It is the UTC day on purpose — that is the calendar the service validates the date against.
+   */
+  today: string;
+  /**
    * The draft's custom data card, rendered on the server. Optional and omitted on the "Create
    * order" page: a draft that has never been saved has no id to hang metafield values on.
    */
@@ -80,6 +88,7 @@ function toPayload(f: DraftEditorState): DraftOrderInput {
     shipping: f.shipping,
     note: f.note.trim() || null,
     tags: f.tags,
+    reserveInventoryUntil: f.reserveInventoryUntil,
   };
 }
 
@@ -90,7 +99,7 @@ function toPayload(f: DraftEditorState): DraftOrderInput {
  * saved explicitly through the save bar; "Send invoice" and "Collect payment" save first.
  */
 export function DraftEditor(props: DraftEditorProps) {
-  const { handle, currency, draftId, taxContext } = props;
+  const { handle, currency, draftId, taxContext, today } = props;
   const router = useRouter();
   const readOnly = props.status === "COMPLETED" || !props.canWrite;
   const [form, setForm] = useState<DraftEditorState>(props.initial);
@@ -100,6 +109,7 @@ export function DraftEditor(props: DraftEditorProps) {
   const [search, setSearch] = useState("");
   const [busy, startTransition] = useTransition();
   const keySeq = useRef(0);
+  const reserveId = useId();
   // a hidden (kept-mounted) route must not come back with a dialog still open
   useLayoutEffect(() => () => setDialog(null), []);
 
@@ -561,6 +571,49 @@ export function DraftEditor(props: DraftEditorProps) {
                 )
               ) : (
                 <TagInput value={form.tags} onChange={(tags) => set("tags", tags)} ariaLabel="Tags" />
+              )}
+            </Card>
+            <Card title="Stock">
+              {readOnly ? (
+                /* A completed draft holds nothing any more: completion turned the reservation into
+                   the order's committed units. Only an open draft a staff member cannot edit still
+                   has a live hold, so only that one says the stock is reserved. */
+                <p className="text-[13px] text-[var(--p-text-subdued)]">
+                  {!form.reserveInventoryUntil
+                    ? "No stock is reserved for this order."
+                    : props.status === "COMPLETED"
+                      ? `Stock was reserved for this order until ${form.reserveInventoryUntil}; completing it moved those items onto the order.`
+                      : `Stock reserved for this order until ${form.reserveInventoryUntil}.`}
+                </p>
+              ) : (
+                <div className="space-y-2">
+                  <label htmlFor={reserveId} className="block text-[13px]">
+                    Reserve stock until
+                  </label>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Input
+                      id={reserveId}
+                      type="date"
+                      className="w-auto"
+                      min={today}
+                      value={form.reserveInventoryUntil ?? ""}
+                      aria-invalid={errors.reserveInventoryUntil ? true : undefined}
+                      onChange={(e) => set("reserveInventoryUntil", e.target.value || null)}
+                    />
+                    {form.reserveInventoryUntil && (
+                      <Button type="button" variant="link" size="xs" className="h-auto px-0 text-[var(--p-link)]" onClick={() => set("reserveInventoryUntil", null)}>
+                        Don’t reserve
+                      </Button>
+                    )}
+                  </div>
+                  {errors.reserveInventoryUntil?.[0] ? (
+                    <p className="text-xs text-[var(--p-critical)]">{errors.reserveInventoryUntil[0]}</p>
+                  ) : (
+                    <p className="text-xs text-[var(--p-text-subdued)]">
+                      Held when you save, through the end of that day: the items come out of what the store can sell. Changing the items later doesn’t move the hold — clear the date, save, then set it again.
+                    </p>
+                  )}
+                </div>
               )}
             </Card>
             {props.metafields}

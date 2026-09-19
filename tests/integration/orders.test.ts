@@ -380,7 +380,7 @@ describe("placeOrder (manual payment) and markAsPaid", () => {
     const detail = await getOrderDetail(ctx.store.id, orderId);
     if (!detail) throw new Error(`no order ${orderId}`);
     const extras = await loadOrderExtras(ctx.store.id, detail.order);
-    return buildOrderView(detail, { handle: "demo", timeZone: "UTC", imageFor: extras.imageFor, customerOrdinal: extras.customerOrdinal, draftOrder: extras.draftOrder, disputes: extras.disputes }).payment;
+    return buildOrderView(detail, { handle: "demo", timeZone: "UTC", imageFor: extras.imageFor, customerOrdinal: extras.customerOrdinal, draftOrder: extras.draftOrder, disputes: extras.disputes, locations: extras.locations }).payment;
   }
 
   /**
@@ -1013,7 +1013,7 @@ describe("restocking a refund of a line that shipped from two locations", () => 
   async function shipmentCard(orderId: string) {
     const detail = await getOrderDetail(ctx.store.id, orderId);
     const extras = await loadOrderExtras(ctx.store.id, detail!.order);
-    const view = buildOrderView(detail!, { handle: "demo", timeZone: "UTC", imageFor: extras.imageFor, customerOrdinal: extras.customerOrdinal, draftOrder: extras.draftOrder, disputes: extras.disputes });
+    const view = buildOrderView(detail!, { handle: "demo", timeZone: "UTC", imageFor: extras.imageFor, customerOrdinal: extras.customerOrdinal, draftOrder: extras.draftOrder, disputes: extras.disputes, locations: extras.locations });
     return view.fulfillments.map((f) => [f.locationName, f.lines[0].quantity, f.lines[0].struckQuantity]);
   }
 
@@ -1648,7 +1648,7 @@ describe("fulfillment holds", () => {
     const detail = await getOrderDetail(ctx.store.id, orderId);
     if (!detail) throw new Error(`no order ${orderId}`);
     const extras = await loadOrderExtras(ctx.store.id, detail.order);
-    return buildOrderView(detail, { handle: "demo", timeZone: "UTC", imageFor: extras.imageFor, customerOrdinal: extras.customerOrdinal, draftOrder: extras.draftOrder, disputes: extras.disputes });
+    return buildOrderView(detail, { handle: "demo", timeZone: "UTC", imageFor: extras.imageFor, customerOrdinal: extras.customerOrdinal, draftOrder: extras.draftOrder, disputes: extras.disputes, locations: extras.locations });
   }
 
   it("holds a shipment by hand, refuses to fulfill it, and releases it back to where it was", async () => {

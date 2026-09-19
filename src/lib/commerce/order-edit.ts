@@ -17,6 +17,13 @@
  * Removals are priced by `suggestRefund` itself, so an edit and a refund of the same units always
  * agree, down to the proration of an order-level discount. Additions are new lines at today's
  * catalogue price in the order's market, taxed at today's rates, with no discount at all.
+ *
+ * One postage charge may be added the same way (`shippingAdditions`), for the case that had no
+ * workaround: over-charged postage already comes back through the refund screen's shipping rows,
+ * while under-charged postage had nowhere to go but a second draft-order invoice. Only adding —
+ * removing, re-rating, changing the delivery method and editing an existing line's price in place
+ * are all out, and three orders refuse the addition outright rather than getting it wrong
+ * (see `shippingBlockedReason`).
  */
 import { marketPrice } from "./markets";
 import { computeTax, type ComputedTaxLine, type TaxAddress, type TaxOverrideInput, type TaxRateInput } from "./tax";
@@ -60,6 +67,14 @@ export interface OrderEditState {
   archived: boolean;
   taxesIncluded: boolean;
   taxExempt: boolean;
+  /** the store charges tax on postage (Settings › Taxes); the order's items are taxed regardless */
+  taxShipping: boolean;
+  /** shipping lines the order already carries */
+  shippingLineCount: number;
+  /** the buyer collects in person, so there is no postage to charge for */
+  isPickupOrder: boolean;
+  /** a SHIPPING-class discount is on this order; its allocations would have to be re-evaluated */
+  hasShippingDiscount: boolean;
   /** the adjustment baked into this order's prices, so an added line costs what the buyer paid */
   marketPriceAdjustmentBps: number;
   /** the destination the order was taxed at (pickup ?? shipping ?? billing ?? store) */
@@ -82,6 +97,8 @@ export interface OrderEditState {
 export interface OrderEditRequest {
   additions: readonly { variantId: string; quantity: number }[];
   removals: readonly { lineItemId: string; quantity: number }[];
+  /** one postage charge to put on the order; removing or re-rating an existing one is not offered */
+  shippingAdditions: readonly { title: string; price: number }[];
 }
 
 export type OrderEditErrorCode =
@@ -96,6 +113,10 @@ export type OrderEditErrorCode =
   | "QUANTITY_EXCEEDS_REMOVABLE"
   | "INSUFFICIENT_STOCK"
   | "REFUND_ENGINE"
+  /** this order can't carry another shipping charge at all (see `OrderEditPlan.shippingBlocked`) */
+  | "SHIPPING_NOT_EDITABLE"
+  | "INVALID_SHIPPING_TITLE"
+  | "INVALID_SHIPPING_PRICE"
   /** an item was added to an edit whose first half is already saved; that half can't take more */
   | "RESUME_ADDITIONS_LOCKED";
 
@@ -134,6 +155,24 @@ export interface PlannedRemoval {
 }
 
 /**
+ * A postage charge the merchant is putting on a placed order — the half of shipping-line editing
+ * that has no workaround (over-charged postage already comes back through the refund screen's
+ * shipping rows, under-charged postage had nowhere to go but a second draft-order invoice).
+ *
+ * It is priced like the order's own shipping line and never like an item: no discount is
+ * re-evaluated, the price is what the merchant typed, and its tax rows belong to the shipping line.
+ */
+export interface PlannedShippingAddition {
+  title: string;
+  price: number;
+  /** `lineId` is null on every one of them: computeTax marks shipping tax that way */
+  taxLines: ComputedTaxLine[];
+  tax: number;
+  /** what the customer owes for it (tax on top only when the order excludes tax) */
+  total: number;
+}
+
+/**
  * What an edit whose first transaction already committed has *already* written.
  *
  * Its items are on the order and inside every total the state carries, so a plan for such an edit
@@ -151,7 +190,22 @@ export interface OrderEditResume {
 export interface OrderEditPlan {
   additions: PlannedAddition[];
   removals: PlannedRemoval[];
+  /** at most one, and empty whenever `shippingBlocked` is set */
+  shippingAdditions: PlannedShippingAddition[];
   added: { subtotal: number; tax: number; total: number };
+  /**
+   * The postage half of what was added, kept apart from `added` because the two land in different
+   * columns: `added` raises the order's line-item columns, this one raises its shipping columns.
+   * `amountDue` is the two together.
+   */
+  addedShipping: { price: number; tax: number; total: number };
+  /**
+   * Why this order can never take another shipping charge, whatever the request asks for — a
+   * free-shipping discount, a second shipping line already on it, or a collection in person. The
+   * screen reads it before anything is chosen, so the control is refused rather than offered and
+   * then rejected. Null when a charge may be added.
+   */
+  shippingBlocked: string | null;
   /** `refundable` is what the order can still send back at all (received − already refunded) */
   removed: { subtotal: number; tax: number; total: number; refundable: number };
   /** what the customer owes for the added items — never reduced by the refund */
@@ -336,28 +390,105 @@ function planAdditions(state: OrderEditState, request: OrderEditRequest, errors:
   };
 }
 
+const NO_SHIPPING_ADDITION = { price: 0, tax: 0, total: 0 } as const;
+
+/**
+ * Why this order can never take another shipping charge, or null when it can.
+ *
+ * All three are hard refusals rather than warnings, and each one names something the v1 of this
+ * feature deliberately does not do:
+ *
+ * - a SHIPPING-class discount would have to be re-evaluated against the new line, and re-running it
+ *   rewrites allocations the refund engine prorates against;
+ * - a second shipping line already has no owner in the edit service — `deliveryPlan` and the tax
+ *   address both read the order's *first* shipping line — so a third is a shape nothing reads;
+ * - a collected order has no postage: charging for it would say something untrue on the order.
+ */
+function shippingBlockedReason(state: OrderEditState): string | null {
+  if (state.hasShippingDiscount) return "This order has a shipping discount on it, so a shipping charge can't be added. Invoice the postage as a draft order instead.";
+  if (state.isPickupOrder) return "This order is collected in person, so there's no shipping to charge for.";
+  if (state.shippingLineCount > 1) return "This order already carries more than one shipping charge, so another can't be added.";
+  return null;
+}
+
+/** Validate and tax the one postage charge an edit may add. */
+function planShippingAdditions(state: OrderEditState, request: OrderEditRequest, blocked: string | null, errors: OrderEditError[]) {
+  const none = { shippingAdditions: [] as PlannedShippingAddition[], addedShipping: { ...NO_SHIPPING_ADDITION } };
+  const wanted = request.shippingAdditions;
+  if (wanted.length === 0) return none;
+  if (blocked) {
+    errors.push({ code: "SHIPPING_NOT_EDITABLE", message: blocked });
+    return none;
+  }
+  // One per save, so an order can never gain the two lines the refusal above then refuses for ever.
+  if (wanted.length > 1) {
+    errors.push({ code: "SHIPPING_NOT_EDITABLE", message: "You can add one shipping charge in one edit" });
+    return none;
+  }
+  const [s] = wanted;
+  const title = s.title.trim();
+  if (!title) {
+    errors.push({ code: "INVALID_SHIPPING_TITLE", message: "Name the shipping charge" });
+    return none;
+  }
+  if (!Number.isSafeInteger(s.price) || s.price < 0) {
+    errors.push({ code: "INVALID_SHIPPING_PRICE", message: "Enter a whole amount for the shipping charge" });
+    return none;
+  }
+
+  // taxed exactly as the order's own postage was: the store's shipping setting, the order's stored
+  // taxesIncluded/taxExempt, and the rates for the address the order was taxed at
+  const tax = computeTax({
+    taxesIncluded: state.taxesIncluded,
+    taxShipping: state.taxShipping,
+    taxExempt: state.taxExempt,
+    address: state.taxAddress,
+    rates: state.rates,
+    overrides: state.overrides,
+    lines: [],
+    shipping: { amount: s.price },
+  });
+  const taxLines = tax.taxLines.filter((t) => t.lineId === null);
+  const lineTax = sum(taxLines.map((t) => t.price));
+  const addition: PlannedShippingAddition = {
+    title,
+    price: s.price,
+    taxLines,
+    tax: lineTax,
+    total: s.price + (state.taxesIncluded ? 0 : lineTax),
+  };
+  return { shippingAdditions: [addition], addedShipping: { price: addition.price, tax: addition.tax, total: addition.total } };
+}
+
 /** The whole edit, priced. Every error is reported; nothing throws. */
 export function planOrderEdit(state: OrderEditState, request: OrderEditRequest): OrderEditPlan {
   const errors: OrderEditError[] = [];
-  const empty = request.additions.length === 0 && request.removals.length === 0;
+  const empty = request.additions.length === 0 && request.removals.length === 0 && request.shippingAdditions.length === 0;
   if (state.cancelled) errors.push({ code: "ORDER_CANCELLED", message: "Cancelled orders can't be edited" });
   if (state.archived) errors.push({ code: "ORDER_ARCHIVED", message: "Unarchive this order before editing it" });
 
+  const shippingBlocked = shippingBlockedReason(state);
   const { additions, added } = planAdditions(state, request, errors);
+  const { shippingAdditions, addedShipping } = planShippingAdditions(state, request, shippingBlocked, errors);
   const { removals, removed, amountToRefund } = planRemovals(state, request, errors);
-  if (!empty && additions.length === 0 && removals.length === 0 && errors.length === 0) {
+  if (!empty && additions.length === 0 && removals.length === 0 && shippingAdditions.length === 0 && errors.length === 0) {
     errors.push({ code: "EMPTY_EDIT", message: "Add or remove at least one item" });
   }
 
-  const newCurrentTotal = state.currentTotalPrice + added.total - removed.total;
+  // everything added is owed, whether it is an item or the postage to send it
+  const amountDue = added.total + addedShipping.total;
+  const newCurrentTotal = state.currentTotalPrice + amountDue - removed.total;
   return {
     additions,
     removals,
+    shippingAdditions,
     added,
+    addedShipping,
+    shippingBlocked,
     removed,
-    amountDue: added.total,
+    amountDue,
     amountToRefund,
-    newOrderTotal: state.totalPrice + added.total,
+    newOrderTotal: state.totalPrice + amountDue,
     newCurrentTotal,
     // the same two steps financialAggregates takes: what is owed for the items, less money kept.
     // A card refund settles a moment later, so on a Stripe order this is the balance once it does.

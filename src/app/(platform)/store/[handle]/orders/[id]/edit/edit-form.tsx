@@ -6,7 +6,7 @@ import { useEffect, useMemo, useRef, useState, useTransition } from "react";
 import { AlertCircle, ImageIcon, Plus, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import { AdminPage, Card } from "@/components/admin/page";
-import { Field } from "@/components/admin/fields";
+import { Field, MoneyInput } from "@/components/admin/fields";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
@@ -32,27 +32,39 @@ import type { OrderEditDraftInput, OrderEditLineView, OrderEditPageData } from "
 
 type Added = { variantId: string; name: string; imageUrl: string | null; sku: string | null; quantity: number };
 
+/** The one postage charge an edit may put on the order, while the merchant is typing it. */
+type ShippingDraft = { title: string; price: number };
+
 type Draft = {
   /** units to take off, by line item id */
   removals: Record<string, number>;
   added: Added[];
+  shipping: ShippingDraft | null;
   reason: string;
   notify: boolean;
 };
 
 type Preview = { key: string; plan: OrderEditPlan; error: string | null };
 
+/** What this screen sends to preview and save: the shared draft shape plus the shipping charge. */
+type EditRequestInput = OrderEditDraftInput & { shippingAdditions: ShippingDraft[] };
+
 const PREVIEW_DELAY_MS = 250;
 
-const emptyDraft = (data: OrderEditPageData): Draft => ({ removals: {}, added: [], reason: "", notify: Boolean(data.email) });
+const DEFAULT_SHIPPING_TITLE = "Shipping";
 
-/** Only the quantities change the money; the reason and the notification do not. */
-function previewRequest(draft: Pick<Draft, "removals" | "added">): OrderEditDraftInput {
+const emptyDraft = (data: OrderEditPageData): Draft => ({ removals: {}, added: [], shipping: null, reason: "", notify: Boolean(data.email) });
+
+/** Only the quantities and the shipping charge change the money; the reason and the notification do not. */
+function previewRequest(draft: Pick<Draft, "removals" | "added" | "shipping">): EditRequestInput {
+  const title = draft.shipping?.title.trim() ?? "";
   return {
     additions: draft.added.filter((a) => a.quantity > 0).map((a) => ({ variantId: a.variantId, quantity: a.quantity })),
     removals: Object.entries(draft.removals)
       .filter(([, q]) => q > 0)
       .map(([lineItemId, quantity]) => ({ lineItemId, quantity })),
+    // an unnamed charge is one the merchant is still typing, not one to price and refuse every keystroke
+    shippingAdditions: draft.shipping && title ? [{ title, price: draft.shipping.price }] : [],
   };
 }
 
@@ -78,7 +90,7 @@ export function OrderEditForm({
   const router = useRouter();
   const money = (amount: number) => formatMoney(amount, data.currency);
   const [draft, setDraft] = useState<Draft>(() => emptyDraft(data));
-  const startKey = useMemo(() => JSON.stringify(previewRequest({ removals: {}, added: [] })), []);
+  const startKey = useMemo(() => JSON.stringify(previewRequest({ removals: {}, added: [], shipping: null })), []);
   const [preview, setPreview] = useState<Preview>({ key: startKey, plan: data.initialPlan, error: null });
   const [picking, setPicking] = useState(false);
   const [confirming, setConfirming] = useState(false);
@@ -91,7 +103,7 @@ export function OrderEditForm({
   const submitKey = useRef<string | null>(resumeEditId);
   const requestSeq = useRef(0);
 
-  const request = useMemo(() => previewRequest({ removals: draft.removals, added: draft.added }), [draft.removals, draft.added]);
+  const request = useMemo(() => previewRequest({ removals: draft.removals, added: draft.added, shipping: draft.shipping }), [draft.removals, draft.added, draft.shipping]);
   const requestKey = JSON.stringify(request);
   const pending = preview.key !== requestKey;
 
@@ -133,7 +145,7 @@ export function OrderEditForm({
   // is on the order and unrecorded, so "finish it as it stands" — write no more, stamp it applied,
   // describe it on the timeline — is a real outcome, and the only one that clears the banner when
   // the merchant has decided not to take anything off after all.
-  const changed = request.additions.length > 0 || request.removals.length > 0 || Boolean(resuming);
+  const changed = request.additions.length > 0 || request.removals.length > 0 || request.shippingAdditions.length > 0 || Boolean(resuming);
   const canSubmit = !pending && !submitting && !preview.error && engineErrors.length === 0 && changed;
   const finishing = Boolean(resuming) && request.removals.length === 0;
   const editable = data.lines.filter((l) => l.quantity > 0);
@@ -160,7 +172,7 @@ export function OrderEditForm({
 
   const submit = () => {
     if (!canSubmit) return;
-    const input: OrderEditDraftInput = {
+    const input: EditRequestInput = {
       ...request,
       reason: draft.reason.trim() || null,
       notifyCustomer: draft.notify,
@@ -322,6 +334,78 @@ export function OrderEditForm({
             </p>
           </Card>
 
+          {/* Adding postage only. Taking a charge off, re-rating it, changing the delivery method
+              and editing an existing charge's price in place are all out of this screen: the
+              refund screen's shipping rows are how over-charged postage comes back.
+
+              A resume may add nothing more, so the card is normally not drawn then — but it IS
+              drawn while this draft still carries a charge, because that charge is what the engine
+              is refusing and taking it out is the only way forward. Hiding the card hid its remove
+              button, and the screen became a dead end: an error that never clears, a Save that
+              never enables, and a message telling the merchant to remove something with no control
+              left to remove it. (The added-items card is drawn on a resume for the same reason.) */}
+          {(!resuming || draft.shipping) && (
+            <Card
+              title="Shipping"
+              actions={
+                !resuming && !plan.shippingBlocked && !draft.shipping ? (
+                  <Button type="button" variant="outline" size="sm" onClick={() => update({ shipping: { title: DEFAULT_SHIPPING_TITLE, price: 0 } })}>
+                    <Plus aria-hidden /> Add a shipping charge
+                  </Button>
+                ) : undefined
+              }
+            >
+              {resuming && draft.shipping ? (
+                <div className="space-y-3">
+                  <div className="flex flex-wrap items-center gap-3">
+                    <p className="min-w-0 flex-1 text-[13px]">
+                      {draft.shipping.title || DEFAULT_SHIPPING_TITLE} · {money(draft.shipping.price)}
+                    </p>
+                    <Button type="button" variant="ghost" size="icon" aria-label="Remove the shipping charge from this edit" onClick={() => update({ shipping: null })}>
+                      <Trash2 aria-hidden />
+                    </Button>
+                  </div>
+                  <p className="text-xs text-[var(--p-text-subdued)]">
+                    Part of this edit is already saved, so this charge can&apos;t go on it. Take it out to finish the edit, then add it in a new one.
+                  </p>
+                </div>
+              ) : plan.shippingBlocked ? (
+                <p className="text-[13px] text-[var(--p-text-subdued)]">{plan.shippingBlocked}</p>
+              ) : draft.shipping ? (
+                <div className="space-y-3">
+                  <div className="flex flex-wrap items-center gap-3">
+                    <Input
+                      aria-label="Shipping charge name"
+                      className="h-8 min-w-0 flex-1"
+                      maxLength={255}
+                      value={draft.shipping.title}
+                      onChange={(e) => update((d) => ({ shipping: d.shipping ? { ...d.shipping, title: e.target.value } : d.shipping }))}
+                    />
+                    <span className="w-32">
+                      <MoneyInput
+                        ariaLabel="Shipping charge amount"
+                        currency={data.currency}
+                        value={draft.shipping.price}
+                        onChange={(v) => update((d) => ({ shipping: d.shipping ? { ...d.shipping, price: v ?? 0 } : d.shipping }))}
+                      />
+                    </span>
+                    <Button type="button" variant="ghost" size="icon" aria-label="Remove the shipping charge from this edit" onClick={() => update({ shipping: null })}>
+                      <Trash2 aria-hidden />
+                    </Button>
+                  </div>
+                  <p className="text-xs text-[var(--p-text-subdued)]">
+                    {plan.addedShipping.tax > 0
+                      ? `${data.taxesIncluded ? "Includes" : "Plus"} ${money(plan.addedShipping.tax)} tax, at this order's own rates.`
+                      : "No tax applies to it, at this order's own rates."}{" "}
+                    The customer owes it; collect it with Mark as paid on the order.
+                  </p>
+                </div>
+              ) : (
+                <p className="text-[13px] text-[var(--p-text-subdued)]">Charge for postage that was under-charged when the order was placed. To send postage back instead, refund the order.</p>
+              )}
+            </Card>
+          )}
+
           <Card title="Reason for the edit">
             <Field help="Only you and other staff can see this reason.">
               <Input aria-label="Reason for the edit" maxLength={500} value={draft.reason} onChange={(e) => update({ reason: e.target.value })} />
@@ -345,6 +429,7 @@ export function OrderEditForm({
                 value={money(added.added.subtotal)}
               />
               <Row label={data.taxesIncluded ? "Tax on added items (included)" : "Tax on added items"} value={money(added.added.tax)} />
+              {plan.shippingAdditions.length > 0 && <Row label="Shipping added" hint={plan.shippingAdditions[0].title} value={money(plan.addedShipping.price)} />}
               <Row label="Removed" hint={plan.removals.length ? `${plan.removals.reduce((s, r) => s + r.quantity, 0)} items` : undefined} value={`−${money(plan.removed.subtotal)}`} />
               <div className="border-t border-[var(--p-border)] pt-2">
                 <Row label="New order total" value={money(plan.newOrderTotal)} strong />
@@ -407,8 +492,8 @@ export function OrderEditForm({
                   ? resuming.additions.length
                     ? `${resuming.additions.map((a) => `${a.quantity} × ${a.name}`).join(", ")} ${resuming.additions.length === 1 ? "is" : "are"} already on this order and nothing more will be added.`
                     : "Nothing more will be added to this edit."
-                  : plan.additions.length
-                    ? `${plan.additions.map((a) => `${a.quantity} × ${a.name}`).join(", ")} will be added, and the customer will owe ${money(plan.amountDue)} more.`
+                  : plan.additions.length || plan.shippingAdditions.length
+                    ? `${[...plan.additions.map((a) => `${a.quantity} × ${a.name}`), ...plan.shippingAdditions.map((s) => `a ${money(s.price)} shipping charge (${s.title})`)].join(", ")} will be added, and the customer will owe ${money(plan.amountDue)} more.`
                     : null,
                 plan.removals.length
                   ? `${plan.removals.map((r) => `${r.quantity} × ${r.name}`).join(", ")} will come off the order${plan.amountToRefund > 0 ? ` and ${money(plan.amountToRefund)} will go back to ${data.gatewayName ?? "the original payment"}` : ""}. Tracked items go back into stock.`

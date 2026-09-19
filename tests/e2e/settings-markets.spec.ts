@@ -152,7 +152,9 @@ test("a market prices Iceland at +10% and shows it euros, then gives the storefr
   await shopper.getByRole("button", { name: "Search", exact: true }).click();
   const search = shopper.getByRole("dialog", { name: "Search" });
   await search.getByPlaceholder("Search").fill(PRODUCT);
-  await expect(search.getByText("€59.68 EUR")).toBeVisible({ timeout: 30_000 });
+  // this is usually the run's first hit on the suggest route, so the wait covers a cold compile of it:
+  // on a cleared dev cache that alone has taken longer than the 30 s this used to allow
+  await expect(search.getByText("€59.68 EUR")).toBeVisible({ timeout: 90_000 });
   await search.getByRole("button", { name: "Close search" }).click();
   await expect(search).toBeHidden();
 

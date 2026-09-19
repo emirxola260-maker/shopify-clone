@@ -22,12 +22,15 @@ import {
   knownStoreId,
   listReviewsForAdmin,
   moderateReviews,
+  myReviews,
   publishedReviewsFor,
   REDACTED_AUTHOR_NAME,
   replyToReview,
   reviewSummaryFor,
+  reviseOwnReview,
   submitReview,
   verifiedPurchaseOrderId,
+  withdrawOwnReview,
 } from "@/server/modules/reviews";
 import type { ProductInput, VariantInput } from "@/lib/schemas/product";
 import type { JobRow } from "@/server/jobs";
@@ -474,6 +477,123 @@ describe("staff replies", () => {
     expect(cleared.replyBody).toBeNull();
     expect(cleared.repliedAt).toBeNull();
     expect((await publishedReviewsFor(storeId(), product.id))[0].reply).toBeNull();
+  });
+});
+
+describe("a customer's own review", () => {
+  /**
+   * The account area's two writes (docs/PLAN.md Appendix W). Ownership is the whole point: the only
+   * thing that proves a review is yours is `Review.customerId`, which is set from a session and never
+   * from a typed address, so every case below that tries somebody else's review must come back with a
+   * sentence and change nothing.
+   */
+
+  it("lists this customer's reviews in this store, and nobody else's", async () => {
+    const product = await makeProduct();
+    const another = await makeProduct();
+    const me = await makeCustomer();
+    const someoneElse = await makeCustomer();
+    const mine = await submitReview(storeId(), product.id, submission({ body: "Mine." }), { customerId: me.id });
+    await submitReview(storeId(), another.id, submission({ body: "Also mine." }), { customerId: me.id });
+    await submitReview(storeId(), product.id, submission({ body: "Theirs." }), { customerId: someoneElse.id });
+    // a guest review of the same product, carrying no customerId at all
+    await submitReview(storeId(), product.id, submission({ body: "A stranger's." }));
+
+    const rows = await myReviews(storeId(), me.id);
+    expect(rows.map((r) => r.body).sort()).toEqual(["Also mine.", "Mine."]);
+    expect(rows.find((r) => r.id === mine.id)?.product).toMatchObject({ id: product.id, title: product.title, handle: product.handle });
+    // and the same customer id is worth nothing in another store
+    expect(await myReviews(other.store.id, me.id)).toEqual([]);
+  });
+
+  it("sends a published review back to PENDING when its author rewrites it, keeping the row it was", async () => {
+    const product = await makeProduct();
+    const customer = await makeCustomer();
+    const { id } = await submitReview(storeId(), product.id, submission({ rating: 5, title: "Lovely", body: "Exactly as described." }), { customerId: customer.id });
+    await moderateReviews(storeId(), { ids: [id], status: "PUBLISHED" }, moderator.id);
+    expect((await publishedReviewsFor(storeId(), product.id)).map((r) => r.id)).toEqual([id]);
+
+    await reviseOwnReview(storeId(), customer.id, id, { rating: 2, title: "  Second thoughts  ", body: "  It broke after a week.  " });
+
+    const row = await db.review.findUniqueOrThrow({ where: { id } });
+    expect(row.id).toBe(id);
+    expect(row.customerId).toBe(customer.id);
+    expect(row.rating).toBe(2);
+    expect(row.title).toBe("Second thoughts");
+    expect(row.body).toBe("It broke after a week.");
+    // the Review_published_pair CHECK requires the two to move together, and staff have to see the
+    // new words before the storefront does
+    expect(row.status).toBe("PENDING");
+    expect(row.publishedAt).toBeNull();
+    // the stale badge goes with the status: this row has not been moderated since it changed
+    expect(row.moderatedByUserId).toBeNull();
+    expect(await publishedReviewsFor(storeId(), product.id)).toEqual([]);
+    expect(await reviewSummaryFor(storeId(), product.id)).toMatchObject({ count: 0, average: null });
+
+    // what it never changes: the identity the moderation queue trusts
+    expect(row.authorName).toBe("Ada");
+    expect(row.email).toBe("ada@example.com");
+
+    // submitted, published, revised — the rewrite is the store's own record that the words changed
+    expect((await eventsFor(product.id)).map((e) => e.action)).toEqual(["review_submitted", "review_published", "review_revised"]);
+    const revised = (await eventsFor(product.id)).at(-1)!;
+    expect(revised).toMatchObject({ action: "review_revised", attributeToApp: true, appTitle: "Online Store", userId: null, attributeToUser: false });
+    expect(revised.message).toContain("waiting to be approved");
+  });
+
+  it("refuses another customer's review, a guest's, one from another store and one that is gone", async () => {
+    const product = await makeProduct();
+    const mine = await makeProduct();
+    const author = await makeCustomer();
+    const stranger = await makeCustomer();
+    const { id } = await submitReview(storeId(), product.id, submission({ body: "The author's words." }), { customerId: author.id });
+    const guest = await submitReview(storeId(), mine.id, submission({ body: "Nobody's in particular." }));
+    const elsewhere = await makeProduct({}, other.store.id);
+    const abroad = await submitReview(other.store.id, elsewhere.id, submission({ body: "Another store's." }), { customerId: (await makeCustomer(other.store.id)).id });
+
+    const rewrite = { rating: 1, body: "Rewritten by somebody else." };
+    await expect(reviseOwnReview(storeId(), stranger.id, id, rewrite)).rejects.toBeInstanceOf(UserError);
+    // a review left while signed out has no customerId to match, so nobody owns it
+    await expect(reviseOwnReview(storeId(), stranger.id, guest.id, rewrite)).rejects.toBeInstanceOf(UserError);
+    // the same id, read through the wrong store
+    await expect(reviseOwnReview(storeId(), author.id, abroad.id, rewrite)).rejects.toBeInstanceOf(UserError);
+    await expect(reviseOwnReview(storeId(), author.id, "no-such-review", rewrite)).rejects.toBeInstanceOf(UserError);
+    await expect(withdrawOwnReview(storeId(), stranger.id, id)).rejects.toBeInstanceOf(UserError);
+    await expect(withdrawOwnReview(storeId(), stranger.id, guest.id)).rejects.toBeInstanceOf(UserError);
+
+    // nothing moved
+    expect((await db.review.findUniqueOrThrow({ where: { id } })).body).toBe("The author's words.");
+    expect((await db.review.findUniqueOrThrow({ where: { id: guest.id } })).body).toBe("Nobody's in particular.");
+    expect((await db.review.findUniqueOrThrow({ where: { id: abroad.id } })).body).toBe("Another store's.");
+    expect(await eventsFor(product.id)).toEqual([expect.objectContaining({ action: "review_submitted" })]);
+  });
+
+  it("frees the one-per-product slot when its author withdraws it", async () => {
+    const product = await makeProduct();
+    const customer = await makeCustomer();
+    const { id } = await submitReview(storeId(), product.id, submission({ body: "First attempt." }), { customerId: customer.id });
+    await moderateReviews(storeId(), { ids: [id], status: "PUBLISHED" }, moderator.id);
+
+    await withdrawOwnReview(storeId(), customer.id, id);
+    expect(await db.review.findUnique({ where: { id } })).toBeNull();
+    expect(await publishedReviewsFor(storeId(), product.id)).toEqual([]);
+    const withdrawn = (await eventsFor(product.id)).at(-1);
+    expect(withdrawn).toMatchObject({ action: "review_withdrawn", attributeToApp: true, appTitle: "Online Store", userId: null });
+
+    // the partial unique index is on (productId, customerId), so the deleted row gave the slot back
+    const second = await submitReview(storeId(), product.id, submission({ body: "Second attempt." }), { customerId: customer.id });
+    expect((await db.review.findUniqueOrThrow({ where: { id: second.id } })).body).toBe("Second attempt.");
+    expect(await myReviews(storeId(), customer.id)).toHaveLength(1);
+  });
+
+  it("refuses a rewrite that would not have been accepted as a review in the first place", async () => {
+    const product = await makeProduct();
+    const customer = await makeCustomer();
+    const { id } = await submitReview(storeId(), product.id, submission({ body: "Worth keeping." }), { customerId: customer.id });
+    for (const bad of [{ rating: 9, body: "Out of range." }, { rating: 4, body: "   " }, { rating: 4, body: "x".repeat(2001) }]) {
+      await expect(reviseOwnReview(storeId(), customer.id, id, bad)).rejects.toThrow();
+    }
+    expect((await db.review.findUniqueOrThrow({ where: { id } })).body).toBe("Worth keeping.");
   });
 });
 

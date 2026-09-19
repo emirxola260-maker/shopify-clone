@@ -32,7 +32,7 @@ import { enqueueEmailOnce } from "@/server/modules/notifications/enqueue";
 import { emitWebhook } from "@/server/modules/webhooks/emit";
 import { kickWebhooks } from "@/server/modules/webhooks/kick";
 import { orderPayload, refundPayload, fulfillmentPayload, fulfillmentEventPayload, returnPayload } from "@/server/modules/webhooks/payloads";
-import type { ActorInput } from "@/server/modules/staff/actor";
+import { actorUserId, type ActorInput } from "@/server/modules/staff/actor";
 
 type Tx = Prisma.TransactionClient;
 
@@ -582,6 +582,101 @@ export async function releaseFulfillmentHold(storeId: string, holdId: string, ac
     await recomputeOrder(tx, orderId);
   }, TX_OPTIONS);
   return done(storeId, orderId);
+}
+
+// ───────────────────────── fulfillment routing ─────────────────────────
+
+/**
+ * Move one shipment to another of the store's locations (Shopify "Move fulfillment").
+ *
+ * `assignedLocationId` used to be written at order creation and never again, so a merchant who had
+ * to ship from the other warehouse could only fulfil from the wrong one and correct the stock by
+ * hand afterwards. This is the correction as one transaction: the units this shipment still holds
+ * are un-committed where they were and committed where they are going, in the same write that moves
+ * the shipment, so the two can never disagree.
+ *
+ * What it refuses, and why each one is a refusal rather than a warning: a **cancelled order** owns
+ * no stock any more; an **unreleased hold** is the merchant's own "not from here, not yet", and the
+ * hold's location is part of what they are still deciding; **CLOSED/CANCELLED/IN_PROGRESS** and
+ * **any `Fulfillment` row** mean units have already been picked at the current location, so the
+ * committed count here is no longer the whole story (the rule is deliberately the stricter one —
+ * even a cancelled parcel counts, because those units were packed at the old shelf and the merchant
+ * has restocking to think about before they re-route); **PICK_UP** is a promise to the buyer about
+ * where they collect, so the delivery method has to change first, not the routing; and a target
+ * that is the **same location**, **deactivated**, or **another store's** is not a destination at
+ * all.
+ *
+ * Deliberately *not* refused: a target that does not hold enough stock. A re-route is what a
+ * merchant does *because* the stock counts were wrong, so refusing on the counts would refuse
+ * exactly the case the control exists for; the move can leave `available` negative at the target,
+ * which is the same thing an oversold order does and reads the same way on the Inventory screen.
+ *
+ * Scheduling is not built: nothing writes `FulfillmentOrder.fulfillAt`, so a SCHEDULED shipment can
+ * only arrive here from a future producer, and moving one is no different from moving an open one.
+ */
+export async function moveFulfillmentOrder(storeId: string, fulfillmentOrderId: string, locationId: string, actor: ActorInput) {
+  const found = await db.fulfillmentOrder.findFirst({ where: { id: fulfillmentOrderId, storeId }, select: { orderId: true } });
+  if (!found) throw new UserError("Fulfillment not found");
+  const userId = actorUserId(actor);
+  await db.$transaction(async (tx) => {
+    await lockOrder(tx, storeId, found.orderId);
+    // re-read under the lock: a fulfillment, a hold or a cancellation may have landed a moment ago
+    const fo = await tx.fulfillmentOrder.findUniqueOrThrow({
+      where: { id: fulfillmentOrderId },
+      include: {
+        order: { select: { cancelledAt: true } },
+        assignedLocation: { select: { name: true } },
+        holds: { where: { releasedAt: null }, select: { id: true } },
+        lineItems: { include: { inventoryItem: { select: { tracked: true } } } },
+        _count: { select: { fulfillments: true } },
+      },
+    });
+    if (fo.order.cancelledAt) throw new UserError("Cancelled orders can't be moved to another location");
+    if (fo.holds.length) throw new UserError("Release the hold before moving these items to another location");
+    if (fo.status === "CLOSED" || fo.status === "CANCELLED" || fo.status === "IN_PROGRESS" || fo._count.fulfillments > 0) {
+      throw new UserError("Some of these items have already been fulfilled from this location, so they can't be moved");
+    }
+    if (fo.deliveryMethodType === "PICK_UP") throw new UserError("This is a pickup order, so it's collected at its own location. Change the delivery method instead");
+    if (fo.assignedLocationId === locationId) throw new UserError("These items are already at that location");
+    const target = await tx.location.findFirst({ where: { id: locationId, storeId }, select: { id: true, name: true, isActive: true } });
+    if (!target) throw new UserError("Location not found");
+    if (!target.isActive) throw new UserError("That location is deactivated. Activate it before moving items there");
+
+    // what will move, before anything moves, in lockStockRows' order (see createFulfillment above).
+    // An untracked item keeps no counts anywhere, so it travels with the shipment and moves nothing.
+    const moves = fo.lineItems.flatMap((l) =>
+      l.inventoryItemId && l.inventoryItem?.tracked && l.remainingQuantity > 0 ? [{ inventoryItemId: l.inventoryItemId, quantity: l.remainingQuantity }] : [],
+    );
+    await lockStockRows(tx, storeId, moves.map((m) => m.inventoryItemId));
+    // one groupId for the whole move: both halves of every unit's journey are one ledger entry, so
+    // the Inventory screen shows a transfer between shelves rather than a loss and an unrelated gain
+    const groupId = randomUUID();
+    for (const m of [...moves].sort(byInventoryItemId)) {
+      await moveInventory(tx, {
+        storeId, inventoryItemId: m.inventoryItemId, locationId: fo.assignedLocationId, changes: { committed: -m.quantity, available: m.quantity },
+        reason: "ORDER_LINE_REMOVED", referenceDocumentUri: `order:${found.orderId}`, userId, groupId,
+      });
+      await moveInventory(tx, {
+        storeId, inventoryItemId: m.inventoryItemId, locationId: target.id, changes: { available: -m.quantity, committed: m.quantity },
+        reason: "ORDER_PLACED", referenceDocumentUri: `order:${found.orderId}`, userId, groupId,
+      });
+    }
+    await tx.fulfillmentOrder.update({ where: { id: fo.id }, data: { assignedLocationId: target.id } });
+    await logOrderEvent(tx, storeId, found.orderId, "fulfillment_relocated", `Fulfillment moved from ${fo.assignedLocation.name} to ${target.name}`, { actor });
+    // A move touches no money and no fulfillment status, so `recomputeOrder` below would emit
+    // nothing at all: the columns emitOrderTransition watches are all unchanged. This is the
+    // note/tags case — an order a receiver holds is now shipping from somewhere else — and the
+    // `once` key is what keeps this and the recompute to a single delivery. Said honestly: the
+    // order payload carries parcels (`fulfillments`) and not fulfillment orders, so nothing in the
+    // body names the new location; what the receiver is told is that this order changed, which is
+    // its cue to re-read. Emitted after the update above so that stays true if the payload ever
+    // grows the assigned location.
+    await emitOrderUpdated(tx, storeId, found.orderId);
+    // still recomputed, for the same reason a hold is: the derived status is this service's to
+    // re-derive rather than to assume, and a future producer of SCHEDULED would prove it
+    await recomputeOrder(tx, found.orderId);
+  }, TX_OPTIONS);
+  return done(storeId, found.orderId);
 }
 
 // ───────────────────────── refunds ─────────────────────────
