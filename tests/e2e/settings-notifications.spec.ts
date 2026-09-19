@@ -3,6 +3,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { config as loadEnv } from "dotenv";
 import { expect, test, type Page } from "@playwright/test";
+import { sweepDevMail } from "../support/dev-mail";
 
 /**
  * Settings › Notifications: customize the order confirmation email (subject and message), preview
@@ -19,6 +20,14 @@ const MAIL_DIR = path.join(process.cwd(), ".data/mail");
 const run = Date.now().toString(36);
 const BUYER = `notify-${run}@example.com`;
 const INTRO = `Packed by hand in Springfield (${run}).`;
+/** Read before anything is sent, so the sweep in afterAll never looks at the whole directory. */
+const startedAt = Date.now() - 1000;
+/**
+ * The two buyers this file invents. `owner@example.com` is deliberately not here: it is the seeded
+ * demo owner, and in this window the staff copy of every order placed by any other spec lands there
+ * too — that mail is not ours to delete. The one test send this file makes to the owner stays.
+ */
+const OURS = new RegExp(`^(notify|staff-off)-${run}@example\\.com$`);
 
 test.describe.configure({ mode: "serial" });
 
@@ -39,6 +48,8 @@ test.afterAll(() => {
     execSync(`pnpm exec tsx --conditions=react-server tests/support/cancel-orders.ts '${JSON.stringify({ email: BUYER })}'`, { stdio: "ignore" });
   }
   sql(`delete from "Customer" where email = '${BUYER}'`);
+  // nothing else prunes .data/mail, and the predicate names this file's own addresses and no others
+  sweepDevMail(startedAt, (to) => to.some((address) => OURS.test(address)));
 });
 
 type Mail = { to: string; subject: string; html: string; text?: string };

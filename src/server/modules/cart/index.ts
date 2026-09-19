@@ -4,6 +4,7 @@ import { trackServerEvent } from "@/server/modules/analytics/record";
 import { marketForRequest, resolveCartMarket } from "@/server/modules/markets";
 import { marketPrice } from "@/lib/commerce/markets";
 import { UserError } from "@/lib/action";
+import { lineAttributesKey, normalizeLineAttributes, type LineAttribute } from "./attributes";
 
 const MAX_LINE_QUANTITY = 999;
 
@@ -34,7 +35,7 @@ async function stockFor(variantId: string, cartId: string | null = null) {
       storeId: true,
       inventoryPolicy: true,
       inventoryItemId: true,
-      product: { select: { status: true, publishedAt: true, title: true } },
+      product: { select: { status: true, publishedAt: true, title: true, isGiftCard: true } },
       inventoryItem: { select: { tracked: true, inventoryLevels: { where: SELLABLE_LEVEL, select: { available: true } } } },
     },
   });
@@ -44,10 +45,38 @@ async function stockFor(variantId: string, cartId: string | null = null) {
   return { ...v, limit: limited ? Math.max(available, 0) : Infinity };
 }
 
-async function assertSellable(storeId: string, variantId: string, desiredQuantity: number, cartId: string | null = null) {
+/**
+ * Prove a line may hold this many units.
+ *
+ * `wantsAttributes` asks whether the caller is putting the buyer's own words on the line, which
+ * only a gift card product takes. The storefront enforces that by offering the fields nowhere else;
+ * this is the same rule for the callers that are not a form — the Storefront HTTP API's two cart
+ * routes and any future one.
+ *
+ * `excludeLineId` is the line being written, and the rest of the cart is counted against the same
+ * stock. Attributes are what made that necessary: they split one variant across several lines, and
+ * a check that judged each line alone would let two lines of five sell ten of five. Before them the
+ * `(cartId, variantId, attributesKey)` unique meant one line per variant per cart, so the per-line
+ * check *was* the whole-cart check — for every line with no attributes it still is, and the sum is
+ * only asked for when the variant is limited, so a gift card (never tracked) never pays for it.
+ */
+async function assertSellable(
+  storeId: string,
+  variantId: string,
+  desiredQuantity: number,
+  cartId: string | null = null,
+  { wantsAttributes = false, excludeLineId = null }: { wantsAttributes?: boolean; excludeLineId?: string | null } = {},
+) {
   const s = await stockFor(variantId, cartId);
   if (!s || s.storeId !== storeId || s.product.status !== "ACTIVE" || !s.product.publishedAt) throw new UserError("This product is no longer available");
-  if (desiredQuantity > s.limit) {
+  if (wantsAttributes && !s.product.isGiftCard) throw new UserError("This product can't be sent to someone else");
+  if (s.limit === Infinity) return;
+  const others = cartId
+    ? ((
+        await db.cartLine.aggregate({ where: { cartId, variantId, ...(excludeLineId ? { id: { not: excludeLineId } } : {}) }, _sum: { quantity: true } })
+      )._sum.quantity ?? 0)
+    : 0;
+  if (desiredQuantity + others > s.limit) {
     throw new UserError(s.limit === 0 ? `${s.product.title} is sold out` : `Only ${s.limit} of ${s.product.title} available`);
   }
 }
@@ -73,15 +102,24 @@ async function ensureCart(storeId: string, cartId: string | null) {
   return cart.id;
 }
 
-/** Add a variant to the cart (creating the cart if needed). Returns the cart id. */
-export async function addToCart(storeId: string, cartId: string | null, variantId: string, quantity: number) {
+/**
+ * Add a variant to the cart (creating the cart if needed). Returns the cart id.
+ *
+ * `attributes` are the buyer's own words on this one line — today only a gift card's recipient. They
+ * decide the line's identity through `attributesKey`: the same variant added for two people is two
+ * lines, and adding it twice for the same person is one line of two, exactly as a plain repeat add
+ * has always been. A caller that passes none keeps the `""` key every existing line has.
+ */
+export async function addToCart(storeId: string, cartId: string | null, variantId: string, quantity: number, attributes: LineAttribute[] = []) {
   if (!Number.isInteger(quantity) || quantity < 1) throw new UserError("Quantity must be at least 1");
   const id = await ensureCart(storeId, cartId);
-  const existing = await db.cartLine.findUnique({ where: { cartId_variantId_attributesKey: { cartId: id, variantId, attributesKey: "" } } });
+  const clean = normalizeLineAttributes(attributes);
+  const attributesKey = lineAttributesKey(clean);
+  const existing = await db.cartLine.findUnique({ where: { cartId_variantId_attributesKey: { cartId: id, variantId, attributesKey } } });
   const next = Math.min((existing?.quantity ?? 0) + quantity, MAX_LINE_QUANTITY);
-  await assertSellable(storeId, variantId, next, id);
+  await assertSellable(storeId, variantId, next, id, { wantsAttributes: clean.length > 0, excludeLineId: existing?.id ?? null });
   if (existing) await db.cartLine.update({ where: { id: existing.id }, data: { quantity: next } });
-  else await db.cartLine.create({ data: { storeId, cartId: id, variantId, quantity: next } });
+  else await db.cartLine.create({ data: { storeId, cartId: id, variantId, quantity: next, attributes: clean, attributesKey } });
   await db.cart.update({ where: { id }, data: { lastActivityAt: new Date() } });
   trackServerEvent(storeId, "ADD_TO_CART", { cartId: id, variantId, quantity });
   await cartChanged(storeId, id);
@@ -96,7 +134,7 @@ export async function updateCartLine(storeId: string, cartId: string, lineId: st
     trackServerEvent(storeId, "REMOVE_FROM_CART", { cartId, variantId: line.variantId, quantity: line.quantity });
   } else {
     const q = Math.min(quantity, MAX_LINE_QUANTITY);
-    await assertSellable(storeId, line.variantId, q, cartId);
+    await assertSellable(storeId, line.variantId, q, cartId, { excludeLineId: line.id });
     await db.cartLine.update({ where: { id: line.id }, data: { quantity: q } });
   }
   await db.cart.update({ where: { id: cartId }, data: { lastActivityAt: new Date() } });

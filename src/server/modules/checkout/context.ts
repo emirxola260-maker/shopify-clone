@@ -8,6 +8,7 @@ import type { TaxOverrideInput, TaxRateInput } from "@/lib/commerce/tax";
 import type { RoutingLocation, StockLevel } from "@/lib/commerce/routing";
 import type { AddressInput } from "@/server/modules/orders/core";
 import { liveCartGiftCardHolds } from "@/server/modules/gift-cards";
+import { normalizeLineAttributes, type LineAttribute } from "@/server/modules/cart/attributes";
 import { baseMarket, marketPrice, marketPricing, type MarketPricing } from "@/lib/commerce/markets";
 import { readCheckoutSettings } from "@/lib/schemas/checkout-settings";
 
@@ -42,6 +43,8 @@ export type CheckoutCartLine = {
   purchasable: boolean;
   /** a gift card product: never discounted or taxed, and gift cards can't pay for it */
   isGiftCard: boolean;
+  /** the buyer's own words on this line (today: who a gift card is for). Empty on almost every line. */
+  attributes: LineAttribute[];
 };
 
 /** A gift card the buyer applied to this checkout, with what it can still pay. */
@@ -219,6 +222,9 @@ export async function loadCheckoutContext(client: Client, storeId: string, cartI
       collectionIds: v.product.collections.map((c) => c.collectionId),
       purchasable: v.product.status === "ACTIVE" && Boolean(v.product.publishedAt),
       isGiftCard: v.product.isGiftCard,
+      // a Json column, so re-read through the normalizer rather than cast: a row written by an
+      // older release (or by hand) must not reach the snapshot in a shape nothing downstream expects
+      attributes: normalizeLineAttributes(l.attributes),
     };
   });
   // gift cards: the balance everyone else sees, plus what this cart is already holding of it.

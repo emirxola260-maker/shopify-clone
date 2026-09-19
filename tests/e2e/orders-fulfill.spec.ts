@@ -3,6 +3,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { config as loadEnv } from "dotenv";
 import { expect, test, type APIRequestContext, type Page } from "@playwright/test";
+import { sweepDevMail } from "../support/dev-mail";
 import { APP_URL } from "./urls";
 
 /**
@@ -22,6 +23,20 @@ const BUYER = "buyer@example.com";
 
 type PlacedOrder = { orderId: string; name: string; statusPageToken: string; totalPrice: number };
 type MailFile = { to: string[]; subject: string; html: string; sentAt: string };
+
+/** Read before the first order is placed, so the sweep below never looks at the whole directory. */
+const startedAt = Date.now() - 1000;
+
+/**
+ * Nothing else prunes `.data/mail`, and the four orders a run each write a confirmation and up to
+ * two shipping notices. The predicate is this file's one buyer — which is also the order fixture's
+ * default address, so orders-detail and orders-refund write confirmations to it too. Neither of
+ * those ever reads mail, so the only thing the wider reach takes is more of the same litter, and the
+ * window still starts where this file was loaded.
+ */
+test.afterAll(() => {
+  sweepDevMail(startedAt, (to) => to.includes(BUYER));
+});
 
 /** Place an order in the demo store through the real order writer. */
 function createOrder(opts: { payment: "manual" | "paid"; lines: number; quantity: number }): PlacedOrder {

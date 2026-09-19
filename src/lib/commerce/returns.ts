@@ -4,6 +4,8 @@
  * Pure derivations the returns service and the order screens share:
  *  - returnableQuantity()          units of an order line a customer can still send back
  *  - restockableFulfilledUnits()   shipped units a refund may still put back into stock itself
+ *  - takeFromShipments()           which parcel each of those units left in, oldest parcel first
+ *  - shipmentLocations()           those parcels collapsed to one entry per shelf
  *  - nextReturnStatus()            the Return transition function
  *  - returnIsFullyReceived()       the auto-close rule
  *
@@ -205,6 +207,80 @@ export function restockableFulfilledUnits(line: ReturnableLine, returns: readonl
   const disposed = sumLines(returns, line.lineItemId, (l) => l.restockedQuantity + l.damagedQuantity);
   const settled = sumLines(returns, line.lineItemId, (l) => l.refundedQuantity);
   return Math.max(0, left - Math.max(0, disposed - settled));
+}
+
+// ---------------------------------------------------------------------------
+// Shipments: which parcel a shipped unit left in
+// ---------------------------------------------------------------------------
+
+/** One parcel that carried units of a line: a `Fulfillment`, seen from the line's side. */
+export type LineShipment = {
+  /** the caller's handle on this parcel — a `Fulfillment` id, or its `FulfillmentLineItem` id */
+  id: string;
+  /** the location the parcel shipped from (`Fulfillment.locationId`) */
+  locationId: string;
+  /** units of this line in that parcel */
+  quantity: number;
+};
+
+/**
+ * Parcels oldest first, ties broken by id.
+ *
+ * Both callers of `takeFromShipments` sort with this, so two shipments written in the same
+ * millisecond cannot be walked in one order by the order page and the other by the refund service.
+ */
+export const byShipmentAge = <T extends { id: string; createdAt: Date }>(a: T, b: T) =>
+  a.createdAt.getTime() - b.createdAt.getTime() || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+
+/**
+ * Attribute units of a line to the parcels that carried them, oldest parcel first.
+ *
+ * `alreadyTaken` units are passed over before anything is taken — the shipped units earlier refunds
+ * already claimed, attributed the same way — and then `units` are taken from what is left. Parcels
+ * that give nothing are left out; the rest keep the order they were given in, and a parcel appears
+ * once, so a caller that wants one movement per location sums by location itself.
+ *
+ * One walk, two callers: the order page strikes refunded units off the Fulfillments card with it,
+ * and the refund service decides with it where restocked units go back. They have to agree — a unit
+ * the screen shows as refunded out of the annex's parcel is the unit whose stock goes back to the
+ * annex — and the only way to be sure of that is to run the same walk.
+ *
+ * Nothing here knows about returns received at a location of the merchant's choosing: those units
+ * moved at receipt, and `restockableFulfilledUnits` keeps them out of the pool this splits.
+ */
+export function takeFromShipments(shipments: readonly LineShipment[], units: number, alreadyTaken = 0): LineShipment[] {
+  let skip = Math.max(0, alreadyTaken);
+  let left = Math.max(0, units);
+  const taken: LineShipment[] = [];
+  for (const s of shipments) {
+    if (left <= 0) break;
+    const carried = Math.max(0, s.quantity);
+    const passed = Math.min(skip, carried);
+    skip -= passed;
+    const take = Math.min(left, carried - passed);
+    if (take <= 0) continue;
+    left -= take;
+    taken.push({ id: s.id, locationId: s.locationId, quantity: take });
+  }
+  return taken;
+}
+
+/**
+ * Parcels collapsed to the shelves they shipped from, first appearance first: two parcels from one
+ * location are one place for stock to go back to.
+ *
+ * The third thing the walk's two callers have to agree on. `createRefund` writes one inventory
+ * movement per entry, the refund screen names the same entries in the same order, and "exactly one
+ * entry" is what decides whether a line gets a location dropdown at all.
+ */
+export function shipmentLocations(shipments: readonly { locationId: string; quantity: number }[]): { locationId: string; quantity: number }[] {
+  const out: { locationId: string; quantity: number }[] = [];
+  for (const s of shipments) {
+    const at = out.find((x) => x.locationId === s.locationId);
+    if (at) at.quantity += s.quantity;
+    else out.push({ locationId: s.locationId, quantity: s.quantity });
+  }
+  return out;
 }
 
 /** Units of a line that a return has already put back into `available` (for the refund screen's note). */

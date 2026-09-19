@@ -18,7 +18,9 @@ import {
 } from "@/server/modules/orders/operations";
 import { editOrder } from "@/server/modules/orders/edit";
 import { getOrderDetail } from "@/server/modules/orders/queries";
+import { shipmentLocations, takeFromShipments } from "@/lib/commerce/returns";
 import { buildOrderView, loadOrderExtras } from "@/app/(platform)/store/[handle]/orders/[id]/_components/order-view";
+import { loadRefundPageData } from "@/app/(platform)/store/[handle]/orders/[id]/refund/data";
 import type { ProductInput, VariantInput } from "@/lib/schemas/product";
 import { createTestStore } from "../support/fixtures";
 import { handleStripeEvent } from "@/server/modules/checkout";
@@ -896,6 +898,209 @@ describe("refunds", () => {
     const deskLevel = await db.inventoryLevel.findUniqueOrThrow({ where: { inventoryItemId_locationId: { inventoryItemId: v.inventoryItemId, locationId: desk.id } } });
     expect([deskLevel.available, deskLevel.committed]).toEqual([1, 0]);
     expect(await stock(v.inventoryItemId)).toEqual({ available: 8, committed: 0 });
+  });
+});
+
+/**
+ * A line that shipped from two locations (docs/PLAN.md Appendix U: routing splits a line since
+ * Phase 6, so one line item legally sits in two fulfillment orders and leaves in two parcels).
+ * What comes back on a refund goes to the shelf each parcel actually shipped from — and the units
+ * an earlier refund already took are attributed the same way, oldest parcel first, which is the
+ * walk the order page's Fulfillments card shows.
+ */
+describe("restocking a refund of a line that shipped from two locations", () => {
+  let annexId: string;
+
+  beforeAll(async () => {
+    annexId = (await db.location.create({ data: { storeId: ctx.store.id, name: "Annex", countryCode: "US", fulfillmentPriority: 1 } })).id;
+  });
+
+  afterAll(async () => {
+    // fulfillment orders reference the location with ON DELETE RESTRICT
+    await db.order.deleteMany({ where: { storeId: ctx.store.id, fulfillmentOrders: { some: { assignedLocationId: annexId } } } });
+    await db.location.delete({ where: { id: annexId } });
+  });
+
+  /** A tracked variant stocked at both shelves, so a line neither can cover alone is split. */
+  async function splitVariant(title: string, warehouse: number, annex: number) {
+    const { id } = await saveProduct(
+      ctx.store.id,
+      null,
+      product({
+        title,
+        variants: [
+          variant({
+            price: 1000,
+            inventory: [
+              { locationId: ctx.location.id, available: warehouse },
+              { locationId: annexId, available: annex },
+            ],
+          }),
+        ],
+      }),
+    );
+    return db.productVariant.findFirstOrThrow({ where: { productId: id }, include: { product: true, inventoryItem: true } });
+  }
+
+  /** `available` at [warehouse, annex] — the only two shelves in play. */
+  async function shelves(inventoryItemId: string) {
+    const rows = await db.inventoryLevel.findMany({ where: { inventoryItemId, locationId: { in: [ctx.location.id, annexId] } }, select: { locationId: true, available: true } });
+    return [ctx.location.id, annexId].map((id) => rows.find((r) => r.locationId === id)?.available ?? 0);
+  }
+
+  /** [location, units] per fulfillment order line, warehouse first. */
+  async function parcels(orderId: string) {
+    const rows = await db.fulfillmentOrderLineItem.findMany({
+      where: { fulfillmentOrder: { orderId } },
+      orderBy: { fulfillmentOrder: { assignedLocation: { fulfillmentPriority: "asc" } } },
+      select: { totalQuantity: true, fulfillmentOrder: { select: { assignedLocationId: true } } },
+    });
+    return rows.map((r) => [r.fulfillmentOrder.assignedLocationId === annexId ? "annex" : "warehouse", r.totalQuantity]);
+  }
+
+  /** Ship every open fulfillment order whole, warehouse first: one parcel per location. */
+  async function shipEverything(orderId: string) {
+    const fos = await db.fulfillmentOrder.findMany({
+      where: { orderId, status: { in: ["OPEN", "IN_PROGRESS"] } },
+      orderBy: { assignedLocation: { fulfillmentPriority: "asc" } },
+      include: { lineItems: true },
+    });
+    for (const fo of fos) {
+      await createFulfillment(
+        ctx.store.id,
+        orderId,
+        { fulfillmentOrderId: fo.id, lines: fo.lineItems.map((l) => ({ fulfillmentOrderLineItemId: l.id, quantity: l.remainingQuantity })), notifyCustomer: false },
+        null,
+      );
+    }
+  }
+
+  /**
+   * Every `available` movement a refund made, as [location, delta], warehouse first.
+   *
+   * Sorted here rather than read in row order on purpose: within one refund the service writes one
+   * movement per location in location-id order (the order `lockStockRows` holds them in), which is
+   * not parcel age and would only *look* like it because the fixture happens to create the
+   * warehouse first. What proves the split is `shelves()`, which reads where the stock actually is.
+   */
+  async function restockMoves(inventoryItemId: string) {
+    const rows = await db.inventoryAdjustment.findMany({
+      where: { inventoryItemId, reason: "REFUND_RESTOCK", name: "AVAILABLE" },
+      orderBy: { createdAt: "asc" },
+      select: { locationId: true, delta: true },
+    });
+    const first = (name: string) => (name === "warehouse" ? 0 : 1);
+    return rows.map((r) => [r.locationId === annexId ? "annex" : "warehouse", r.delta] as [string, number]).sort((a, b) => first(a[0]) - first(b[0]) || a[1] - b[1]);
+  }
+
+  /** The refund screen's own view of a line: the parcels it still owes back, oldest parcel first. */
+  async function refundScreenLine(orderId: string, lineItemId: string) {
+    const detail = await getOrderDetail(ctx.store.id, orderId);
+    const suggestion = await previewRefund(ctx.store.id, orderId, { lines: [], shipping: null });
+    const data = await loadRefundPageData(ctx.store.id, detail!.order, suggestion);
+    return data.lines.find((l) => l.id === lineItemId)!;
+  }
+
+  /** What the screen prints under "back to where each parcel shipped from" for a draft of `units`. */
+  const splitLabel = (line: Awaited<ReturnType<typeof refundScreenLine>>, units: number) => {
+    const names = new Map(line.shipments.map((s) => [s.locationId, s.locationName]));
+    return shipmentLocations(takeFromShipments(line.shipments, Math.max(0, units - line.unfulfilled)))
+      .map((s) => `${names.get(s.locationId)} (${s.quantity})`)
+      .join(", ");
+  };
+
+  /** The order page's Fulfillments card: [location, units shown, units struck through] per parcel. */
+  async function shipmentCard(orderId: string) {
+    const detail = await getOrderDetail(ctx.store.id, orderId);
+    const extras = await loadOrderExtras(ctx.store.id, detail!.order);
+    const view = buildOrderView(detail!, { handle: "demo", timeZone: "UTC", imageFor: extras.imageFor, customerOrdinal: extras.customerOrdinal, draftOrder: extras.draftOrder, disputes: extras.disputes });
+    return view.fulfillments.map((f) => [f.locationName, f.lines[0].quantity, f.lines[0].struckQuantity]);
+  }
+
+  const refundLine = (orderId: string, lineItemId: string, quantity: number, locationId: string | null = null) =>
+    createRefund(ctx.store.id, orderId, { lines: [{ lineItemId, quantity, restockType: "RETURN", locationId }], notifyCustomer: false }, null);
+
+  it("puts each parcel's units back where that parcel shipped from", async () => {
+    const v = await splitVariant("Split Restock Tee", 2, 1);
+    const placed = await place(orderInput({ lines: [line(v, 3)], payment: PAID }));
+    const li = (await loadOrder(placed.orderId)).lineItems[0];
+    // one line item, two shipments: neither shelf could cover three units alone
+    expect(await parcels(placed.orderId)).toEqual([
+      ["warehouse", 2],
+      ["annex", 1],
+    ]);
+    await shipEverything(placed.orderId);
+    expect(await shelves(v.inventoryItemId)).toEqual([0, 0]);
+
+    // the refund screen sends no location for a line that shipped from more than one place
+    await refundLine(placed.orderId, li.id, 3);
+
+    expect(await shelves(v.inventoryItemId)).toEqual([2, 1]);
+    expect(await restockMoves(v.inventoryItemId)).toEqual([
+      ["warehouse", 2],
+      ["annex", 1],
+    ]);
+    const order = await loadOrder(placed.orderId);
+    // no single location on the refund line: the parcels decided, not the merchant
+    expect(order.refunds[0].lineItems.map((r) => [r.quantity, r.restockType, r.restocked, r.locationId])).toEqual([[3, "RETURN", true, null]]);
+    expect([order.lineItems[0].currentQuantity, order.lineItems[0].refundedQuantity]).toEqual([0, 3]);
+  });
+
+  it("sends every unit to the one location the merchant picked", async () => {
+    const v = await splitVariant("Split Override Tee", 2, 1);
+    const placed = await place(orderInput({ lines: [line(v, 3)], payment: PAID }));
+    const li = (await loadOrder(placed.orderId)).lineItems[0];
+    await shipEverything(placed.orderId);
+
+    // an explicit choice still wins: the merchant is holding the box and knows where it is
+    await refundLine(placed.orderId, li.id, 3, annexId);
+
+    expect(await shelves(v.inventoryItemId)).toEqual([0, 3]);
+    expect(await restockMoves(v.inventoryItemId)).toEqual([["annex", 3]]);
+    expect((await loadOrder(placed.orderId)).refunds[0].lineItems.map((r) => r.locationId)).toEqual([annexId]);
+  });
+
+  it("does not give the first parcel's units back twice when the refund comes in two parts", async () => {
+    const v = await splitVariant("Split Twice Tee", 2, 1);
+    const placed = await place(orderInput({ lines: [line(v, 3)], payment: PAID }));
+    const li = (await loadOrder(placed.orderId)).lineItems[0];
+    await shipEverything(placed.orderId);
+
+    // the refund screen offers no dropdown here and says where each parcel's units are going. The
+    // sentence is about THIS refund, not about what the parcels still hold: a draft of two units is
+    // the warehouse's two, and the annex — which would get nothing — is not named at all.
+    const screen = await refundScreenLine(placed.orderId, li.id);
+    expect(screen.shipments.map((s) => [s.locationName, s.quantity])).toEqual([
+      ["Warehouse", 2],
+      ["Annex", 1],
+    ]);
+    expect(splitLabel(screen, 2)).toBe("Warehouse (2)");
+    expect(splitLabel(screen, 3)).toBe("Warehouse (2), Annex (1)");
+
+    // two units back: both of them are the warehouse parcel's
+    await refundLine(placed.orderId, li.id, 2);
+    expect(await shelves(v.inventoryItemId)).toEqual([2, 0]);
+    // and the order page strikes those two off the same parcel, which is what makes the split honest
+    expect(await shipmentCard(placed.orderId)).toEqual([
+      ["Warehouse", 0, 2],
+      ["Annex", 1, null],
+    ]);
+
+    // …and the screen has forgotten the parcel it already took from: one unit left, the annex's
+    const left = await refundScreenLine(placed.orderId, li.id);
+    expect(left.shipments.map((s) => [s.locationName, s.quantity])).toEqual([["Annex", 1]]);
+
+    // the last unit is the annex's, not a third warehouse unit
+    await refundLine(placed.orderId, li.id, 1);
+    expect(await shelves(v.inventoryItemId)).toEqual([2, 1]);
+    expect(await restockMoves(v.inventoryItemId)).toEqual([
+      ["warehouse", 2],
+      ["annex", 1],
+    ]);
+    expect(await shipmentCard(placed.orderId)).toEqual([
+      ["Warehouse", 0, 2],
+      ["Annex", 0, 1],
+    ]);
   });
 });
 

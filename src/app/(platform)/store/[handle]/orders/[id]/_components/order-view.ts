@@ -3,7 +3,7 @@ import { db } from "@/server/db";
 import type { OrderDetail } from "@/server/modules/orders/queries";
 import { formatAddressLines } from "@/server/modules/orders/core";
 import { disputeNeedsAttention, disputeOutcome, disputeReasonLabel, disputeStatusLabel, isDisputeInquiry } from "@/lib/commerce/disputes";
-import { outstandingUnits, refundableUnits, returnDeclineReasonLabel, returnReasonLabel } from "@/lib/commerce/returns";
+import { byShipmentAge, outstandingUnits, refundableUnits, returnDeclineReasonLabel, returnReasonLabel, takeFromShipments, type LineShipment } from "@/lib/commerce/returns";
 import { returnableUnits } from "@/server/modules/orders/returns";
 import { findUnfinishedEdit, type UnfinishedOrderEdit } from "@/server/modules/orders/edit";
 import { timelineActorName } from "@/server/modules/staff/actor";
@@ -105,7 +105,22 @@ export function buildOrderView(
     for (const l of fo.lineItems) openRemaining.set(l.lineItemId, (openRemaining.get(l.lineItemId) ?? 0) + l.remainingQuantity);
   }
   const removedOf = (l: Line) => Math.max(0, l.quantity - l.fulfilledQuantity - (openRemaining.get(l.id) ?? 0));
-  const fulfilledRefundLeft = new Map(order.lineItems.map((l) => [l.id, Math.max(0, l.refundedQuantity - removedOf(l))]));
+
+  // Refunded shipped units, attributed to the parcels that carried them, oldest parcel first. The
+  // refund service walks the same parcels with the same helper to decide which shelf a restocked
+  // unit goes back to (orders/operations.ts), so a unit struck through on the annex's shipment here
+  // is the unit whose stock went back to the annex there. Two copies of this walk would disagree
+  // the first time one of them was edited.
+  const shipmentsOfLine = new Map<string, LineShipment[]>();
+  const shipments = order.fulfillments.filter((f) => f.status === "SUCCESS").sort(byShipmentAge);
+  for (const f of shipments) {
+    for (const fl of f.lineItems) shipmentsOfLine.set(fl.lineItemId, [...(shipmentsOfLine.get(fl.lineItemId) ?? []), { id: fl.id, locationId: f.locationId, quantity: fl.quantity }]);
+  }
+  /** units of one shipment's line that a refund has already taken back (keyed by fulfillment line). */
+  const refundedOfShipment = new Map<string, number>();
+  for (const l of order.lineItems) {
+    for (const s of takeFromShipments(shipmentsOfLine.get(l.id) ?? [], Math.max(0, l.refundedQuantity - removedOf(l)))) refundedOfShipment.set(s.id, s.quantity);
+  }
 
   /** The stored discounted line total, or its share for fewer units (so whole lines add up exactly). */
   const totalFor = (l: Line, qty: number) => (qty >= l.quantity ? l.discountedTotal : l.quantity > 0 ? Math.round((l.discountedTotal * qty) / l.quantity) : 0);
@@ -158,29 +173,25 @@ export function buildOrderView(
 
   // ── fulfillments (refunded units taken off the oldest fulfillments first) ──
   const pickupFo = new Set(order.fulfillmentOrders.filter((fo) => fo.deliveryMethodType === "PICK_UP").map((fo) => fo.id));
-  const fulfillments: FulfillmentView[] = order.fulfillments
-    .filter((f) => f.status === "SUCCESS")
-    .map((f) => {
-      const lines = f.lineItems.map((fl) => {
-        const left = fulfilledRefundLeft.get(fl.lineItemId) ?? 0;
-        const refunded = Math.min(left, fl.quantity);
-        fulfilledRefundLeft.set(fl.lineItemId, left - refunded);
-        return lineView(fl.lineItem, fl.id, fl.quantity - refunded, refunded > 0 ? fl.quantity : null);
-      });
-      const t = f.trackingInfo[0];
-      return {
-        id: f.id,
-        name: f.name,
-        displayStatus: f.displayStatus,
-        isPickup: pickupFo.has(f.fulfillmentOrderId) || f.displayStatus === "READY_FOR_PICKUP" || f.displayStatus === "PICKED_UP",
-        locationName: f.location.name,
-        createdAtLabel: longDateLabel(f.createdAt, tz),
-        deliveredAtLabel: f.deliveredAt ? longDateLabel(f.deliveredAt, tz) : null,
-        tracking: t ? { company: t.company, number: t.number, url: t.url } : null,
-        itemCount: lines.reduce((s, l) => s + l.quantity, 0),
-        lines,
-      };
+  const fulfillments: FulfillmentView[] = shipments.map((f) => {
+    const lines = f.lineItems.map((fl) => {
+      const refunded = refundedOfShipment.get(fl.id) ?? 0;
+      return lineView(fl.lineItem, fl.id, fl.quantity - refunded, refunded > 0 ? fl.quantity : null);
     });
+    const t = f.trackingInfo[0];
+    return {
+      id: f.id,
+      name: f.name,
+      displayStatus: f.displayStatus,
+      isPickup: pickupFo.has(f.fulfillmentOrderId) || f.displayStatus === "READY_FOR_PICKUP" || f.displayStatus === "PICKED_UP",
+      locationName: f.location.name,
+      createdAtLabel: longDateLabel(f.createdAt, tz),
+      deliveredAtLabel: f.deliveredAt ? longDateLabel(f.deliveredAt, tz) : null,
+      tracking: t ? { company: t.company, number: t.number, url: t.url } : null,
+      itemCount: lines.reduce((s, l) => s + l.quantity, 0),
+      lines,
+    };
+  });
 
   // ── units removed before they were fulfilled (refunds, cancellation) ──
   const removed: LineView[] = order.lineItems

@@ -1,8 +1,11 @@
+import { existsSync, readFileSync, readdirSync } from "node:fs";
+import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 /**
  * Gift cards end to end against the real database: issuing, paying at checkout (manual, free and
- * card paths), balance races, refunds back onto the card and issuing purchased gift cards.
+ * card paths), balance races, refunds back onto the card, issuing purchased gift cards, and buying
+ * one for somebody else.
  */
 
 vi.mock("@/server/payments/stripe", async () => {
@@ -20,6 +23,8 @@ vi.mock("@/server/modules/checkout/maintenance", async (importOriginal) => ({ ..
 
 import { db } from "@/server/db";
 import { UserError } from "@/lib/action";
+import { DEV_MAIL_DIR } from "@/server/email";
+import { canonicalJson } from "@/lib/commerce/pricing";
 import { saveProduct } from "@/server/modules/products";
 import { ensureDefaultDeliveryProfile } from "@/server/modules/shipping";
 import { FREE_PAYMENT_METHOD_ID, applyDiscountCode, beginCardPayment, completeWithManualPayment, finalizeCardPayment, getCheckoutView, handleStripeEvent, removeGiftCard, setContact, setShippingAddress } from "@/server/modules/checkout";
@@ -28,15 +33,26 @@ import { createRefund, markAsPaid } from "@/server/modules/orders/operations";
 import { debitGiftCard, holdGiftCardsForCart, issueGiftCard, releaseCartGiftCardHolds, setGiftCardEnabled, revealGiftCardCode } from "@/server/modules/gift-cards";
 import { issueGiftCardsForOrder } from "@/server/modules/gift-cards/issue";
 import { loadCheckoutContext } from "@/server/modules/checkout/context";
-import { buildSnapshot, priceContext, snapshotToOrder } from "@/server/modules/checkout/snapshot";
+import { buildSnapshot, hashSnapshot, priceContext, snapshotToOrder, type OrderSnapshot } from "@/server/modules/checkout/snapshot";
 import { placeOrder } from "@/server/modules/orders/place";
+import { addToCart, updateCartLine } from "@/server/modules/cart";
+import { giftCardRecipientAttributes, giftCardRecipientSchema } from "@/server/modules/cart/attributes";
+import { sendNotification } from "@/server/modules/notifications";
 import type { ProductInput, VariantInput } from "@/lib/schemas/product";
 import { createTestStore } from "../support/fixtures";
+import { sweepDevMail } from "../support/dev-mail";
 import * as fake from "../support/fake-stripe";
 
 let ctx: Awaited<ReturnType<typeof createTestStore>>;
 let codId: string;
 const storeId = () => ctx.store.id;
+
+/** Every address the recipient cases mail, and no address any other writer of .data/mail uses. */
+const run = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+const OURS = new RegExp(`^gc-${run}-[a-z0-9-]+@example\\.com$`);
+const mailbox = (who: string) => `gc-${run}-${who}@example.com`;
+/** Read before anything is sent, so the sweep need not read the whole directory. */
+const startedAt = Date.now() - 1;
 
 beforeAll(async () => {
   process.env.BETTER_AUTH_SECRET ||= "test-secret";
@@ -49,6 +65,7 @@ beforeAll(async () => {
 afterAll(async () => {
   await db.order.deleteMany({ where: { storeId: ctx.store.id } });
   await ctx.cleanup();
+  sweepDevMail(startedAt, (to) => to.some((a) => OURS.test(a)));
 });
 
 const variantInput = (over: Partial<VariantInput> = {}): VariantInput => ({
@@ -117,6 +134,13 @@ const ledgerSum = async (id: string) =>
 const holdsOf = (cartId: string) => db.giftCardHold.findMany({ where: { cartId }, select: { giftCardId: true, amount: true, consumedAt: true, releasedAt: true } });
 /** Age this cart's holds past the 30-minute checkout window so the sweep can see them. */
 const expireHolds = (cartId: string) => db.giftCardHold.updateMany({ where: { cartId }, data: { expiresAt: new Date(Date.now() - 60_000) } });
+
+/** What the file transport wrote for one address since `since` (the dev mail directory). */
+const mailTo = (since: number, to: string) =>
+  (existsSync(DEV_MAIL_DIR) ? readdirSync(DEV_MAIL_DIR) : [])
+    .filter((f) => f.endsWith(".json") && Number(f.split("-")[0]) >= since)
+    .map((f) => JSON.parse(readFileSync(path.join(DEV_MAIL_DIR, f), "utf8")) as { to: string[]; subject: string; html: string })
+    .filter((m) => m.to.includes(to));
 
 async function userError(p: Promise<unknown>) {
   const e = await p.then(
@@ -686,5 +710,222 @@ describe("buying gift cards", () => {
     expect(after.lineItems[0].fulfilledQuantity).toBe(2);
     expect(after.fulfillmentStatus).toBe("FULFILLED");
     await db.job.deleteMany({ where: { storeId: storeId() } });
+  });
+});
+
+/**
+ * Buying a gift card for somebody else. The receiving end has been finished since Phase 3 and was
+ * hardened in Phase 6 — the mailer already resolves the recipient's address and prints the sender's
+ * message — so what is proved here is the carriage: the buyer's three fields ride a cart line's
+ * `attributes` through the price freeze into `LineItem.customAttributes`, and `issueGiftCardsForOrder`
+ * hands them to `issueGiftCard`.
+ */
+describe("buying a gift card for somebody else", () => {
+  /** A cart built through the storefront's own add-to-cart, so the attributes and their key are real. */
+  async function giftCart(buyer: string, adds: { variantId: string; quantity: number; gift?: { email: string; name?: string; message?: string } }[]) {
+    let cartId: string | null = null;
+    for (const a of adds) cartId = await addToCart(storeId(), cartId, a.variantId, a.quantity, a.gift ? giftCardRecipientAttributes(a.gift) : []);
+    await setContact(storeId(), cartId!, { email: buyer, acceptsMarketing: false });
+    return cartId!;
+  }
+
+  /** Pay by Cash on Delivery, mark it paid and drain the GIFT_CARD_ISSUE work by hand. */
+  async function buy(cartId: string) {
+    const { orderToken } = await completeWithManualPayment(storeId(), cartId, codId);
+    const order = await db.order.findUniqueOrThrow({ where: { statusPageToken: orderToken }, include: { lineItems: { orderBy: { createdAt: "asc" } } } });
+    await markAsPaid(storeId(), order.id, null);
+    const issued = await issueGiftCardsForOrder(order.id);
+    return { order, issued };
+  }
+
+  it("sends the card to the recipient the buyer named, and never to the buyer", async () => {
+    const gc = await makeVariant("Gift card for a friend", 5000, { giftCard: true });
+    const buyer = mailbox("buyer-one");
+    const recipient = mailbox("ada");
+    const cartId = await giftCart(buyer, [{ variantId: gc.id, quantity: 1, gift: { email: recipient, name: "Ada", message: "Happy birthday!" } }]);
+
+    // the attributes are on the cart line, under a key of their own
+    const cartLines = await db.cartLine.findMany({ where: { cartId } });
+    expect(cartLines).toHaveLength(1);
+    expect(cartLines[0].attributesKey).not.toBe("");
+    expect(cartLines[0].attributes).toEqual([
+      { key: "Recipient email", value: recipient },
+      { key: "Recipient name", value: "Ada" },
+      { key: "Gift message", value: "Happy birthday!" },
+    ]);
+
+    const { order, issued } = await buy(cartId);
+    expect(issued).toBe(1);
+    // they survived the price freeze: the snapshot carries them and so does the order's line
+    expect(order.lineItems[0].customAttributes).toEqual(cartLines[0].attributes);
+
+    const card = await db.giftCard.findFirstOrThrow({ where: { orderId: order.id } });
+    expect(card).toMatchObject({
+      recipientEmail: recipient,
+      recipientPreferredName: "Ada",
+      recipientMessage: "Happy birthday!",
+      // the card is still the buyer's record; only where it is *sent* changed
+      customerId: order.customerId,
+    });
+
+    // the merchant's timeline stops claiming the card went to the customer
+    const timeline = await db.event.findFirstOrThrow({ where: { subjectType: "ORDER", subjectId: order.id, action: "gift_cards_issued" } });
+    expect(timeline.message).toBe("1 gift card worth $50.00 issued and emailed to the recipient");
+
+    const since = Date.now() - 1;
+    expect((await sendNotification({ kind: "GIFT_CARD_CREATED", giftCardId: card.id }, null))?.status).toBe("SENT");
+    const sent = mailTo(since, recipient);
+    expect(sent).toHaveLength(1);
+    expect(sent[0].to).toEqual([recipient]);
+    expect(sent[0].html).toContain("Happy birthday!");
+    expect(sent[0].html).toContain("Ada");
+    expect(mailTo(since, buyer)).toHaveLength(0);
+    await db.job.deleteMany({ where: { storeId: storeId() } });
+  });
+
+  it("two recipients are two cart lines and two cards", async () => {
+    const gc = await makeVariant("Gift card for two", 2500, { giftCard: true });
+    const buyer = mailbox("buyer-two");
+    const first = mailbox("grace");
+    const second = mailbox("alan");
+    const cartId = await giftCart(buyer, [
+      { variantId: gc.id, quantity: 1, gift: { email: first, name: "Grace" } },
+      { variantId: gc.id, quantity: 1, gift: { email: second, name: "Alan" } },
+    ]);
+
+    const lines = await db.cartLine.findMany({ where: { cartId }, orderBy: { createdAt: "asc" } });
+    expect(lines).toHaveLength(2);
+    expect(lines[0].attributesKey).not.toBe(lines[1].attributesKey);
+    expect(lines.map((l) => l.quantity)).toEqual([1, 1]);
+
+    const { order, issued } = await buy(cartId);
+    expect(issued).toBe(2);
+    const cards = await db.giftCard.findMany({ where: { orderId: order.id }, orderBy: { createdAt: "asc" } });
+    expect(cards.map((c) => [c.recipientEmail, c.recipientPreferredName]).sort()).toEqual(
+      [
+        [first, "Grace"],
+        [second, "Alan"],
+      ].sort(),
+    );
+    // one card per line, not two cards on one line
+    expect(new Set(cards.map((c) => c.lineItemId)).size).toBe(2);
+    await db.job.deleteMany({ where: { storeId: storeId() } });
+  });
+
+  /** The timeline counts people, not cards: two cards for one person went to one recipient. */
+  it("names one recipient in the singular however many cards they were sent", async () => {
+    const gc = await makeVariant("Gift card pair", 2500, { giftCard: true });
+    const cartId = await giftCart(mailbox("buyer-five"), [{ variantId: gc.id, quantity: 2, gift: { email: mailbox("one-person"), name: "Jo" } }]);
+    const { order, issued } = await buy(cartId);
+    expect(issued).toBe(2);
+    const timeline = await db.event.findFirstOrThrow({ where: { subjectType: "ORDER", subjectId: order.id, action: "gift_cards_issued" } });
+    expect(timeline.message).toBe("2 gift cards worth $50.00 issued and emailed to the recipient");
+
+    // and the mixed case: one line for Jo, one the buyer kept
+    const mixedCart = await giftCart(mailbox("buyer-six"), [
+      { variantId: gc.id, quantity: 1, gift: { email: mailbox("jo-again") } },
+      { variantId: gc.id, quantity: 1 },
+    ]);
+    const mixed = await buy(mixedCart);
+    const mixedTimeline = await db.event.findFirstOrThrow({ where: { subjectType: "ORDER", subjectId: mixed.order.id, action: "gift_cards_issued" } });
+    expect(mixedTimeline.message).toBe("2 gift cards worth $50.00 issued and emailed to the customer and the named recipient");
+    await db.job.deleteMany({ where: { storeId: storeId() } });
+  });
+
+  it("adding the same recipient twice is still one line", async () => {
+    const gc = await makeVariant("Gift card again", 1500, { giftCard: true });
+    const same = { email: mailbox("same"), name: "Sam" };
+    const cartId = await giftCart(mailbox("buyer-three"), [
+      { variantId: gc.id, quantity: 1, gift: same },
+      { variantId: gc.id, quantity: 1, gift: same },
+    ]);
+    const lines = await db.cartLine.findMany({ where: { cartId } });
+    expect(lines.map((l) => l.quantity)).toEqual([2]);
+  });
+
+  it("refuses recipient fields on a product that is not a gift card", async () => {
+    const v = await makeVariant("Plain mug", 1200);
+    expect(await userError(addToCart(storeId(), null, v.id, 1, giftCardRecipientAttributes({ email: mailbox("nobody") })))).toBe("This product can't be sent to someone else");
+  });
+
+  /**
+   * The address a shopper types, rather than one a staff form produced. Trimmed because copying an
+   * address out of a mail client brings a space with it and `z.email` alone would call it invalid,
+   * and folded because `GiftCard.recipientEmail` is compared with `Order.email` by exact string
+   * when the mailer decides whether an erased buyer is being written to.
+   */
+  it("trims and folds the address the buyer typed, in the schema and in the attributes", () => {
+    const parsed = giftCardRecipientSchema.parse({ email: "  Ada@Example.COM  ", name: "  Ada  ", message: "  Hi  " });
+    expect(parsed).toMatchObject({ email: "ada@example.com", name: "Ada", message: "Hi" });
+    expect(giftCardRecipientSchema.safeParse({ email: "not an address" }).success).toBe(false);
+    // and a caller that built the attributes without the schema still cannot store a case variant
+    expect(giftCardRecipientAttributes({ email: " Sam@Example.com " })).toEqual([{ key: "Recipient email", value: "sam@example.com" }]);
+  });
+
+  /**
+   * `isGiftCard` is a flag on an ordinary product, and the ordinary product editor will happily tick
+   * "Track quantity" on it — so "a gift card is never tracked" is a creation-time default, not an
+   * invariant. Attributes are what make that matter: they split one variant across several lines,
+   * and a stock check that judged each line alone would sell the same five units twice.
+   */
+  it("counts the cart's other lines for the same variant, so a tracked gift card can't be sold twice", async () => {
+    const { id: productId } = await saveProduct(
+      storeId(),
+      null,
+      productInput({
+        title: "Tracked gift card",
+        variants: [variantInput({ price: 2000, tracked: true, inventoryPolicy: "DENY", requiresShipping: false, taxable: false, weightGrams: 0, inventory: [{ locationId: ctx.location.id, available: 5 }] })],
+      }),
+    );
+    await db.product.update({ where: { id: productId }, data: { publishedAt: new Date(), isGiftCard: true } });
+    const gc = await db.productVariant.findFirstOrThrow({ where: { productId } });
+
+    const cartId = await addToCart(storeId(), null, gc.id, 3, giftCardRecipientAttributes({ email: mailbox("tracked-ada") }));
+    // a second recipient is a second line, and it is judged against what the first line already took
+    expect(await userError(addToCart(storeId(), cartId, gc.id, 3, giftCardRecipientAttributes({ email: mailbox("tracked-bob") })))).toBe("Only 5 of Tracked gift card available");
+    expect(await db.cartLine.count({ where: { cartId } })).toBe(1);
+
+    // what does fit still fits: two more units for Bob make five, the shelf's worth
+    await addToCart(storeId(), cartId, gc.id, 2, giftCardRecipientAttributes({ email: mailbox("tracked-bob") }));
+    expect((await db.cartLine.findMany({ where: { cartId } })).map((l) => l.quantity).sort()).toEqual([2, 3]);
+    // and raising an existing line is counted the same way
+    const bob = await db.cartLine.findFirstOrThrow({ where: { cartId, quantity: 2 } });
+    expect(await userError(updateCartLine(storeId(), cartId, bob.id, 3))).toBe("Only 5 of Tracked gift card available");
+  });
+
+  /**
+   * The compatibility case. `hashSnapshot` is the payment key: a frozen PaymentIntent is matched
+   * against it, so a snapshot field that appears on every line would retire every checkout that was
+   * open across the deploy and tell those buyers their order had changed. `customAttributes` is
+   * therefore left `undefined` rather than `[]` when a line has none, and `canonicalJson` drops it.
+   */
+  it("leaves a cart with no attributes hashing exactly as it did before", async () => {
+    const v = await makeVariant("Teapot", 3400);
+    const cartId = await readyCart([{ variantId: v.id, quantity: 2 }]);
+    const snapshot = await db.$transaction(async (tx) => {
+      const loaded = (await loadCheckoutContext(tx, storeId(), cartId, new Date()))!;
+      return buildSnapshot(loaded, priceContext(loaded));
+    });
+    expect(snapshot.lines.map((l) => l.customAttributes)).toEqual([undefined]);
+    expect(canonicalJson(snapshot)).not.toContain("customAttributes");
+
+    const before: OrderSnapshot = {
+      ...snapshot,
+      lines: snapshot.lines.map((l) => {
+        const line = { ...l };
+        delete line.customAttributes;
+        return line;
+      }),
+    };
+    expect(hashSnapshot(snapshot)).toBe(hashSnapshot(before));
+
+    // and a line that does carry them is a different payment altogether
+    const gc = await makeVariant("Gift card hashed", 2000, { giftCard: true });
+    const giftCartId = await giftCart(mailbox("buyer-four"), [{ variantId: gc.id, quantity: 1, gift: { email: mailbox("hash") } }]);
+    const giftSnapshot = await db.$transaction(async (tx) => {
+      const loaded = (await loadCheckoutContext(tx, storeId(), giftCartId, new Date()))!;
+      return buildSnapshot(loaded, priceContext(loaded));
+    });
+    expect(giftSnapshot.lines[0].customAttributes).toEqual([{ key: "Recipient email", value: mailbox("hash") }]);
   });
 });

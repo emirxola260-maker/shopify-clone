@@ -3,6 +3,7 @@ import { readFileSync, readdirSync } from "node:fs";
 import path from "node:path";
 import { config as loadEnv } from "dotenv";
 import { expect, test, type Page } from "@playwright/test";
+import { sweepDevMail } from "../support/dev-mail";
 
 /**
  * Email campaigns, end to end (docs/PLAN.md Appendix T): a merchant writes one, previews it, mails
@@ -30,6 +31,11 @@ const OUTSIDER = { first: "Cass", last: `Out ${run}`, email: `out-${run}@example
 
 const CAMPAIGN = { title: `Spring news ${run}`, subject: `Something new at ${STORE.name}`, body: `Our new mug has landed, and it is lovely (${run}).` };
 const SECOND = { title: `Second news ${run}`, subject: `More news from ${STORE.name}` };
+
+/** Read before anything is sent, so the sweep in afterAll never looks at the whole directory. */
+const startedAt = Date.now() - 1000;
+/** Every address this run mails: its own merchant and its own three customers, nobody else's. */
+const OURS = new Set([OWNER.email, SUBSCRIBER_A.email, SUBSCRIBER_B.email, OUTSIDER.email]);
 
 test.describe.configure({ mode: "serial" });
 
@@ -64,6 +70,8 @@ async function waitForMail(since: number, match: (m: Mail) => boolean, count: nu
 test.afterAll(() => {
   sql(`delete from organization where slug = '${STORE.handle}'`);
   sql(`delete from "user" where email = '${OWNER.email}'`);
+  // nothing else prunes .data/mail, and a campaign run is the heaviest writer in the suite
+  sweepDevMail(startedAt, (to) => to.some((address) => OURS.has(address)));
 });
 
 const toast = (page: Page, text: string | RegExp) => page.locator("[data-sonner-toast]").filter({ hasText: text }).first();

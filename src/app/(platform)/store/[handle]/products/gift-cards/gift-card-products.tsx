@@ -19,7 +19,9 @@ const MAX_DENOMINATIONS = 20;
 export function GiftCardProductsCard({ handle, currency, products, canWrite, showCreate }: { handle: string; currency: string; products: GiftCardProductRow[]; canWrite: boolean; showCreate: boolean }) {
   return (
     <Card title="Gift card products" actions={canWrite && showCreate ? <CreateGiftCardProductButton handle={handle} currency={currency} variant="outline" size="sm" /> : undefined}>
-      <p className="mb-3 text-[13px] text-[var(--p-text-subdued)]">Customers buy these in your online store. Each unit sold becomes a gift card that is emailed to the buyer once the order is paid.</p>
+      <p className="mb-3 text-[13px] text-[var(--p-text-subdued)]">
+        Customers buy these in your online store. Each unit sold becomes a gift card, emailed once the order is paid to the buyer — or to whoever they addressed it to.
+      </p>
       {products.length === 0 ? (
         <p className="rounded-lg border border-dashed border-[var(--p-border-strong)] px-4 py-6 text-center text-[13px] text-[var(--p-text-subdued)]">No gift card products yet</p>
       ) : (

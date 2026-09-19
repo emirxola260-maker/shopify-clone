@@ -3,6 +3,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { config as loadEnv } from "dotenv";
 import { expect, test, type Page } from "@playwright/test";
+import { sweepDevMail } from "../support/dev-mail";
 
 /**
  * Phase 3 "done when": a staff member invited with the "limited" role cannot open Settings.
@@ -29,6 +30,10 @@ const LATE_EMAIL = `limited-${run}-late@example.com`;
 const ROLE = "Catalog editor";
 const PRODUCT = `E2E Staff product ${run}`;
 const startedAt = new Date().toISOString();
+/** The same instant in milliseconds, for the mail sweep's cheap filename filter. */
+const mailSince = Date.parse(startedAt) - 1000;
+/** Both invitees this file writes to — the same family cleanup() claims in SQL. */
+const OURS = /^limited-[0-9a-z-]+@example\.com$/;
 
 function sql(query: string) {
   return execSync(`psql "${process.env.DATABASE_URL}" -At -F '|' -c "${query.replace(/"/g, '\\"')}"`, { encoding: "utf8" }).trim();
@@ -47,7 +52,11 @@ function cleanup() {
 }
 
 test.beforeAll(cleanup);
-test.afterAll(cleanup);
+test.afterAll(() => {
+  cleanup();
+  // nothing else prunes .data/mail, and the predicate names this file's own addresses and no others
+  sweepDevMail(mailSince, (to) => to.some((address) => OURS.test(address)));
+});
 
 async function login(page: Page) {
   await page.goto("/login");

@@ -28,7 +28,23 @@ export type RefundLineView = {
   restockableUnits: number;
   /** Why fewer units can be restocked than refunded (a return already handled them). */
   restockBlockedReason: string | null;
-  /** Where refunded units go back into stock by default (the line's fulfillment order location). */
+  /**
+   * Where this line's shipped units still are: one entry per parcel, oldest parcel first, carrying
+   * the units that parcel still owes back (what earlier refunds took is already gone from here).
+   * Empty for a line that has not shipped.
+   *
+   * Per parcel rather than per location, because the screen has to take from this list in the same
+   * order `createRefund` does to say where *this* refund's units are going — parcels from one shelf
+   * are collapsed with `shipmentLocations()` at the moment of printing, not before. More than one
+   * location in here means no single location is the right answer, which is what makes the screen
+   * stop pre-seeding one and the service split the restock per parcel.
+   */
+  shipments: { id: string; locationId: string; locationName: string; quantity: number }[];
+  /**
+   * Where refunded units go back into stock by default: the one location this line shipped from,
+   * else its fulfillment order's. Null-seeded on the form for a line with several shipments, whose
+   * units go back per parcel instead.
+   */
   locationId: string | null;
   locationName: string | null;
 };

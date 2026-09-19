@@ -3,6 +3,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { config as loadEnv } from "dotenv";
 import { expect, test, type Page } from "@playwright/test";
+import { sweepDevMail } from "../support/dev-mail";
 import { storefrontUrl } from "./urls";
 
 /**
@@ -22,6 +23,10 @@ const run = Date.now().toString(36);
 const NOTE = `E2E gift card ${run}`;
 const RECIPIENT = `gc-${run}@example.com`;
 const PRODUCT_TITLE = `E2E Gift card ${run}`;
+/** Read before anything is sent, so the sweep in afterAll never looks at the whole directory. */
+const startedAt = Date.now() - 1000;
+/** Both addresses a gift card goes to here — the issue and the resend — and the family afterAll claims. */
+const OURS = /^gc-(resend-)?[0-9a-z]+@example\.com$/;
 
 test.describe.configure({ mode: "serial" });
 
@@ -38,6 +43,8 @@ test.afterAll(() => {
     sql(`delete from "GiftCard" where id in (${list})`);
   }
   execSync(`pnpm exec tsx --conditions=react-server tests/support/cleanup-demo.ts '{"products":["e2e-gift-card-"]}'`, { stdio: "ignore" });
+  // nothing else prunes .data/mail, and the predicate names this file's own addresses and no others
+  sweepDevMail(startedAt, (to) => to.some((address) => OURS.test(address)));
 });
 
 async function login(page: Page) {

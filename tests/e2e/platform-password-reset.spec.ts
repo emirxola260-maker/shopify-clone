@@ -3,6 +3,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { config as loadEnv } from "dotenv";
 import { expect, test } from "@playwright/test";
+import { sweepDevMail } from "../support/dev-mail";
 
 /**
  * Platform password reset: "Forgot your password?" emails a one-hour link, the link sets a new
@@ -14,6 +15,14 @@ loadEnv({ path: [".env.local", ".env"], quiet: true });
 const MAIL_DIR = path.join(process.cwd(), ".data/mail");
 const run = Date.now().toString(36);
 const EMAIL = `reset-${run}@example.com`;
+/** Read before anything is sent, so the sweep in afterAll never looks at the whole directory. */
+const startedAt = Date.now() - 1000;
+/**
+ * The addresses this file asks for reset links for — the same family its SQL cleanup claims. The
+ * `nobody-` address it also types is deliberately left out: the test's whole point is that nothing
+ * is ever mailed to it, so there is nothing of ours there to delete.
+ */
+const OURS = /^reset-[0-9a-z]+@example\.com$/;
 
 function sql(query: string) {
   return execSync(`psql "${process.env.DATABASE_URL}" -At -F '|' -c "${query.replace(/"/g, '\\"')}"`, { encoding: "utf8" }).trim();
@@ -21,6 +30,8 @@ function sql(query: string) {
 
 test.afterAll(() => {
   sql(`delete from "user" where email like 'reset-%@example.com'`);
+  // nothing else prunes .data/mail, and the predicate names this file's own addresses and no others
+  sweepDevMail(startedAt, (to) => to.some((address) => OURS.test(address)));
 });
 
 type Mail = { to: string; subject: string; html: string; text?: string };

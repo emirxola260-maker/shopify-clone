@@ -3,6 +3,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { config as loadEnv } from "dotenv";
 import { expect, test, type Page } from "@playwright/test";
+import { sweepDevMail } from "../support/dev-mail";
 import { storefrontUrl } from "./urls";
 
 /**
@@ -21,6 +22,10 @@ const SETTINGS = "/store/demo/settings/customer-accounts";
 const STOREFRONT = storefrontUrl("demo");
 const MAIL_DIR = path.join(process.cwd(), ".data/mail");
 const EMAIL = `required-${Date.now().toString(36)}@example.com`;
+/** Read before anything is sent, so the sweep in afterAll never looks at the whole directory. */
+const startedAt = Date.now() - 1000;
+/** The login codes this file asks for, and nobody else's: the same family its SQL cleanup claims. */
+const OURS = /^required-[0-9a-z]+@example\.com$/;
 
 test.describe.configure({ mode: "serial" });
 
@@ -41,6 +46,8 @@ test.afterAll(() => {
   sql(`delete from "Customer" where email like 'required-%@example.com'`);
   sql(`delete from "user" where email like 'required-%@example.com'`);
   sql(`delete from verification where identifier like 'sign-in-otp-required-%@example.com'`);
+  // nothing else prunes .data/mail, and the predicate names this file's own addresses and no others
+  sweepDevMail(startedAt, (to) => to.some((address) => OURS.test(address)));
 });
 
 async function loginOwner(page: Page) {

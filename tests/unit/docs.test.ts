@@ -83,6 +83,67 @@ describe("Playwright specs the documents name", () => {
   });
 });
 
+/** Every TypeScript file under tests/e2e, as [path relative to the repo, text]. */
+function e2eFiles(): [name: string, text: string][] {
+  const dir = path.join(ROOT, "tests/e2e");
+  return readdirSync(dir)
+    .filter((entry) => entry.endsWith(".ts"))
+    .map((entry) => [`tests/e2e/${entry}`, readFileSync(path.join(dir, entry), "utf8")]);
+}
+
+/**
+ * The e2e suite's own hygiene, checked the same way as the documents: by reading the files.
+ *
+ * Both cases are about a run leaving the checkout worse than it found it. `.data/mail` is written by
+ * the file email transport and pruned by nothing, so a spec that mails in bulk and never sweeps grows
+ * it for ever — it stood at 6,049 files and 56 MB when these cases were written — and buries real
+ * development mail, because /dev/mail lists the hundred newest of however many there are. And a
+ * Playwright case that skips itself reports green, so a precondition asserted with `test.skip` is a
+ * test that quietly stops running the day the precondition stops holding.
+ */
+describe("the e2e suite", () => {
+  /**
+   * The literal path, which is how a spec names the directory in its own prose and in
+   * `path.join(process.cwd(), ".data/mail")`.
+   *
+   * Known blind spot, stated rather than discovered: three specs build the path as
+   * `path.join(process.cwd(), ".data", "mail")` and never write ".data/mail" in one piece —
+   * checkout-manual, customer-accounts and orders-drafts. They read the directory and do not sweep
+   * it, and they were outside this item's brief; widening the pattern to `/\.data["\s,]+mail/` is
+   * what to do the moment they get their `sweepDevMail` call.
+   */
+  const NAMES_MAIL_DIR = ".data/mail";
+
+  it("sweeps .data/mail in every spec that reads it", () => {
+    // the call, not the import: an orphaned `import { sweepDevMail }` left behind by a deleted
+    // afterAll would satisfy the bare name and go on reporting green. Same reason the skip case
+    // below matches `test.skip(` rather than `test.skip`.
+    const unswept = e2eFiles()
+      .filter(([, text]) => text.includes(NAMES_MAIL_DIR) && !text.includes("sweepDevMail("))
+      .map(([name]) => name);
+    expect(unswept, "these specs read .data/mail and never call sweepDevMail(startedAt, isOurs) in test.afterAll").toEqual([]);
+  });
+
+  /** The case above is worthless if no spec reads the directory any more; this is what proves it ran. */
+  it("finds the specs it is meant to be checking", () => {
+    const readers = e2eFiles().filter(([, text]) => text.includes(NAMES_MAIL_DIR));
+    expect(readers.length, "some e2e specs should be reading .data/mail").toBeGreaterThan(5);
+    expect(readers.map(([name]) => name)).toContain("tests/e2e/verify-email.spec.ts");
+  });
+
+  /**
+   * A skipped case is a green case. The one this closes read `test.skip(Boolean(before), …)` in
+   * settings-policies.spec.ts, where `before` is a policy row the spec could simply delete first:
+   * make the precondition rather than testing it, and the case runs on every run.
+   */
+  it("skips no case", () => {
+    const skipped = e2eFiles()
+      .filter(([, text]) => text.includes("test.skip("))
+      .map(([name]) => name);
+    expect(skipped, "a skipped Playwright case reports green: make the precondition true instead").toEqual([]);
+  });
+});
+
 describe("TRUSTED_PROXY_HEADERS", () => {
   /**
    * src/server/api/rate-limit.ts is the single reference to the name in src: trustsForwardingHeaders()

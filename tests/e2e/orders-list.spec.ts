@@ -3,6 +3,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { expect, test, type Page } from "@playwright/test";
 import { formatMoney } from "../../src/lib/money";
+import { sweepDevMail } from "../support/dev-mail";
 import { APP_URL, storefrontUrl } from "./urls";
 
 /**
@@ -23,6 +24,20 @@ type PlacedOrder = { orderId: string; name: string; statusPageToken: string; tot
 type AbandonedCart = { cartId: string; recoveryToken: string; email: string; productTitle: string; variantTitle: string; unitPrice: number; quantity: number; shipping: number; totalAmount: number; currency: string };
 type CartState = { status: string; recoveryEmailState: string; recoveryEmailSentAt: string | null; emailJobs: number };
 type MailFile = { to: string[]; subject: string; html: string };
+
+/** Read before the first order is placed, so the sweep below never looks at the whole directory. */
+const startedAt = Date.now() - 1000;
+/**
+ * The three address families this file invents, each with its own per-run suffix: the buyer of its
+ * two orders, the shopper who abandoned a checkout, and the `stale-` copy of that one. Nothing else
+ * prunes `.data/mail`, and the predicate is on the recipient rather than the timestamp because the
+ * dev server and the other Playwright worker write into the same directory in the same window.
+ */
+const OURS = /^(orders-list|abandoned|stale-abandoned)-[0-9a-z]+@example\.com$/;
+
+test.afterAll(() => {
+  sweepDevMail(startedAt, (to) => to.some((address) => OURS.test(address)));
+});
 
 /** Run a tsx helper script and parse the JSON line it prints last (pg warnings go to stderr). */
 function runScript<T>(script: string, arg: object): T {

@@ -153,9 +153,10 @@ export function assertReadyToPay(ctx: CheckoutContext, pricing: PricingResult) {
    * both payment routes share. It costs no query: the setting and the customer are already loaded.
    *
    * What it asserts is exactly "this cart is linked to a customer", which is not the same as "a
-   * session is live": nothing unlinks the cart when a buyer logs out (endCustomerSession ends the
-   * Better Auth session and leaves cart.customerId alone), so a buyer who signed in once can still
-   * POST this action afterwards. Closing that belongs to whoever owns customer-accounts/session.ts.
+   * session is live". What closes the gap between the two is at the other end: `endCustomerSession`
+   * (customer-accounts/session.ts) unlinks the cart when the logout button is what ended the
+   * session, so a surviving cart cookie no longer carries a customer this guard would accept. This
+   * assertion is still the narrower one, and deliberately: it is the belt, not the session check.
    */
   if (ctx.store.customerAccounts === "REQUIRED" && !ctx.cart.customer) throw new UserError("Log in to complete this order");
   if (!ctx.cart.email) throw new UserError("Enter your email");
@@ -301,6 +302,14 @@ export function buildSnapshot(ctx: CheckoutContext, pricing: PricingResult): Ord
       tracked: l.tracked,
       inventoryPolicy: l.inventoryPolicy,
       isGiftCard: l.isGiftCard,
+      /**
+       * `undefined` and not `[]` when the line carries none, which is nearly every line. This
+       * snapshot is hashed into the payment key, `canonicalJson` drops undefined keys (and keeps
+       * empty arrays), so a field that appeared on every line would change every hash — retiring
+       * every PaymentIntent frozen across the deploy that added it and telling those buyers, with
+       * nothing having changed, that their order did.
+       */
+      customAttributes: l.attributes.length ? l.attributes : undefined,
     })),
     applications,
     allocations,

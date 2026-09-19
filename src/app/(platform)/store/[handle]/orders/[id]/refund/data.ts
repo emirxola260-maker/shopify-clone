@@ -2,7 +2,7 @@ import "server-only";
 import { db } from "@/server/db";
 import type { OrderDetail } from "@/server/modules/orders/queries";
 import type { SuggestedRefund } from "@/lib/commerce/refunds";
-import { restockableFulfilledUnits, restockedByReturns } from "@/lib/commerce/returns";
+import { byShipmentAge, refundedFulfilledUnits, restockableFulfilledUnits, restockedByReturns, shipmentLocations, takeFromShipments, type LineShipment } from "@/lib/commerce/returns";
 import { returnStatesOf } from "@/server/modules/orders/returns";
 import { lineItemImages } from "../../_lib/line-images";
 import type { RefundGatewayView, RefundLineView, RefundPageData } from "./types";
@@ -68,6 +68,14 @@ export async function loadRefundPageData(storeId: string, order: Order, initialS
   ]);
   const returnStates = returnStatesOf(order.returns);
   const settling = returnId ? (order.returns.find((r) => r.id === returnId) ?? null) : null;
+  // the parcels each line left in, oldest first — the same list, in the same order, the refund
+  // service walks to decide where restocked units go back (orders/operations.ts)
+  const shipped = new Map<string, (LineShipment & { locationName: string })[]>();
+  for (const f of order.fulfillments.filter((f) => f.status === "SUCCESS").sort(byShipmentAge)) {
+    for (const fl of f.lineItems) {
+      shipped.set(fl.lineItemId, [...(shipped.get(fl.lineItemId) ?? []), { id: f.id, locationId: f.locationId, locationName: f.location.name, quantity: fl.quantity }]);
+    }
+  }
 
   const lines: RefundLineView[] = order.lineItems.map((li) => {
     const refundable = refundableQuantity(li);
@@ -77,6 +85,17 @@ export async function loadRefundPageData(storeId: string, order: Order, initialS
     const open = fos.filter((f) => f.status !== "CLOSED" && f.status !== "CANCELLED").reduce((sum, f) => sum + f.lineItems.filter((x) => x.lineItemId === li.id).reduce((s, x) => s + x.remainingQuantity, 0), 0);
     const engineLine = { lineItemId: li.id, quantity: li.quantity, fulfilledQuantity: li.fulfilledQuantity, refundedQuantity: li.refundedQuantity, openRemaining: open };
     const alreadyBack = restockedByReturns(li.id, returnStates);
+    // what each parcel still owes back: everything it carried that no refund has taken yet, kept
+    // parcel by parcel so the screen can take from it in the order createRefund takes from it
+    const parcels = shipped.get(li.id) ?? [];
+    const names = new Map(parcels.map((p) => [p.locationId, p.locationName]));
+    const shipments: RefundLineView["shipments"] = takeFromShipments(
+      parcels,
+      parcels.reduce((sum, p) => sum + p.quantity, 0),
+      refundedFulfilledUnits(engineLine),
+    ).map((s) => ({ ...s, locationName: names.get(s.locationId) ?? "" }));
+    // one shelf or several: what decides whether a single location can answer for this line
+    const shelves = shipmentLocations(shipments);
     // a refund that settles a return never restocks: the receipt already decided where those units went
     const onSettlingReturn = Boolean(settling?.lineItems.some((l) => l.lineItemId === li.id));
     return {
@@ -102,8 +121,12 @@ export async function loadRefundPageData(storeId: string, order: Order, initialS
         : alreadyBack > 0
           ? `${alreadyBack} came back on a return and ${alreadyBack === 1 ? "is" : "are"} already in stock`
           : null,
-      locationId: fo?.assignedLocation.id ?? locations[0]?.id ?? null,
-      locationName: fo?.assignedLocation.name ?? locations[0]?.name ?? null,
+      shipments,
+      // the one shelf these units came off, when there is one: the parcel's own location, not the
+      // fulfillment order's (a split line's first fulfillment order is not where every unit shipped
+      // from). With nothing shipped yet, the fulfillment order still answers for the unshipped units.
+      locationId: shelves.length === 1 ? shelves[0].locationId : (fo?.assignedLocation.id ?? locations[0]?.id ?? null),
+      locationName: shelves.length === 1 ? (names.get(shelves[0].locationId) ?? "") : (fo?.assignedLocation.name ?? locations[0]?.name ?? null),
     };
   });
 

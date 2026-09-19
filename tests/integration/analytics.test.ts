@@ -28,6 +28,7 @@ import { saveProduct } from "@/server/modules/products";
 import { ensureDefaultDeliveryProfile } from "@/server/modules/shipping";
 import { completeWithManualPayment, setContact, setShippingAddress } from "@/server/modules/checkout";
 import { createRefund, markAsPaid } from "@/server/modules/orders/operations";
+import { editOrder } from "@/server/modules/orders/edit";
 import { loadDashboard } from "@/server/modules/analytics/dashboard";
 import { customerCounts, orderSumsByBucket, productSales, refundSumsByBucket, salesByChannel, sessionCounts, totalOrderSums, totalRefundSums } from "@/server/modules/analytics/queries";
 import { orderSumsOf, refundSumsOf, returningCustomersOf, salesMetrics, type OrderRecord, type RefundRecord } from "@/lib/analytics/metrics";
@@ -270,6 +271,88 @@ describe("analytics", () => {
 
     // a preset range resolves against the store's zone without throwing
     expect(presetRange("last_30_days", TZ, now).granularity).toBe("day");
+  });
+
+  /**
+   * An order edit against the dashboard (docs/PLAN.md Appendix Q). Appendix Q reasons that an
+   * edit's two halves already land in the numbers — the added line carries `originalTotal` and a
+   * TaxLine hung off the order, the removed units go back through the refund engine — but reasoning
+   * is not coverage, and nothing on any screen goes red when the sums drift from the rows.
+   *
+   * So: the same three identities the first case asserts, re-run over an edited order, plus the
+   * arithmetic each half owes. The deltas are what stop the case passing vacuously if both sides of
+   * an identity drift together — a tax line the added item never got is invisible to the reference
+   * implementation *and* to the SQL, because both read TaxLine by its `orderId`.
+   */
+  it("counts both halves of an order edit, on the order's own day and the refund's", async () => {
+    const shirt = await makeVariant("Edited Shirt", 3000);
+    const badge = await makeVariant("Edit Badge", 800);
+    const order = await placeOrder(shirt.id, 2, "edit-buyer@example.com", day("2026-09-03"));
+    await markAsPaid(storeId(), order.id, null);
+
+    const { range } = resolveRange({ range: "custom", since: "2026-09-01", until: "2026-09-30" }, TZ, day("2026-09-30"));
+    const sumsOf = async () => {
+      const [records, refunds] = await Promise.all([orderRecords(), refundRecords()]);
+      return salesMetrics(orderSumsOf(records, range.start, range.end), refundSumsOf(refunds, range.start, range.end));
+    };
+    const before = await sumsOf();
+
+    // one item on, one unit of the shirt off — the edit screen's own shape, submission id and all
+    const [placedLine] = await db.lineItem.findMany({ where: { orderId: order.id } });
+    await editOrder(storeId(), order.id, { id: crypto.randomUUID(), additions: [{ variantId: badge.id, quantity: 1 }], removals: [{ lineItemId: placedLine.id, quantity: 1 }] }, null);
+    // refunds count on their own date, so the removal half is pinned into the range the way the
+    // first case pins its refund
+    await db.refund.updateMany({ where: { orderId: order.id }, data: { processedAt: day("2026-09-05") } });
+
+    const [orderRows, refundRows, records, refunds] = await Promise.all([orderSumsByBucket(storeId(), range), refundSumsByBucket(storeId(), range), orderRecords(), refundRecords()]);
+
+    // the SQL sums still equal the reference sums over the same rows, and the dashboard still equals both
+    expect(totalOrderSums(orderRows)).toEqual(orderSumsOf(records, range.start, range.end));
+    expect(totalRefundSums(refundRows)).toEqual(refundSumsOf(refunds, range.start, range.end));
+    const expected = salesMetrics(orderSumsOf(records, range.start, range.end), refundSumsOf(refunds, range.start, range.end));
+    expect((await loadDashboard(storeId(), range, null)).sales).toEqual(expected);
+
+    // …and each half moved the figure it owns, by exactly what its own row says
+    const added = await db.lineItem.findFirstOrThrow({ where: { orderId: order.id, orderEditId: { not: null } } });
+    expect(added.originalTotal).toBe(800);
+    expect(expected.grossSales).toBe(before.grossSales + added.originalTotal);
+
+    const refunded = await db.refundLineItem.findFirstOrThrow({ where: { refund: { orderId: order.id } } });
+    expect(refunded.subtotal).toBe(3000);
+    expect(expected.returns).toBe(before.returns + refunded.subtotal);
+    expect(expected.netSales).toBe(before.netSales + added.originalTotal - refunded.subtotal);
+
+    // the added line's tax reaches the numbers only through TaxLine.orderId, which both sides join on
+    const addedTax = await db.taxLine.findMany({ where: { orderId: order.id, lineItemId: added.id } });
+    expect(addedTax.map((t) => t.price)).toEqual([40]);
+    expect(refunded.totalTax).toBe(150);
+    expect(expected.taxes).toBe(before.taxes + 40 - 150);
+    // this store is tax-exclusive, so every tax it charges (and refunds) is added on top
+    expect(expected.totalSales).toBe(expected.netSales + expected.shipping + expected.taxes);
+
+    // the order still counts once, on the day it was placed, edit and all
+    expect(expected.orders).toBe(before.orders);
+    const dashboard = await loadDashboard(storeId(), range, null);
+    expect(dashboard.series.find((p) => p.key === "2026-09-03")!.orders).toBe(1);
+
+    // The reporting-period quirk itself, which every assertion above is blind to because they are
+    // all whole-range totals: September is wide enough to hold both halves, so a regression that
+    // bucketed refunds on the order's `processedAt` would leave all of them green. September is
+    // this case's alone (the others run in June, July and August), so each bucket is this order.
+    const bucket = (key: string) => [orderRows.find((r) => r.bucket === key), refundRows.find((r) => r.bucket === key)] as const;
+    const [placedDay, noRefundThatDay] = bucket("2026-09-03");
+    // the addition counts on the order's own day, with the rest of the order
+    expect(placedDay!.grossSales).toBe(before.grossSales + added.originalTotal);
+    expect(placedDay!.orders).toBe(1);
+    expect(noRefundThatDay).toBeUndefined();
+    const [noOrderThatDay, refundDay] = bucket("2026-09-05");
+    // the removal counts on the refund's, two days after the order it belongs to
+    expect(refundDay!.returns).toBe(refunded.subtotal);
+    expect(refundDay!.taxesRefunded).toBe(refunded.totalTax);
+    expect(noOrderThatDay).toBeUndefined();
+    // and the chart draws the same two days: the sale on one, the money going back on the other
+    expect(dashboard.series.find((p) => p.key === "2026-09-05")!.orders).toBe(0);
+    expect(dashboard.series.find((p) => p.key === "2026-09-05")!.totalSales).toBeLessThan(0);
   });
 });
 

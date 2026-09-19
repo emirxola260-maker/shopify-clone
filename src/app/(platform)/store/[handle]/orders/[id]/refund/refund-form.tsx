@@ -12,6 +12,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { formatMoney } from "@/lib/money";
 import { distributeRefundAcrossTransactions, type RefundValidationError, type SuggestedRefund } from "@/lib/commerce/refunds";
+import { shipmentLocations, takeFromShipments } from "@/lib/commerce/returns";
 import type { OrderFulfillmentStatus } from "@/lib/commerce/order-status";
 import { cn } from "@/lib/utils";
 import { FinancialStatusBadge, FulfillmentStatusBadge, ProgressBadge } from "../../_lib/status-badges";
@@ -45,11 +46,30 @@ function initialDraft(data: RefundPageData): Draft {
     // opened from a return: start on the units that arrived and have not been paid for yet
     quantities: Object.fromEntries((data.fromReturn?.lines ?? []).filter((l) => l.defaultQuantity > 0).map((l) => [l.lineItemId, l.defaultQuantity])),
     restock: Object.fromEntries(data.lines.map((l) => [l.id, l.canRestock])),
-    locations: Object.fromEntries(data.lines.filter((l) => l.locationId).map((l) => [l.id, l.locationId as string])),
+    // Only a line with one shipping location gets a location at all. Seeding one for a line that
+    // shipped from two would send it, and the service would take an explicit choice as the
+    // merchant's — putting both parcels' units on one shelf. Left out, they go back per parcel.
+    locations: Object.fromEntries(data.lines.filter((l) => shipmentLocations(l.shipments).length <= 1 && l.locationId).map((l) => [l.id, l.locationId as string])),
     shipping: null,
     reason: "",
     notify: Boolean(data.email),
   };
+}
+
+/**
+ * Where *this* refund's restocked units are going, for a line that shipped from several places:
+ * "Warehouse (2), Annex (1)".
+ *
+ * The draft's own shipped units — the ones above `unfulfilled`, which is exactly the `fromFulfilled`
+ * createRefund computes — taken from the parcels in the order createRefund takes them, then
+ * collapsed per shelf. Printing the parcels' whole contents instead would name locations and counts
+ * that this refund is not going to touch.
+ */
+function splitLabel(line: RefundLineView, quantity: number) {
+  const names = new Map(line.shipments.map((s) => [s.locationId, s.locationName]));
+  return shipmentLocations(takeFromShipments(line.shipments, Math.max(0, quantity - line.unfulfilled)))
+    .map((s) => `${names.get(s.locationId) ?? ""} (${s.quantity})`)
+    .join(", ");
 }
 
 /** "3", "", "-1", "2.5" → a non-negative whole number (the engine reports anything above the limit). */
@@ -310,7 +330,11 @@ export function RefundForm({ handle, data }: { handle: string; data: RefundPageD
                             <Label htmlFor={`restock-${line.id}`} className="text-[13px] font-normal">
                               Restock item
                             </Label>
-                            {restock && returning && data.locations.length > 1 ? (
+                            {restock && returning && shipmentLocations(line.shipments).length > 1 ? (
+                              // no dropdown for a line that shipped from several places: each
+                              // parcel's units go back to the shelf that parcel shipped from
+                              <span className="text-[var(--p-text-subdued)]">back to where each parcel shipped from: {splitLabel(line, quantity)}</span>
+                            ) : restock && returning && data.locations.length > 1 ? (
                               <select
                                 aria-label={`Restock location for ${line.name}`}
                                 className="h-7 rounded-md border border-[var(--p-border-strong)] bg-[var(--p-surface)] px-2 text-[13px]"

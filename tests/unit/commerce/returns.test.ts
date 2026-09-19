@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   IllegalReturnTransitionError,
+  byShipmentAge,
   nextReturnStatus,
   outstandingUnits,
   refundableUnits,
@@ -11,7 +12,10 @@ import {
   returnReasonLabel,
   returnStatusLabel,
   returnableQuantity,
+  shipmentLocations,
+  takeFromShipments,
   unitsHeldByReturn,
+  type LineShipment,
   type ReturnLineState,
   type ReturnState,
   type ReturnableLine,
@@ -153,6 +157,101 @@ describe("restockableFulfilledUnits", () => {
   it("is zero when a receipt covers every shipped unit", () => {
     const all = aReturn("OPEN", { quantity: 3, receivedQuantity: 3, restockedQuantity: 3 });
     expect(restockableFulfilledUnits(line(), [all])).toBe(0);
+  });
+});
+
+describe("takeFromShipments", () => {
+  /** 3 units of TEE shipped in two parcels: two out of the warehouse, then one out of the annex. */
+  const parcels: LineShipment[] = [
+    { id: "F1", locationId: "WAREHOUSE", quantity: 2 },
+    { id: "F2", locationId: "ANNEX", quantity: 1 },
+  ];
+
+  it("takes units from the oldest parcel first", () => {
+    expect(takeFromShipments(parcels, 1)).toEqual([{ id: "F1", locationId: "WAREHOUSE", quantity: 1 }]);
+    expect(takeFromShipments(parcels, 2)).toEqual([{ id: "F1", locationId: "WAREHOUSE", quantity: 2 }]);
+    expect(takeFromShipments(parcels, 3)).toEqual([
+      { id: "F1", locationId: "WAREHOUSE", quantity: 2 },
+      { id: "F2", locationId: "ANNEX", quantity: 1 },
+    ]);
+  });
+
+  it("passes over what an earlier refund already took, in that same order", () => {
+    // one unit refunded before: the warehouse still owes one of its two, the annex its own
+    expect(takeFromShipments(parcels, 2, 1)).toEqual([
+      { id: "F1", locationId: "WAREHOUSE", quantity: 1 },
+      { id: "F2", locationId: "ANNEX", quantity: 1 },
+    ]);
+    // both warehouse units already refunded: the unit left can only be the annex's
+    expect(takeFromShipments(parcels, 1, 2)).toEqual([{ id: "F2", locationId: "ANNEX", quantity: 1 }]);
+    // the two halves of a split refund add up to the whole, and neither claims the other's parcel
+    expect([...takeFromShipments(parcels, 2, 0), ...takeFromShipments(parcels, 1, 2)]).toEqual([
+      { id: "F1", locationId: "WAREHOUSE", quantity: 2 },
+      { id: "F2", locationId: "ANNEX", quantity: 1 },
+    ]);
+  });
+
+  it("never gives back more than the parcels carried", () => {
+    expect(takeFromShipments(parcels, 5)).toEqual([
+      { id: "F1", locationId: "WAREHOUSE", quantity: 2 },
+      { id: "F2", locationId: "ANNEX", quantity: 1 },
+    ]);
+    expect(takeFromShipments(parcels, 2, 3)).toEqual([]);
+    expect(takeFromShipments(parcels, 0)).toEqual([]);
+    expect(takeFromShipments([], 2)).toEqual([]);
+  });
+
+  it("keeps two parcels from the same location apart", () => {
+    // the caller sums by location itself; the walk answers per parcel, which is what it knows
+    const twice: LineShipment[] = [
+      { id: "F1", locationId: "WAREHOUSE", quantity: 1 },
+      { id: "F2", locationId: "WAREHOUSE", quantity: 1 },
+    ];
+    expect(takeFromShipments(twice, 2)).toEqual(twice);
+  });
+
+  /**
+   * What the refund screen prints under "back to where each parcel shipped from", and what
+   * createRefund writes movements for, are the same two calls in the same order. The screen's used
+   * to print `shipments` whole — the parcels' entire outstanding contents — which on any partial
+   * refund named a location that was going to get nothing.
+   */
+  it("says where one refund's units are going, not what the parcels still hold", () => {
+    const split: LineShipment[] = [
+      { id: "F1", locationId: "WAREHOUSE", quantity: 2 },
+      { id: "F2", locationId: "ANNEX", quantity: 2 },
+    ];
+    const going = (units: number) => shipmentLocations(takeFromShipments(split, units));
+    // two of four back: both are the warehouse parcel's, and the annex is not mentioned
+    expect(going(2)).toEqual([{ locationId: "WAREHOUSE", quantity: 2 }]);
+    expect(going(3)).toEqual([
+      { locationId: "WAREHOUSE", quantity: 2 },
+      { locationId: "ANNEX", quantity: 1 },
+    ]);
+    expect(going(0)).toEqual([]);
+  });
+
+  it("collapses parcels from one shelf into one place for the stock to go", () => {
+    const three: LineShipment[] = [
+      { id: "F1", locationId: "WAREHOUSE", quantity: 1 },
+      { id: "F2", locationId: "ANNEX", quantity: 3 },
+      { id: "F3", locationId: "WAREHOUSE", quantity: 2 },
+    ];
+    expect(shipmentLocations(three)).toEqual([
+      // first appearance first, so the oldest parcel's shelf is named first
+      { locationId: "WAREHOUSE", quantity: 3 },
+      { locationId: "ANNEX", quantity: 3 },
+    ]);
+    expect(shipmentLocations([])).toEqual([]);
+  });
+
+  it("orders parcels by when they shipped, tie-broken by id", () => {
+    const early = { id: "b", createdAt: new Date("2026-09-01T10:00:00Z") };
+    const late = { id: "a", createdAt: new Date("2026-09-02T10:00:00Z") };
+    expect([late, early].sort(byShipmentAge).map((f) => f.id)).toEqual(["b", "a"]);
+    // two shipments written in the same millisecond still have one order both callers agree on
+    const same = { id: "c", createdAt: new Date("2026-09-01T10:00:00Z") };
+    expect([same, early].sort(byShipmentAge).map((f) => f.id)).toEqual(["b", "c"]);
   });
 });
 

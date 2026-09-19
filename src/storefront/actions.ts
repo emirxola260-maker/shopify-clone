@@ -4,6 +4,7 @@ import { cookies } from "next/headers";
 import { refresh } from "next/cache";
 import * as z from "zod";
 import { addToCart, getCart, updateCartLine, updateCartNote, type CartView } from "@/server/modules/cart";
+import { giftCardRecipientAttributes, giftCardRecipientSchema } from "@/server/modules/cart/attributes";
 import { UserError } from "@/lib/action";
 
 const cookieName = (storeId: string) => `cart_${storeId}`;
@@ -33,9 +34,25 @@ async function run(storeId: string, fn: (cartId: string | null) => Promise<strin
   }
 }
 
-export async function addToCartAction(storeId: string, variantId: string, quantity: number) {
+/** Who a gift card is being bought for; the shape, the limits and the folding live with the keys. */
+export type GiftRecipientInput = z.input<typeof giftCardRecipientSchema>;
+
+/**
+ * Buyer-typed text, so a bad value is an answer on the page and not a crashed action: the caller
+ * runs this inside `run`, whose catch turns a UserError into `{ ok: false, error }`. Whether the
+ * *product* may take a recipient at all is the cart module's call — it is the one holding the
+ * product row, so the rule covers the Storefront HTTP API's cart routes too, not just this form.
+ */
+function giftAttributes(gift: GiftRecipientInput | null | undefined) {
+  if (!gift) return [];
+  const parsed = giftCardRecipientSchema.safeParse(gift);
+  if (!parsed.success) throw new UserError(parsed.error.issues[0]?.message ?? "Check the gift details");
+  return giftCardRecipientAttributes(parsed.data);
+}
+
+export async function addToCartAction(storeId: string, variantId: string, quantity: number, gift?: GiftRecipientInput | null) {
   idSchema.parse(variantId);
-  return run(storeId, (cartId) => addToCart(storeId, cartId, variantId, z.number().int().min(1).max(999).parse(quantity)));
+  return run(storeId, (cartId) => addToCart(storeId, cartId, variantId, z.number().int().min(1).max(999).parse(quantity), giftAttributes(gift)));
 }
 
 export async function updateCartLineAction(storeId: string, lineId: string, quantity: number) {

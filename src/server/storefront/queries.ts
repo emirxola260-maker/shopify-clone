@@ -123,6 +123,8 @@ export async function getProductByHandle(storeId: string, handle: string) {
     descriptionHtml: p.descriptionHtml,
     seoTitle: p.seoTitle,
     seoDescription: p.seoDescription,
+    /** the product page offers the recipient fields for these, and only these */
+    isGiftCard: p.isGiftCard,
     options: p.options.map((o) => ({ name: o.name, values: o.optionValues.map((v) => ({ name: v.name, swatchColor: v.swatchColor })) })),
     media: p.media.map((m) => ({ id: m.mediaFile.id, url: m.mediaFile.url, alt: m.alt ?? m.mediaFile.alt ?? p.title, mimeType: m.mediaFile.mimeType })),
     variants: p.variants.map((v) => {

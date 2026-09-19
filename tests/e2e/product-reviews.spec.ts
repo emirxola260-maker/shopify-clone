@@ -3,6 +3,7 @@ import { readFileSync, readdirSync } from "node:fs";
 import path from "node:path";
 import { config as loadEnv } from "dotenv";
 import { expect, test, type Page } from "@playwright/test";
+import { sweepDevMail } from "../support/dev-mail";
 import { storefrontUrl } from "./urls";
 
 /**
@@ -38,6 +39,11 @@ const HEADLINE = `Worth it ${run}`;
 const REPLY = `Thanks for writing, we're glad it landed well (${run}).`;
 const BOT_EMAIL = `bot-${run}@example.com`;
 
+/** Read before anything is sent, so the sweep in afterAll never looks at the whole directory. */
+const startedAt = Date.now() - 1000;
+/** Every address this run involves: its own merchant (who gets the staff notice), its reviewer and its bot. */
+const OURS = new Set([OWNER.email, REVIEWER.email, BOT_EMAIL]);
+
 test.describe.configure({ mode: "serial" });
 
 function sql(query: string) {
@@ -50,6 +56,8 @@ const reviewsBy = (email: string) => Number(sql(`select count(*) from "Review" r
 test.afterAll(() => {
   sql(`delete from organization where slug = '${STORE.handle}'`);
   sql(`delete from "user" where email = '${OWNER.email}'`);
+  // nothing else prunes .data/mail, and the predicate names this file's own addresses and no others
+  sweepDevMail(startedAt, (to) => to.some((address) => OURS.has(address)));
 });
 
 /** The Product JSON-LD of `url`, straight off the wire. */

@@ -26,7 +26,7 @@ import {
   type ManualFulfillmentHoldReason,
 } from "@/lib/commerce/order-status";
 import { distributeRefundAcrossTransactions, suggestRefund, type RefundRequest } from "@/lib/commerce/refunds";
-import { refundedFulfilledUnits, restockableFulfilledUnits, type ReturnState } from "@/lib/commerce/returns";
+import { byShipmentAge, refundedFulfilledUnits, restockableFulfilledUnits, shipmentLocations, takeFromShipments, type LineShipment, type ReturnState } from "@/lib/commerce/returns";
 import { DELIVERY_EVENT_NOTIFICATION, type DeliveryEventStatus } from "@/server/modules/notifications/catalog";
 import { enqueueEmailOnce } from "@/server/modules/notifications/enqueue";
 import { emitWebhook } from "@/server/modules/webhooks/emit";
@@ -608,15 +608,33 @@ async function loadRefundState(tx: Tx | typeof db, orderId: string) {
   return tx.order.findUniqueOrThrow({
     where: { id: orderId },
     include: {
-      lineItems: { include: { taxLines: true, discountAllocations: { include: { discountApplication: true } }, fulfillmentOrderLineItems: { include: { fulfillmentOrder: true } }, variant: { include: { inventoryItem: true } } } },
+      lineItems: {
+        include: {
+          taxLines: true,
+          discountAllocations: { include: { discountApplication: true } },
+          fulfillmentOrderLineItems: { include: { fulfillmentOrder: true } },
+          // the parcels a line already left in: where its shipped units go back when a refund
+          // restocks them (a line split over two locations ships from both)
+          fulfillmentLineItems: { include: { fulfillment: { select: { id: true, locationId: true, status: true, createdAt: true } } } },
+          variant: { include: { inventoryItem: true } },
+        },
+      },
       shippingLines: { include: { taxLines: true, refundShippingLines: true } },
       transactions: true,
     },
   });
 }
 
-/** The refund engine's view of an order. Exported so order editing prices removals identically. */
-export function toRefundState(order: Awaited<ReturnType<typeof loadRefundState>>) {
+type RefundStateOrder = Awaited<ReturnType<typeof loadRefundState>>;
+
+/**
+ * The refund engine's view of an order. Exported so order editing prices removals identically.
+ *
+ * The parameter is the loaded order without the joins this function does not read: order editing
+ * loads the same order with its own, smaller include (`orders/edit.ts`), and a join added here for
+ * the restock split must not force a second query on a caller that only prices removals.
+ */
+export function toRefundState(order: Omit<RefundStateOrder, "lineItems"> & { lineItems: Omit<RefundStateOrder["lineItems"][number], "fulfillmentLineItems">[] }) {
   return {
     lineItems: order.lineItems.map((l) => ({
       id: l.id,
@@ -786,6 +804,12 @@ export async function createRefund(storeId: string, orderId: string, raw: unknow
     });
     /** shipped units of a line that no refund has covered yet */
     const shippedLeft = (li: (typeof order.lineItems)[number]) => Math.max(0, li.fulfilledQuantity - refundedFulfilledUnits(returnableLine(li)));
+    /** the parcels a line left in, oldest first — a line split over two locations ships from both */
+    const shipmentsOf = (li: (typeof order.lineItems)[number]): LineShipment[] =>
+      li.fulfillmentLineItems
+        .filter((fl) => fl.fulfillment.status === "SUCCESS")
+        .sort((a, b) => byShipmentAge(a.fulfillment, b.fulfillment))
+        .map((fl) => ({ id: fl.fulfillment.id, locationId: fl.fulfillment.locationId, quantity: fl.quantity }));
 
     for (const line of suggested.lineItems) {
       const requested = input.lines.find((l) => l.lineItemId === line.lineItemId)!;
@@ -897,8 +921,34 @@ export async function createRefund(storeId: string, orderId: string, raw: unknow
         }
       }
       if (fromFulfilled > 0 && inventoryItemId && requested.restockType === "RETURN") {
-        const locationId = requested.locationId ?? li.fulfillmentOrderLineItems[0]?.fulfillmentOrder.assignedLocationId;
-        if (locationId) moves.push({ storeId, inventoryItemId, locationId, changes: { available: fromFulfilled }, reason: "REFUND_RESTOCK", referenceDocumentUri: `refund:${refundId}`, userId, groupId });
+        // Where shipped units go back. A location the merchant picked wins — they are holding the
+        // box, and the `restockAt` check at the top of this transaction already proved it is one of
+        // this store's. Otherwise each parcel's units go back to the shelf that parcel shipped
+        // from, oldest parcel first, passing over the shipped units earlier refunds already took:
+        // the same walk the order page's Fulfillments card strikes units off with, so the screen
+        // and the ledger name the same parcel. Before this, every unit of a split line landed at
+        // its first fulfillment order's location — stock on a shelf it never came back to, with
+        // nothing on any screen saying so.
+        const shipments = shipmentsOf(li);
+        const back = requested.locationId
+          ? [{ locationId: requested.locationId, quantity: fromFulfilled }]
+          : takeFromShipments(shipments, fromFulfilled, refundedFulfilledUnits(returnableLine(li))).map((s) => ({ locationId: s.locationId, quantity: s.quantity }));
+        // Belt and braces, and reachable by no caller today: a restock must never lose units. It
+        // would take a line whose SUCCESS parcels carry fewer units than `fulfilledQuantity` says
+        // shipped, and the two are written in one transaction at both ends (createFulfillment
+        // increments as it writes the parcel, cancelFulfillment decrements as it cancels one and
+        // refuses outright once refunded units are involved), while `fromFulfilled` is already
+        // capped at `restockableFulfilledUnits` above — which is never more than the parcels have
+        // left. Kept rather than asserted because the cost is one comparison and the alternative is
+        // stock silently vanishing; a reader should not go hunting for the case that reaches it.
+        const placed = back.reduce((sum, b) => sum + b.quantity, 0);
+        const fallback = shipments[0]?.locationId ?? li.fulfillmentOrderLineItems[0]?.fulfillmentOrder.assignedLocationId;
+        if (placed < fromFulfilled && fallback) back.push({ locationId: fallback, quantity: fromFulfilled - placed });
+        // one movement per location (two parcels from one shelf are one restock), sorted by
+        // location id: the same order lockStockRows holds this item's rows in
+        for (const { locationId, quantity } of shipmentLocations(back).sort((a, b) => (a.locationId < b.locationId ? -1 : a.locationId > b.locationId ? 1 : 0))) {
+          moves.push({ storeId, inventoryItemId, locationId, changes: { available: quantity }, reason: "REFUND_RESTOCK", referenceDocumentUri: `refund:${refundId}`, userId, groupId });
+        }
       }
     }
     // the stock, in the order the lock took the rows in
