@@ -49,7 +49,7 @@ export const staff = ac.newRole({
   analytics: ["read"],
   marketing: ["read", "write"],
 });
-// no marketing here on purpose: limited holds customers:["read"] and nothing else, and the rule is
+// no marketing here on purpose: limited can read customers and cannot write them, and the rule is
 // that marketing follows customers:write
 export const limited = ac.newRole({
   products: ["read"],
