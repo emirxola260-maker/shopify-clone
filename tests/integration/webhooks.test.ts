@@ -1,7 +1,7 @@
 import { createHmac, randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 /**
  * Outgoing webhooks against the real database, with a node http server on 127.0.0.1 standing in for
@@ -34,6 +34,7 @@ import {
   WEBHOOK_MAX_SUBSCRIPTIONS,
 } from "@/server/modules/webhooks";
 import { emitWebhook } from "@/server/modules/webhooks/emit";
+import { WEBHOOK_CACHE_EMPTY_TTL_MS, WEBHOOK_CACHE_TTL_MS } from "@/server/modules/webhooks/subscriptions-cache";
 import { deliverWebhook, WEBHOOK_DISABLE_AFTER } from "@/server/modules/webhooks/deliver";
 import { topicWire } from "@/server/modules/webhooks/topics";
 import { saveProduct } from "@/server/modules/products";
@@ -42,7 +43,7 @@ import { createCustomer, deleteCustomer, updateCustomer } from "@/server/modules
 import { deleteProducts, setProductsStatus } from "@/server/modules/products";
 import { moveInventory, setInventoryAvailable } from "@/server/modules/inventory";
 import { placeOrder, type PlaceOrderInput, type PlaceOrderLine } from "@/server/modules/orders/place";
-import { cancelFulfillment, cancelOrder, createFulfillment, createRefund, markAsPaid, updateOrderNote } from "@/server/modules/orders/operations";
+import { addFulfillmentEvent, cancelFulfillment, cancelOrder, createFulfillment, createRefund, markAsPaid, updateOrderNote, updateTracking } from "@/server/modules/orders/operations";
 import type { ProductInput, VariantInput } from "@/lib/schemas/product";
 import { createTestStore } from "../support/fixtures";
 import { NEVER_SENT } from "../support/webhook-secrets";
@@ -607,6 +608,133 @@ describe("order transitions", () => {
     await drain();
     await updateOrderNote(storeId(), placed.orderId, "Leave with the neighbour", null);
     expect(await wires()).toEqual(["orders/updated"]);
+  });
+});
+
+// ───────────── the shipment itself ─────────────
+
+describe("fulfillment topics", () => {
+  const FULFILLMENT_TOPICS = ["FULFILLMENTS_UPDATE", "FULFILLMENT_EVENTS_CREATE", "ORDERS_UPDATED"] as const;
+
+  /** A paid order with one shipment out the door, everything it emitted already drained. */
+  async function shipped(title: string) {
+    for (const [i, topic] of FULFILLMENT_TOPICS.entries()) await subscribe(topic, `/shipment-${i}`);
+    const v = await makeVariant(title, 20);
+    const placed = await place(orderInput({ lines: [line(v, 1)] }));
+    const order = await db.order.findUniqueOrThrow({ where: { id: placed.orderId }, include: { fulfillmentOrders: { include: { lineItems: true } } } });
+    const fo = order.fulfillmentOrders[0];
+    await createFulfillment(storeId(), placed.orderId, { fulfillmentOrderId: fo.id, lines: [{ fulfillmentOrderLineItemId: fo.lineItems[0].id, quantity: 1 }], notifyCustomer: false }, null);
+    const fulfillment = await db.fulfillment.findFirstOrThrow({ where: { orderId: placed.orderId } });
+    await drain();
+    return { orderId: placed.orderId, fulfillmentId: fulfillment.id };
+  }
+
+  it("fires fulfillments/update carrying the new tracking number, with orders/updated still beside it", async () => {
+    const { fulfillmentId } = await shipped("Tracked");
+
+    await updateTracking(storeId(), fulfillmentId, { company: "Royal Mail", number: "TRK-12345", url: null }, false, null);
+
+    const rows = await drain();
+    expect(rows.map((r) => r.topic).sort()).toEqual(["fulfillments/update", "orders/updated"]);
+    const data = rows.find((r) => r.topic === "fulfillments/update")!.payload.data as Record<string, unknown>;
+    expect(data.id).toBe(fulfillmentId);
+    // the rows were rewritten before the payload was built, so it is the number just typed
+    expect((data.trackingInfo as { number: string | null }[]).map((t) => t.number)).toEqual(["TRK-12345"]);
+  });
+
+  it("fires fulfillment_events/create for a recorded delivery status, and again when the same status repeats", async () => {
+    const { fulfillmentId } = await shipped("In transit");
+
+    await addFulfillmentEvent(storeId(), fulfillmentId, "IN_TRANSIT", false, null);
+    const rows = await drain();
+    expect(rows.filter((r) => r.topic === "fulfillment_events/create")).toHaveLength(1);
+    expect(rows.filter((r) => r.topic === "orders/updated")).toHaveLength(1);
+    const data = rows.find((r) => r.topic === "fulfillment_events/create")!.payload.data as Record<string, unknown>;
+    expect(data.status).toBe("IN_TRANSIT");
+    expect(data.fulfillmentId).toBe(fulfillmentId);
+    // emitted after the status claim, so the shipment reads the same way the event does
+    expect(data.fulfillmentDisplayStatus).toBe("IN_TRANSIT");
+
+    // a parcel back at the depot is "in transit" twice: the row claims nothing the second time, and
+    // the event is still news
+    await addFulfillmentEvent(storeId(), fulfillmentId, "IN_TRANSIT", false, null);
+    expect((await drain()).filter((r) => r.topic === "fulfillment_events/create")).toHaveLength(1);
+  });
+
+  it("fires one fulfillments/update reading CANCELLED when a shipment is undone", async () => {
+    const { fulfillmentId } = await shipped("Undone shipment");
+
+    await cancelFulfillment(storeId(), fulfillmentId, null);
+
+    const rows = await drain();
+    const cancelled = rows.filter((r) => r.topic === "fulfillments/update");
+    expect(cancelled).toHaveLength(1);
+    const data = cancelled[0].payload.data as Record<string, unknown>;
+    // the emit sits after the status write, or the receiver hears "cancelled" over a payload that
+    // still reads SUCCESS
+    expect(data.status).toBe("CANCELLED");
+    expect(data.displayStatus).toBe("CANCELED");
+    expect(rows.filter((r) => r.topic === "orders/updated")).toHaveLength(1);
+  });
+
+  it("holds the deny-list over both new payloads", async () => {
+    const { fulfillmentId } = await shipped("Denied shipment");
+    await updateTracking(storeId(), fulfillmentId, { company: "Royal Mail", number: "TRK-99999", url: null }, false, null);
+    await addFulfillmentEvent(storeId(), fulfillmentId, "OUT_FOR_DELIVERY", false, null);
+    await cancelFulfillment(storeId(), fulfillmentId, null);
+
+    const rows = await drain();
+    expect(new Set(rows.map((r) => r.topic))).toEqual(new Set(["fulfillments/update", "fulfillment_events/create", "orders/updated"]));
+    for (const row of rows) {
+      const json = JSON.stringify(row.payload);
+      for (const secret of NEVER_SENT) expect(json, `the ${row.topic} payload mentions ${secret}`).not.toContain(secret);
+    }
+  });
+});
+
+// ───────────── the subscriptions cache ─────────────
+
+describe("the subscriptions cache", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  /** A subscription written the way another serverless instance would: bustWebhookCache never runs. */
+  const elsewhere = (topic: "ORDERS_CREATE" | "PRODUCTS_CREATE", path: string) =>
+    db.webhookSubscription.create({ data: { storeId: storeId(), topic, uri: endpointUrl(path), sharedSecret: "v1.x.y.z", secretLast4: "0000" } });
+
+  it("picks up a brand-new endpoint a few seconds after another instance wrote it", async () => {
+    // the window is the whole point of the empty case, so it is pinned rather than only used below:
+    // seconds, and a fraction of the full one
+    expect(WEBHOOK_CACHE_EMPTY_TTL_MS).toBeLessThanOrEqual(10_000);
+    expect(WEBHOOK_CACHE_EMPTY_TTL_MS).toBeLessThan(WEBHOOK_CACHE_TTL_MS / 2);
+
+    // nobody is subscribed, so the emit is free — and that empty answer is what gets cached
+    expect(await emitWebhook(db, storeId(), "ORDERS_CREATE", () => ({ id: "before" }))).toBe(0);
+
+    await elsewhere("ORDERS_CREATE", "/from-elsewhere");
+    expect(await emitWebhook(db, storeId(), "ORDERS_CREATE", () => ({ id: "still cached" }))).toBe(0);
+
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(Date.now() + WEBHOOK_CACHE_EMPTY_TTL_MS + 1_000);
+    expect(await emitWebhook(db, storeId(), "ORDERS_CREATE", () => ({ id: "after the empty window" }))).toBe(1);
+    expect(await db.webhookDelivery.count({ where: { storeId: storeId() } })).toBe(1);
+  });
+
+  it("keeps the full window for a store that already listens to something", async () => {
+    await subscribe("ORDERS_CREATE", "/already-listening");
+    expect(await emitWebhook(db, storeId(), "ORDERS_CREATE", () => ({ id: "warms a non-empty entry" }))).toBe(1);
+    await db.webhookDelivery.deleteMany({ where: { storeId: storeId() } });
+
+    await elsewhere("PRODUCTS_CREATE", "/second-endpoint");
+
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(Date.now() + WEBHOOK_CACHE_EMPTY_TTL_MS + 1_000);
+    // past the empty window and well short of 30 s: this entry was not reloaded, which is the point
+    expect(await emitWebhook(db, storeId(), "PRODUCTS_CREATE", () => ({ id: "too early" }))).toBe(0);
+
+    vi.setSystemTime(Date.now() + WEBHOOK_CACHE_TTL_MS);
+    expect(await emitWebhook(db, storeId(), "PRODUCTS_CREATE", () => ({ id: "after the full window" }))).toBe(1);
   });
 });
 

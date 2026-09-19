@@ -11,13 +11,27 @@ import type { WebhookShop } from "./topics";
  * "does this store listen to this topic?" from memory, and only a hit goes on to query the
  * subscriptions and build a payload.
  *
- * Staleness, stated out loud: the entry lives 30 seconds. In this process a subscription write
- * drops it immediately, but on a second serverless instance a brand-new endpoint can miss up to
- * 30 s of events and a just-deleted one can still receive for up to 30 s. "Send test" bypasses the
- * cache entirely, so a merchant can always prove an endpoint works straight away.
+ * Staleness, stated out loud, and it is two windows rather than one. A store that listens to
+ * something holds its entry for 30 seconds; a store that listens to nothing holds it for 5. In this
+ * process a subscription write drops the entry immediately, but on a second serverless instance a
+ * brand-new endpoint misses at most 5 s of events, while a just-deleted one can still receive for up
+ * to 30 s. "Send test" bypasses the cache entirely, so a merchant can always prove an endpoint works
+ * straight away.
+ *
+ * Why the short window is affordable exactly where the cache matters most: load() is bounded by
+ * time, not by traffic. It runs once per store per process per TTL however busy the writes are —
+ * moveInventory fires emitWebhook once per stock line of every order and every one of those is a
+ * map lookup — so a 5 s empty window costs at most about 12 reloads a minute per store per instance.
+ * A reload is four small reads (the subscriptions, the organization, the store and its primary
+ * domain) issued together, and on the order paths a miss lands inside the caller's transaction, one
+ * of which is holding a row lock — that is the real cost, and at twelve a minute it is still small.
+ * The 30 s window is kept for the non-empty case because that path already pays for the subscription
+ * read and the payload build, and shortening it buys nothing.
  */
 
 const TTL_MS = 30_000;
+/** A store nobody has subscribed for yet: worth re-asking sooner, so a new endpoint starts quickly. */
+const EMPTY_TTL_MS = 5_000;
 
 type Entry = { topics: Set<WebhookTopic>; shop: WebhookShop; expiresAt: number };
 
@@ -42,11 +56,12 @@ async function load(client: Client, storeId: string): Promise<Entry> {
     client.store.findUnique({ where: { id: storeId }, select: { name: true } }),
     client.domain.findFirst({ where: { storeId, isPrimary: true, verificationStatus: "VERIFIED" }, select: { host: true } }),
   ]);
+  const topics = new Set(subscribed.map((row) => row.topic));
   return {
-    topics: new Set(subscribed.map((row) => row.topic)),
+    topics,
     // a store IS an organization (same id), so the slug is the handle merchants type
     shop: { id: storeId, handle: organization?.slug ?? storeId, name: store?.name ?? "", domain: domain?.host ?? null },
-    expiresAt: Date.now() + TTL_MS,
+    expiresAt: Date.now() + (topics.size > 0 ? TTL_MS : EMPTY_TTL_MS),
   };
 }
 
@@ -58,6 +73,9 @@ export async function webhookContext(client: Client, storeId: string): Promise<E
   cache.set(storeId, entry);
   return entry;
 }
+
+/** Both windows, so a test can name them rather than hard-code 30_000 beside the module that owns it. */
+export { TTL_MS as WEBHOOK_CACHE_TTL_MS, EMPTY_TTL_MS as WEBHOOK_CACHE_EMPTY_TTL_MS };
 
 /** The store stub an envelope carries, without the topic set (used by "Send test"). */
 export async function webhookShop(storeId: string): Promise<WebhookShop> {

@@ -29,11 +29,13 @@ export default suspended(async function ManageBlogsPage({ params, searchParams }
   );
   const base = `/store/${handle}/online-store/blogs`;
 
+  // the subtitle no longer promises a comment setting: one element below it, the table says comments
+  // aren't available yet, and a screen that says both things says nothing
   return (
     <AdminPage
       title="Blogs"
       backHref={base}
-      subtitle="Every post belongs to a blog. Each blog gets its own address and comment setting."
+      subtitle="Every post belongs to a blog, and each blog gets its own address."
       actions={
         <Button asChild variant="outline">
           <Link href={base}>All posts</Link>

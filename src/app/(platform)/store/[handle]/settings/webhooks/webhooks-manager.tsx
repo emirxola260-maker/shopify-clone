@@ -104,7 +104,7 @@ export function WebhooksManager({
   return (
     <AdminPage title="Webhooks" subtitle="Send events to your own server when something happens in this store." actions={canWrite && endpoints.length > 0 ? addButton : undefined}>
       <div className="space-y-4">
-        {secret && <SecretPanel secret={secret} onDone={() => setSecret(null)} />}
+        {secret && <SecretPanel secret={secret} onDone={() => setSecret(null)} isNew />}
 
         {endpoints.length === 0 ? (
           <Card padded={false}>
@@ -291,14 +291,25 @@ export function WebhooksManager({
   );
 }
 
-/** Shown once after a create or a rotate. The wording is careful not to promise more than it can. */
-export function SecretPanel({ secret, onDone }: { secret: string; onDone: () => void }) {
+/**
+ * Shown once after a create or a rotate. The wording is careful not to promise more than it can.
+ *
+ * `isNew` is what tells the two apart: only a brand-new endpoint waits for the subscriptions cache,
+ * so only a create says so. On a rotate the endpoint may be months old and is already receiving —
+ * what matters there is that the old secret has stopped verifying.
+ */
+export function SecretPanel({ secret, onDone, isNew = false }: { secret: string; onDone: () => void; isNew?: boolean }) {
   return (
     <Card title="Signing secret">
       <div className="space-y-2">
         <p className="text-[13px] text-[var(--p-text-subdued)]">
           Copy this into your server. It&apos;s shown here now and then only as its last four characters — rotate it if you lose it.
         </p>
+        {isNew && (
+          <p className="text-[13px] text-[var(--p-text-subdued)]">
+            Real events can take a few seconds to start reaching a brand-new endpoint. Send test doesn&apos;t wait for that, so use it to check your server now.
+          </p>
+        )}
         <div className="flex flex-wrap items-center gap-2">
           <code data-testid="webhook-secret" className="min-w-0 flex-1 truncate rounded-md border border-[var(--p-border)] bg-[var(--p-surface-secondary)] px-2 py-1.5 font-mono text-xs break-all">
             {secret}

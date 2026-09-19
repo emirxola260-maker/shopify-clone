@@ -6,8 +6,9 @@ import type { MarketStatus, Prisma } from "@/generated/prisma/client";
 import { db } from "@/server/db";
 import { invalidate, tags } from "@/server/cache";
 import { UserError } from "@/lib/action";
-import { countryName } from "@/lib/countries";
+import { COUNTRIES, countryName } from "@/lib/countries";
 import { marketPricing, pickCountry, pickMarket, type MarketPricing, type RoutableMarket } from "@/lib/commerce/markets";
+import { shippingCountryCodes, shipsEverywhere } from "@/lib/commerce/shipping";
 import { marketInputSchema, type MarketInput } from "@/lib/schemas/market";
 import { actorEventColumns, actorLabel, type ActorInput } from "@/server/modules/staff/actor";
 
@@ -106,6 +107,35 @@ export async function listMarkets(storeId: string) {
 }
 
 export type MarketRow = Awaited<ReturnType<typeof listMarkets>>[number];
+
+/**
+ * The countries this store ships to, or **null meaning everywhere** — which is not the same as the
+ * empty set, and is why this returns a union rather than a list. Settings › Markets asks before it
+ * warns that a market names a country a buyer could never check out from.
+ *
+ * The rule itself is the checkout's, imported from src/lib/commerce/shipping.ts and not restated
+ * here: no zone country rows at all, or any rest-of-world row, means every country ships. Two copies
+ * of that would be two answers to one question — the admin's warning and the refusal at the address
+ * step have to agree.
+ *
+ * Every zone of every profile and location group is read flat, deliberately: a country covered by
+ * *any* zone is a country the store ships to, whichever profile prices it.
+ *
+ * A union that names no country anybody could pick is *everywhere* too, and that is checkout's third
+ * branch rather than a nicety of this one: `shippingCountries` filters the real country list by the
+ * union and falls back to every country when nothing is left, because an address form with no
+ * countries on it cannot be completed. Zone rows carrying neither a code nor the rest-of-world
+ * marker, or codes no country list knows, are both states the schema permits — and in either the
+ * store still ships everywhere, so warning that every country of every market is unreachable would
+ * be exactly the drift this read exists to prevent.
+ */
+export async function shippingCountryCodesForStore(storeId: string): Promise<Set<string> | null> {
+  const rows = await db.deliveryZoneCountry.findMany({ where: { storeId }, select: { countryCode: true, restOfWorld: true } });
+  if (shipsEverywhere(rows)) return null;
+  const codes = shippingCountryCodes(rows);
+  const known = COUNTRIES.filter((c) => codes.has(c.code)).map((c) => c.code);
+  return known.length ? new Set(known) : null;
+}
 
 /** How a country is priced, with the base market for a store that has no rows yet. */
 export async function marketForCountry(client: Client, store: MarketStore, countryCode: string | null): Promise<MarketPricing> {

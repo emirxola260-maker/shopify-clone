@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { articleInputSchema, blogInputSchema, pageInputSchema, redirectInputSchema } from "@/lib/schemas/content";
+import { BLOG_COMMENT_POLICIES, articleInputSchema, blogInputSchema, pageInputSchema, redirectInputSchema } from "@/lib/schemas/content";
 
 /** What the online-store content forms accept, and what they turn it into. */
 
@@ -36,6 +36,19 @@ describe("blog input", () => {
   });
   it("only takes the three comment policies", () => {
     expect(blogInputSchema.safeParse({ title: "News", handle: "", commentPolicy: "SOMETIMES" }).success).toBe(false);
+  });
+
+  /**
+   * The form offers one policy and the schema takes three, on purpose: nothing on the storefront ever
+   * shows a comment, so the admin may not offer "approved first" or "appear right away" — while a blog
+   * whose row already holds one of them must still save without losing it.
+   */
+  it("offers comments off and nothing else, because no comment is ever shown", () => {
+    expect(BLOG_COMMENT_POLICIES.map((c) => c.value)).toEqual(["CLOSED"]);
+  });
+  it("still parses a policy the form no longer offers, so a row written before round-trips", () => {
+    const parsed = blogInputSchema.safeParse({ title: "News", handle: "", commentPolicy: "MODERATED" });
+    expect(parsed.success && parsed.data.commentPolicy).toBe("MODERATED");
   });
 });
 

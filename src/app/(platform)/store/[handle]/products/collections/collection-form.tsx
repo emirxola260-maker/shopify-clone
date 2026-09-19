@@ -52,6 +52,8 @@ export function CollectionForm(props: {
   const [baseline, setBaseline] = useState(() => JSON.stringify(toUi(props.initial)));
   const [imageUrl, setImageUrl] = useState(props.initialImageUrl);
   const [products, setProducts] = useState<ProductLite[]>(props.initialProducts);
+  // the page loads a window of a long collection; what it did not load is kept on save, and said so
+  const unlisted = Math.max(0, props.productsCount - props.initialProducts.length);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [errors, setErrors] = useState<Record<string, string[]>>({});
@@ -203,6 +205,12 @@ export function CollectionForm(props: {
                   <Button type="button" variant="outline" size="sm" className="mb-3" onClick={() => setPickerOpen(true)}>
                     <Search className="size-4" /> Browse products
                   </Button>
+                )}
+                {unlisted > 0 && (
+                  <p className="mb-3 text-[13px] text-[var(--p-text-subdued)]">
+                    Showing the first {props.initialProducts.length} of {props.productsCount} products.
+                    {form.type === "CUSTOM" && ` The other ${unlisted} stay in this collection, after these, when you save.`}
+                  </p>
                 )}
                 {products.length === 0 ? (
                   <p className="py-6 text-center text-[13px] text-[var(--p-text-subdued)]">{form.type === "SMART" ? "No products match these conditions yet." : "There are no products in this collection."}</p>

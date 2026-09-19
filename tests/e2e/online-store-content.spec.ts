@@ -99,15 +99,21 @@ test("blogs: create a blog, publish a post, read the blog and the post on the st
   // ── the blog the post lives in ──
   await page.getByRole("link", { name: "Manage blogs" }).click();
   await expect(page.getByRole("heading", { name: "Blogs", level: 1 })).toBeVisible();
+  // and the screen does not promise a comment setting one element above the table that says
+  // comments aren't available
+  await expect(page.getByText("comment setting")).toHaveCount(0);
   await page.getByRole("button", { name: "Create blog" }).first().click();
   const dialog = page.getByRole("dialog");
   await dialog.getByRole("textbox", { name: "Title", exact: true }).fill(`E2E news ${run}`);
   await dialog.getByRole("textbox", { name: "URL handle" }).fill(BLOG_HANDLE);
-  await dialog.getByLabel("Comments").selectOption("MODERATED");
+  // comments are not built, so "off" is the only setting the form offers and the only one it writes
+  await expect(dialog.getByLabel("Comments")).toHaveValue("CLOSED");
+  await expect(dialog.getByLabel("Comments").getByRole("option")).toHaveCount(1);
   await dialog.getByRole("button", { name: "Save" }).click();
   await expect(page.getByText(`Blog “E2E news ${run}” created`)).toBeVisible();
   await expect(page.getByRole("table", { name: "Blogs" }).getByText(`E2E news ${run}`)).toBeVisible();
-  await expect(page.getByRole("table", { name: "Blogs" }).getByRole("row", { name: new RegExp(`E2E news ${run}`) }).getByText("Comments are approved first")).toBeVisible();
+  await expect(page.getByRole("table", { name: "Blogs" }).getByRole("row", { name: new RegExp(`E2E news ${run}`) }).getByText("Comments are off")).toBeVisible();
+  await expect(page.getByText("Comments aren’t available yet", { exact: false })).toBeVisible();
 
   // ── a post in it ──
   await page.getByRole("link", { name: "All posts" }).click();

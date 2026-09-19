@@ -242,6 +242,35 @@ export async function fulfillmentPayload(client: Client, storeId: string, fulfil
 }
 
 /**
+ * One recorded delivery status: in transit, out for delivery, delivered, picked up.
+ *
+ * The event row is the news; the fulfillment's own `displayStatus` is what the shipment now reads,
+ * and the two can differ by design — marking a parcel "in transit" a second time writes a second
+ * event while the display status was already IN_TRANSIT. Nothing about the buyer travels here: the
+ * order this belongs to arrives as its own orders/updated, and `fulfillmentPayload` carries the
+ * shipment itself.
+ */
+export async function fulfillmentEventPayload(client: Client, storeId: string, eventId: string) {
+  const event = await client.fulfillmentEvent.findFirstOrThrow({
+    where: { id: eventId, storeId },
+    include: { fulfillment: { select: { id: true, name: true, displayStatus: true, order: { select: { id: true, name: true } } } } },
+  });
+  return {
+    id: event.id,
+    fulfillmentId: event.fulfillmentId,
+    fulfillmentName: event.fulfillment.name,
+    fulfillmentDisplayStatus: event.fulfillment.displayStatus,
+    orderId: event.fulfillment.order.id,
+    orderName: event.fulfillment.order.name,
+    status: event.status,
+    happenedAt: iso(event.happenedAt),
+    message: event.message,
+    city: event.city,
+    country: event.country,
+  };
+}
+
+/**
  * A customer return and what has happened to its units so far. Quantities, not money: the refund
  * that settles a return arrives as its own refunds/create, and `refundIds` ties the two together.
  */
@@ -517,6 +546,8 @@ export const TOPIC_PAYLOAD_BUILDERS = {
   ORDERS_PARTIALLY_FULFILLED: orderPayload,
   REFUNDS_CREATE: refundPayload,
   FULFILLMENTS_CREATE: fulfillmentPayload,
+  FULFILLMENTS_UPDATE: fulfillmentPayload,
+  FULFILLMENT_EVENTS_CREATE: fulfillmentEventPayload,
   RETURNS_CREATE: returnPayload,
   RETURNS_UPDATE: returnPayload,
   ORDER_EDITS_CREATE: orderEditPayload,

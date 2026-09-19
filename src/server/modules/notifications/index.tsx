@@ -31,7 +31,16 @@ import {
   StaffNewReviewEmail,
   StaffPaymentFailedEmail,
 } from "@/emails/templates";
-import { TEST_SENDS_PER_MINUTE, TEST_SUBJECT_PREFIX, notificationInfo, type DeliveryUpdateKind, type SendableKind } from "./catalog";
+import { consume } from "@/server/api/rate-limit";
+import {
+  STAFF_REVIEW_EMAILS_PER_WINDOW,
+  STAFF_REVIEW_WINDOW_MS,
+  TEST_SENDS_PER_MINUTE,
+  TEST_SUBJECT_PREFIX,
+  notificationInfo,
+  type DeliveryUpdateKind,
+  type SendableKind,
+} from "./catalog";
 import { cleanIntro, cleanSubject, interpolate, type PlaceholderValues } from "./placeholders";
 import { suppressedAmong, suppressionReasonText, suppressionStopsSend } from "./suppression";
 import { defaultSubject, notificationOverrides, type NotificationOverrides } from "./templates";
@@ -85,6 +94,16 @@ type Prepared = {
   refs: { orderId?: string | null; customerId?: string | null; cartId?: string | null };
   /** set when there is nothing to send, with the reason shown in the delivery log */
   skip?: string | null;
+  /**
+   * A window this kind spends when it actually goes out, and the reason a held one gives.
+   *
+   * Carried rather than taken in `prepare()` because when a slot is spent decides what it means:
+   * taken while the email is being built, a notification the store has switched off, addressed to
+   * nobody, or suppressed would spend one and its delivery row would read "held by the throttle"
+   * when the store's own setting is what stopped it. `dispatch` takes it last of all the reasons,
+   * once it knows the email would otherwise go — and never twice for one job run.
+   */
+  throttle?: { key: string; limit: number; windowMs: number; reason: string };
   /** values that must never be stored in the delivery log (a login code in its subject) */
   secrets?: string[];
   /** bookkeeping committed together with the SENT row (cart recovery state, draft status…) */
@@ -107,6 +126,31 @@ export const REASON_NO_RECIPIENT = "No email address to send to";
  * goes to the store, and the store is still entitled to know what it sold.
  */
 export const REASON_CUSTOMER_REDACTED = "The customer's personal data was redacted";
+/**
+ * A new-review email this hour already told the staff there are reviews waiting.
+ *
+ * Reviews are the one thing a store's own customers can queue email with: the storefront form lets
+ * through up to REVIEWS_PER_STORE_PER_MINUTE (src/lib/commerce/reviews.ts) submissions a minute and
+ * each arms its own STAFF_NEW_REVIEW job, so a burst is a burst of mail. The window is spent at
+ * delivery rather than at the enqueue, because `submitReview` arms the job inside the review's own
+ * transaction — a rolled-back review must arm nothing, and a conditional enqueue would trade that
+ * property for a saved row. What the held email costs is therefore one SUPPRESSED row instead of
+ * silence, and the next email that goes says how many reviews are waiting.
+ *
+ * Spent last of all the reasons and once per job run (`throttled` below): an email nothing else
+ * stopped, so a store that has switched this notification off is told that rather than this, and a
+ * retry after a transport failure still sends instead of answering "one already went".
+ */
+export const REASON_REVIEW_THROTTLED = "Another new-review email was sent within the hour; the review is waiting in your moderation queue and the next email will count it";
+
+/**
+ * The limiter window a store's new-review emails share.
+ *
+ * `review-digest:` is what the key has always been called in the plan; it is a throttle rather than
+ * a digest (nothing is held back and re-sent), and the name is kept so the rows in `ApiRateWindow`
+ * stay greppable against it.
+ */
+export const reviewThrottleKey = (storeId: string) => `review-digest:${storeId}`;
 
 /** The skip reason for an email to a customer who has been erased, or null. */
 const redactedSkip = (customer: { emailMarketingState: string } | null | undefined) =>
@@ -409,12 +453,19 @@ async function prepare(payload: EmailJobPayload): Promise<Prepared | null> {
       // the same recipients STAFF_NEW_ORDER uses, and the same fallback: whoever the store lists for
       // staff notifications, else the store's own address
       const { staffNotificationEmails } = readCheckoutSettings(ctx.store.checkoutSettings);
+      // everything still waiting for a decision, this review included — the sentence that makes one
+      // email enough for a burst, and the reason the held ones are not lost
+      const pending = await db.review.count({ where: { storeId: review.storeId, status: "PENDING" } });
       return {
         kind: payload.kind,
         store: storeRow(ctx.store),
         to: staffNotificationEmails.length ? staffNotificationEmails : [ctx.store.email],
-        vars: { shop_name: ctx.store.name, product_title: review.product.title, review_rating: String(review.rating) },
+        vars: { shop_name: ctx.store.name, product_title: review.product.title, review_rating: String(review.rating), pending_review_count: String(pending) },
         refs: {},
+        // the throttle (REASON_REVIEW_THROTTLED above): one slot per store per window, named here
+        // and taken by dispatch — a deleted review returned null further up and never reaches it,
+        // and neither does an email the store has switched off or addressed to nobody
+        throttle: { key: reviewThrottleKey(review.storeId), limit: STAFF_REVIEW_EMAILS_PER_WINDOW, windowMs: STAFF_REVIEW_WINDOW_MS, reason: REASON_REVIEW_THROTTLED },
         element: (intro) => (
           <StaffNewReviewEmail
             storeName={ctx.store.name}
@@ -425,6 +476,7 @@ async function prepare(payload: EmailJobPayload): Promise<Prepared | null> {
             body={review.body}
             authorName={review.authorName}
             verifiedPurchase={review.verifiedPurchase}
+            pendingCount={pending}
             adminUrl={platformUrl(`/store/${ctx.handle}/products/reviews`)}
             intro={intro}
           />
@@ -544,6 +596,22 @@ function redact(text: string, secrets: string[] | undefined) {
 }
 
 /**
+ * Take this email's throttle slot, or say why it is held — and take it at most once per job run.
+ *
+ * A send whose transport call fails is retried, and a retry that spent a second slot would come back
+ * "another one went within the window" for an email that never went at all: `dispatch` answers
+ * SUPPRESSED rather than throwing, the queue reads that as a finished job, and the notification is
+ * silently lost. So a job run that already has a delivery row has already spent its slot. That covers
+ * the automatic retry (its row is `previous`) and the staff **Retry** button, which resets `attempts`
+ * and so looks like a first attempt from everywhere else.
+ */
+async function throttled(t: NonNullable<Prepared["throttle"]>, storeId: string, job: JobRef | null): Promise<string | null> {
+  if (job && (await db.notificationDelivery.findFirst({ where: { storeId, jobId: job.id }, select: { id: true } }))) return null;
+  const { allowed } = await consume(t.key, t.limit, t.windowMs);
+  return allowed ? null : t.reason;
+}
+
+/**
  * Send one prepared email and keep the delivery log. `job` identifies the SEND_EMAIL job run (null
  * outside the queue); `overrides` replaces the store's saved ones (the editor's preview and tests).
  */
@@ -556,10 +624,11 @@ async function dispatch(p: Prepared, job: JobRef | null, overrides?: Notificatio
   const blocked = p.skip ?? (!o.enabled ? REASON_DISABLED : !addressed.length ? REASON_NO_RECIPIENT : null);
 
   /*
-   * The suppression list, read last of the reasons not to send because it is the only one that costs
-   * a query — and read per address rather than per email, because a staff notification names several
-   * and a dead address among them must not silence the rest. Which reasons stop which kinds is
-   * `suppressionStopsSend` in suppression.ts; here we only apply it.
+   * The suppression list, read after the reasons that cost nothing because this one costs a query
+   * — and read per address rather than per email, because a staff notification names several and a
+   * dead address among them must not silence the rest. Which reasons stop which kinds is
+   * `suppressionStopsSend` in suppression.ts; here we only apply it. Only the throttle is asked
+   * later than this, because asking it spends something rather than merely reading.
    *
    * When everything this email was addressed to is stopped there is nobody left, and the row says so
    * with the list's own sentence. When only some are, the email goes to the others — and the
@@ -577,7 +646,7 @@ async function dispatch(p: Prepared, job: JobRef | null, overrides?: Notificatio
   const recipients = addressed.filter((address) => !stopped.has(address));
   const recipient = addressed.join(", ");
   const firstStopped = [...stopped.values()][0];
-  const reason = blocked ?? (recipients.length || !firstStopped ? null : suppressionReasonText(firstStopped));
+  const stopping = blocked ?? (recipients.length || !firstStopped ? null : suppressionReasonText(firstStopped));
   /** What the delivery log says about the addresses this email was for but did not reach. */
   const dropped = recipients.length && stopped.size ? [...stopped].map(([address, why]) => `${address} was not emailed: ${suppressionReasonText(why)}`).join("; ") : null;
 
@@ -586,6 +655,8 @@ async function dispatch(p: Prepared, job: JobRef | null, overrides?: Notificatio
   const previous =
     job && job.attempts > 1 ? await db.notificationDelivery.findFirst({ where: { storeId, jobId: job.id }, orderBy: [{ createdAt: "desc" }, { id: "desc" }], select: { id: true, status: true } }) : null;
   if (previous?.status === "SENT") return { status: "SENT", deliveryId: previous.id };
+
+  const reason = stopping ?? (p.throttle ? await throttled(p.throttle, storeId, job) : null);
 
   const fields = {
     kind: p.kind,

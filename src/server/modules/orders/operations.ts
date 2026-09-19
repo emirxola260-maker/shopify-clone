@@ -31,7 +31,7 @@ import { DELIVERY_EVENT_NOTIFICATION, type DeliveryEventStatus } from "@/server/
 import { enqueueEmailOnce } from "@/server/modules/notifications/enqueue";
 import { emitWebhook } from "@/server/modules/webhooks/emit";
 import { kickWebhooks } from "@/server/modules/webhooks/kick";
-import { orderPayload, refundPayload, fulfillmentPayload, returnPayload } from "@/server/modules/webhooks/payloads";
+import { orderPayload, refundPayload, fulfillmentPayload, fulfillmentEventPayload, returnPayload } from "@/server/modules/webhooks/payloads";
 import type { ActorInput } from "@/server/modules/staff/actor";
 
 type Tx = Prisma.TransactionClient;
@@ -420,6 +420,9 @@ export async function cancelFulfillment(storeId: string, fulfillmentId: string, 
       data: { status: nextFulfillmentOrderStatus(f.fulfillmentOrder.status, "CANCEL_FULFILLMENT", { hasFulfillments: otherActive > 0, activeHoldsAfter: f.fulfillmentOrder.holds.length, orderCancelled: false }) },
     });
     await logOrderEvent(tx, storeId, f.orderId, "fulfillment_cancelled", `Fulfillment ${f.name} was cancelled`, { userId });
+    // after the status write above, or the receiver is told about a cancellation in a payload that
+    // still reads SUCCESS — the builder runs inside this transaction and sees the row as it now is
+    await emitWebhook(tx, storeId, "FULFILLMENTS_UPDATE", () => fulfillmentPayload(tx, storeId, f.id));
     await recomputeOrder(tx, f.orderId);
   }, TX_OPTIONS);
   return done(storeId, found.orderId);
@@ -435,6 +438,10 @@ export async function updateTracking(storeId: string, fulfillmentId: string, tra
       await tx.fulfillmentTrackingInfo.create({ data: { storeId, fulfillmentId, company: tracking.company || null, number: tracking.number || null, url: tracking.url || carrierTrackingUrl(tracking.company, tracking.number) } });
     }
     await logOrderEvent(tx, storeId, f.orderId, "tracking_updated", `Tracking updated${tracking.number ? ` to ${tracking.number}` : ""}`, { userId });
+    // the tracking rows are rewritten above, so the payload carries the numbers the merchant just
+    // typed; orders/updated stays beside it, because a receiver listening only to orders must not go
+    // quiet when a more specific topic exists (Appendix M)
+    await emitWebhook(tx, storeId, "FULFILLMENTS_UPDATE", () => fulfillmentPayload(tx, storeId, fulfillmentId));
     await emitOrderUpdated(tx, storeId, f.orderId);
     if (notify) await enqueue(tx, "SEND_EMAIL", { kind: "SHIPPING_CONFIRMATION", orderId: f.orderId, fulfillmentId }, { storeId });
   });
@@ -475,6 +482,10 @@ export async function addFulfillmentEvent(storeId: string, fulfillmentId: string
       data: { displayStatus: status, deliveredAt: status === "DELIVERED" || status === "PICKED_UP" ? new Date() : undefined },
     });
     await logOrderEvent(tx, storeId, f.orderId, "fulfillment_event", `${f.name} marked as ${status.toLowerCase().replace(/_/g, " ")}`, { userId });
+    // On every recorded event, not only on a claimed one: the event row is written either way, and a
+    // parcel marked "in transit" a second time is a second piece of news. After the claim above, so
+    // the payload's `fulfillmentDisplayStatus` is what the fulfillment row now holds.
+    await emitWebhook(tx, storeId, "FULFILLMENT_EVENTS_CREATE", () => fulfillmentEventPayload(tx, storeId, event.id));
     await emitOrderUpdated(tx, storeId, f.orderId);
     if (notify && kind && claimed.count > 0) {
       // keyed on the event row this transaction just wrote, so a redelivery of *this* send is

@@ -2,7 +2,7 @@
 
 import * as z from "zod";
 import { requireStore } from "@/server/session";
-import { deleteCollections, saveCollection } from "@/server/modules/collections";
+import { COLLECTION_EDITOR_WINDOW, deleteCollections, saveCollection } from "@/server/modules/collections";
 import { collectionInputSchema } from "@/lib/schemas/collection";
 import { fail, guarded, parseInput, type ActionResult } from "@/lib/action";
 
@@ -11,7 +11,8 @@ export async function saveCollectionAction(handle: string, collectionId: string 
   if (!parsed.ok) return fail(parsed.error, parsed.fieldErrors);
   return guarded(async () => {
     const { store, session } = await requireStore(handle, { products: ["write"] });
-    return saveCollection(store.id, collectionId, parsed.data, session.user.id);
+    // the form holds the first COLLECTION_EDITOR_WINDOW products only; the rest are kept, not removed
+    return saveCollection(store.id, collectionId, parsed.data, session.user.id, { seenWindow: COLLECTION_EDITOR_WINDOW });
   });
 }
 

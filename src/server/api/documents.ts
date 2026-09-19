@@ -48,11 +48,16 @@ const COLLECTION_DOCUMENT_KEYS = [
 ] as const;
 
 /**
- * How many products a collection document can carry, mirroring getCollectionForEdit's own `take`.
- * A longer manual collection cannot be replaced faithfully — the document would hold a prefix and
- * saveCollection deletes every product the document leaves out — so PUT refuses instead.
+ * How many products a collection document can carry, mirroring `collectionInputSchema.productIds`'
+ * own `.max(5000)` — the ceiling on the way back in, now that GET reads every membership row of a
+ * *manual* collection through getCollectionDocument instead of the editor's first 250. One longer
+ * than this still cannot be replaced faithfully, because the document that came out could not be
+ * parsed back in while saveCollection deletes every product the document leaves out, so PUT refuses
+ * instead — and refuses on the collection's own `productsCount`, before the body is parsed, so the
+ * refusal a round-tripping client meets says that rather than "array too big". The two numbers are
+ * pinned to each other in tests/integration/api-tokens.test.ts.
  */
-export const COLLECTION_DOCUMENT_PRODUCT_LIMIT = 250;
+export const COLLECTION_DOCUMENT_PRODUCT_LIMIT = 5000;
 
 export function parseProductDocument(body: unknown): z.infer<typeof productInputSchema> {
   return productInputSchema.parse(assertCompleteDocument(body, PRODUCT_DOCUMENT_KEYS));

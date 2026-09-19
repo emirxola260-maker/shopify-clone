@@ -24,7 +24,14 @@ export { emitWebhook } from "./emit";
 export { kickWebhooks } from "./kick";
 export { bustWebhookCache, clearWebhookCache, webhookShop } from "./subscriptions-cache";
 
-/** A store can point 25 endpoints at the queue; the cap lives here, not in SQL (a count can't be indexed). */
+/**
+ * A store can point 25 endpoints at the queue; the cap lives here, not in SQL (a count can't be indexed).
+ *
+ * It is two above `EMITTED_TOPICS.length` as of wave B (23), and that is not slack to spend without
+ * looking: tests/integration/order-edit.test.ts subscribes to every emitted topic on one store, so
+ * emitting three more turns it red with a message about endpoints that names neither the test nor
+ * the catalogue. Raise this, or narrow that loop, in the same change that emits the 26th topic.
+ */
 const MAX_SUBSCRIPTIONS = 25;
 
 /** The newest deliveries the admin lists. There is no pagination: this is a log, not an archive. */

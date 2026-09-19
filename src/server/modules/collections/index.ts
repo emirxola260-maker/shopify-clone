@@ -15,6 +15,22 @@ import { actorEventColumns, type ActorInput } from "@/server/modules/staff/actor
 
 type Client = Prisma.TransactionClient | typeof db;
 
+/**
+ * How many of a collection's products the admin editor loads. The editor saves what it was shown, so
+ * its save names this window (`seenWindow`) and the rows past it are kept rather than read as removed.
+ */
+export const COLLECTION_EDITOR_WINDOW = 250;
+
+export interface SaveCollectionOptions {
+  /**
+   * The caller was shown only the first N products (in the editor's own order) and `productIds` is its
+   * edit of those. Every membership row past that window stays, after the edited ones. Without it the
+   * list is the whole truth and whatever it leaves out is removed — which is what the API's document
+   * contract means, and what silently dropped the 251st product onwards when the editor saved.
+   */
+  seenWindow?: number;
+}
+
 /** Recompute Collection.productsCount from membership rows. */
 export async function refreshCollectionCounts(client: Client, collectionIds: string[]) {
   if (collectionIds.length === 0) return;
@@ -122,7 +138,7 @@ async function uniqueCollectionHandle(tx: Prisma.TransactionClient, storeId: str
   }
 }
 
-export async function saveCollection(storeId: string, collectionId: string | null, raw: CollectionInput | unknown, actor: ActorInput = null) {
+export async function saveCollection(storeId: string, collectionId: string | null, raw: CollectionInput | unknown, actor: ActorInput = null, opts: SaveCollectionOptions = {}) {
   const input = collectionInputSchema.parse(raw);
   const who = actorEventColumns(actor);
   const saved = await db.$transaction(
@@ -162,13 +178,36 @@ export async function saveCollection(storeId: string, collectionId: string | nul
           ? (await tx.product.findMany({ where: { storeId, id: { in: input.productIds } }, select: { id: true } })).map((p) => p.id)
           : [];
         const validSet = new Set(valid);
-        const ordered = [...new Set(input.productIds)].filter((id) => validSet.has(id));
-        await tx.collectionProduct.deleteMany({ where: { collectionId: collection.id, productId: { notIn: ordered } } });
-        for (const [i, productId] of ordered.entries()) {
-          await tx.collectionProduct.upsert({
-            where: { collectionId_productId: { collectionId: collection.id, productId } },
-            create: { storeId, collectionId: collection.id, productId, position: i },
-            update: { position: i },
+        const edited = [...new Set(input.productIds)].filter((id) => validSet.has(id));
+        /*
+         * The membership is written in a fixed number of statements, not one upsert per product.
+         * The document a collection round-trips through the API can carry 5000 ids
+         * (COLLECTION_DOCUMENT_PRODUCT_LIMIT), and 5000 sequential upserts inside one interactive
+         * transaction is 5000 round trips — minutes on a hosted database, and past any serverless
+         * request budget, for a write the old 250-row cap never let reach that size.
+         *
+         * A row that already sits where the document puts it is left alone, so the ordinary edit
+         * (a product added to the end, a product removed) touches only what changed; everything
+         * else is deleted and written back. What a moved row loses is its `createdAt`, which is
+         * only ever read as the tiebreaker behind `position` — and position is explicit here.
+         */
+        const held = await tx.collectionProduct.findMany({
+          where: { collectionId: collection.id },
+          select: { productId: true, position: true },
+          orderBy: [{ position: "asc" }, { createdAt: "asc" }],
+        });
+        // rows the caller never saw are not rows it removed: they keep their order, after the edited ones
+        const editedSet = new Set(edited);
+        const unseen = opts.seenWindow === undefined ? [] : held.slice(opts.seenWindow).map((row) => row.productId).filter((id) => !editedSet.has(id));
+        const ordered = [...edited, ...unseen];
+        const wanted = new Map(ordered.map((productId, position) => [productId, position]));
+        const stale = held.filter((row) => wanted.get(row.productId) !== row.position).map((row) => row.productId);
+        const keep = new Set(held.filter((row) => wanted.get(row.productId) === row.position).map((row) => row.productId));
+        if (stale.length) await tx.collectionProduct.deleteMany({ where: { collectionId: collection.id, productId: { in: stale } } });
+        const added = ordered.filter((productId) => !keep.has(productId));
+        if (added.length) {
+          await tx.collectionProduct.createMany({
+            data: added.map((productId) => ({ storeId, collectionId: collection.id, productId, position: wanted.get(productId)! })),
           });
         }
         await refreshCollectionCounts(tx, [collection.id]);
@@ -247,7 +286,7 @@ export async function getCollectionForEdit(storeId: string, collectionId: string
       rules: { orderBy: { position: "asc" } },
       products: {
         orderBy: [{ position: "asc" }, { createdAt: "asc" }],
-        take: 250,
+        take: COLLECTION_EDITOR_WINDOW,
         include: { product: { select: { id: true, title: true, status: true, featuredMedia: { select: { mediaFile: { select: { url: true } } } } } } },
       },
     },
@@ -275,6 +314,43 @@ export async function getCollectionForEdit(storeId: string, collectionId: string
     imageUrl: c.image?.url ?? null,
     products: c.products.map((p) => ({ id: p.product.id, title: p.product.title, status: p.product.status, imageUrl: p.product.featuredMedia?.mediaFile.url ?? null })),
   };
+}
+
+/**
+ * The same collection read for the HTTP API's document contract, where `document.productIds` is
+ * what PUT takes back: every membership row, in the order the collection holds them, rather than
+ * the editor's first 250. The heavy product/featuredMedia join above keeps that cap — `products`
+ * is the picker's titles and images, display data no client sends back — so the extra cost of a
+ * long manual collection is one narrow id read, not a 5000-row join.
+ *
+ * **Manual collections only.** An automated one keeps the editor's capped ids, because `saveCollection`
+ * never reads `productIds` for a SMART collection (it writes rules instead) — so a complete list
+ * there would be ids nothing takes back, and an automated collection of more than
+ * `collectionInputSchema`'s 5000 could no longer be PUT at all: its own document would fail to parse
+ * on the way back in, over an array the write path ignores.
+ */
+export async function getCollectionDocument(storeId: string, collectionId: string) {
+  const collection = await getCollectionForEdit(storeId, collectionId);
+  if (!collection || collection.input.type !== "CUSTOM") return collection;
+  const rows = await db.collectionProduct.findMany({
+    where: { storeId, collectionId },
+    select: { productId: true },
+    orderBy: [{ position: "asc" }, { createdAt: "asc" }],
+  });
+  return { ...collection, input: { ...collection.input, productIds: rows.map((r) => r.productId) } };
+}
+
+/**
+ * What a write needs to know about a collection before it reads the request body: its type and how
+ * many products it holds.
+ *
+ * Deliberately not `getCollectionDocument`, although PUT used to call that: the write replaces the
+ * membership from the body, so reading the collection's own ids — and, underneath them, the editor's
+ * 250-row product-and-media join — is work whose answer is thrown away on every API write. GET and
+ * PUT read different things because they need different things.
+ */
+export async function getCollectionSize(storeId: string, collectionId: string) {
+  return db.collection.findFirst({ where: { id: collectionId, storeId }, select: { type: true, productsCount: true } });
 }
 
 /** Lightweight product search for pickers (collections, menus, discounts). */

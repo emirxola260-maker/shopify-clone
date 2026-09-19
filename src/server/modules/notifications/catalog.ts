@@ -33,6 +33,7 @@ export const PLACEHOLDERS = {
   item_count: "Number of items in the cart",
   product_title: "Name of the product a review is about",
   review_rating: "Star rating a review gave, 1 to 5",
+  pending_review_count: "How many reviews are waiting to be published, this one included",
 } as const;
 export type PlaceholderName = keyof typeof PLACEHOLDERS;
 
@@ -280,12 +281,13 @@ export const NOTIFICATIONS: readonly NotificationInfo[] = [
     kind: "STAFF_NEW_REVIEW",
     group: "staff",
     title: "New product review",
-    description: "Sent to the people who receive your new-order notifications, whenever a shopper writes a review. Reviews are never public until you publish them, so this is how you know one is waiting.",
+    description:
+      "Sent to the people who receive your new-order notifications, whenever a shopper writes a review. Reviews are never public until you publish them, so this is how you know one is waiting. At most one an hour: a burst of reviews is one email that says how many are waiting, and the rest are listed as held in your delivery log.",
     sent: true,
     audience: "staff",
     control: "toggle",
     defaultSubject: "[{{shop_name}}] New {{review_rating}}-star review of {{product_title}}",
-    placeholders: ["shop_name", "product_title", "review_rating"],
+    placeholders: ["shop_name", "product_title", "review_rating", "pending_review_count"],
     // no timelineLabel: a review is not about an order, so there is no order timeline to write to
   },
   {
@@ -377,6 +379,20 @@ export function kindFromSlug(slug: string): SendableKind | null {
 export function canDisable(kind: NotificationKind): boolean {
   return notificationInfo(kind).control === "toggle";
 }
+
+/**
+ * How much staff mail a burst of reviews is allowed to become.
+ *
+ * Reviews arrive from strangers, one email each: `submitReview` arms a STAFF_NEW_REVIEW job inside
+ * the review's own transaction, and the storefront form's own limiter lets through far more reviews
+ * a minute than anybody wants emails an hour. So the send spends a window instead (see
+ * `reviewThrottleKey` in ./index.tsx): the first review of a window is mailed and says how many are
+ * waiting, and every other one is a SUPPRESSED row in the delivery log naming the throttle. Nothing
+ * is held and sent later — the moderation queue is where the held reviews are, and the count in the
+ * next email is what points at them.
+ */
+export const STAFF_REVIEW_EMAILS_PER_WINDOW = 1;
+export const STAFF_REVIEW_WINDOW_MS = 3_600_000;
 
 export const SUBJECT_MAX = 200;
 export const INTRO_MAX = 2000;

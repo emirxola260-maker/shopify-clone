@@ -52,6 +52,7 @@ import {
   refreshCartMarket,
   routableMarkets,
   setMarketStatus,
+  shippingCountryCodesForStore,
   updateMarket,
 } from "@/server/modules/markets";
 import { placeOrder, type PlaceOrderInput } from "@/server/modules/orders/place";
@@ -63,6 +64,7 @@ import type { ProductCard } from "@/server/storefront/queries";
 import type { AddressInput } from "@/server/modules/orders/core";
 import type { ProductInput, VariantInput } from "@/lib/schemas/product";
 import { COUNTRIES } from "@/lib/countries";
+import { unshippedCountries } from "@/app/(platform)/store/[handle]/settings/markets/shipping-gap";
 import { createTestStore } from "../support/fixtures";
 
 let ctx: Awaited<ReturnType<typeof createTestStore>>;
@@ -504,6 +506,89 @@ describe("the market an /api caller is in", () => {
       expect(storefrontMarketInfo(resolved)).toEqual({ id: market.id, name: market.name, priceAdjustmentBps: 2000, presentmentCurrencyCode: "EUR", presentmentExchangeRate: "1.085" });
     } finally {
       await deleteMarket(storeId(), market.id);
+    }
+  });
+});
+
+/**
+ * Settings › Markets warns when a market names a country no shipping zone covers, because the refusal
+ * otherwise arrives at the address step of a buyer's checkout ("We don't ship to this country yet")
+ * and nothing in the admin ever said so. The rule is the checkout's own, through the pure helpers in
+ * src/lib/commerce/shipping.ts, so the two can never answer differently.
+ */
+describe("a market naming a country the store doesn't ship to", () => {
+  it("flags exactly that country, and stops once a zone covers the rest of the world", async () => {
+    const gap = await createTestStore("Shipping gap");
+    try {
+      await db.$transaction((tx) => ensureDefaultDeliveryProfile(tx, gap.store.id, { countryCode: "US", currency: "USD" }));
+      // the default setup ships everywhere; drop the rest-of-world marker so the only zone names US
+      const restOfWorld = await db.deliveryZoneCountry.findFirstOrThrow({ where: { storeId: gap.store.id, restOfWorld: true } });
+      await db.deliveryZoneCountry.delete({ where: { id: restOfWorld.id } });
+
+      const market = await createMarket(gap.store.id, marketInput({ name: "Nordics", countryCodes: ["NO"], status: "ACTIVE" }));
+      const shipsTo = await shippingCountryCodesForStore(gap.store.id);
+      expect(shipsTo && [...shipsTo]).toEqual(["US"]);
+
+      // what the page hands the screen, and what the screen itself makes of it — the screen's own
+      // rule, not a copy of it, so deleting the warning from the page cannot leave this green
+      const card = (await listMarkets(gap.store.id)).find((m) => m.id === market.id)!;
+      expect(unshippedCountries(card.countries, shipsTo).map((c) => c.name)).toEqual(["Norway"]);
+
+      // one rest-of-world row and the store ships everywhere again: null, so no card can be flagged
+      await db.deliveryZoneCountry.create({ data: { storeId: gap.store.id, zoneId: restOfWorld.zoneId, restOfWorld: true } });
+      expect(await shippingCountryCodesForStore(gap.store.id)).toBeNull();
+    } finally {
+      await gap.cleanup();
+    }
+  });
+
+  it("says nothing about a country a zone names that no market claims", async () => {
+    // the other direction is normal: the primary market catches every country, zone or no zone
+    const gap = await createTestStore("Zone without market");
+    try {
+      await db.$transaction((tx) => ensureDefaultDeliveryProfile(tx, gap.store.id, { countryCode: "US", currency: "USD" }));
+      await db.deliveryZoneCountry.deleteMany({ where: { storeId: gap.store.id, restOfWorld: true } });
+      const market = await createMarket(gap.store.id, marketInput({ name: "Nordics", countryCodes: ["NO"], status: "ACTIVE" }));
+      await db.deliveryZoneCountry.create({ data: { storeId: gap.store.id, zoneId: (await db.deliveryZone.findFirstOrThrow({ where: { storeId: gap.store.id } })).id, countryCode: "NO" } });
+
+      const shipsTo = await shippingCountryCodesForStore(gap.store.id);
+      expect(shipsTo && [...shipsTo].sort()).toEqual(["NO", "US"]);
+      const card = (await listMarkets(gap.store.id)).find((m) => m.id === market.id)!;
+      expect(unshippedCountries(card.countries, shipsTo)).toEqual([]);
+    } finally {
+      await gap.cleanup();
+    }
+  });
+
+  it("says nothing when the zones name no country anybody could pick", async () => {
+    /*
+     * Checkout has three branches, not two: no rows or a rest-of-world row means everywhere, and so
+     * does a union that filters the real country list down to nothing — `shippingCountries` falls
+     * back to every country there, because an address form with no countries on it cannot be
+     * completed. The admin has to agree, or it flags every country of every market as unreachable
+     * while a buyer in any of them checks out fine.
+     *
+     * Both states are ones the schema permits: a zone country row carrying neither a code nor the
+     * rest-of-world marker (`countryCode` is nullable and `restOfWorld` defaults false), and a zone
+     * naming a code no country list knows (saveZone checks the shape, not the membership).
+     */
+    const blank = await createTestStore("Zones naming nobody");
+    try {
+      await db.$transaction((tx) => ensureDefaultDeliveryProfile(tx, blank.store.id, { countryCode: "US", currency: "USD" }));
+      const zoneId = (await db.deliveryZone.findFirstOrThrow({ where: { storeId: blank.store.id } })).id;
+      await db.deliveryZoneCountry.deleteMany({ where: { storeId: blank.store.id } });
+      await db.deliveryZoneCountry.create({ data: { storeId: blank.store.id, zoneId, countryCode: null, restOfWorld: false } });
+      expect(await shippingCountryCodesForStore(blank.store.id)).toBeNull();
+
+      await db.deliveryZoneCountry.deleteMany({ where: { storeId: blank.store.id } });
+      await db.deliveryZoneCountry.create({ data: { storeId: blank.store.id, zoneId, countryCode: "ZZ", restOfWorld: false } });
+      expect(await shippingCountryCodesForStore(blank.store.id)).toBeNull();
+
+      // and a real code beside the unknown one is the one country that comes back
+      await db.deliveryZoneCountry.create({ data: { storeId: blank.store.id, zoneId, countryCode: "US", restOfWorld: false } });
+      expect([...(await shippingCountryCodesForStore(blank.store.id))!]).toEqual(["US"]);
+    } finally {
+      await blank.cleanup();
     }
   });
 });

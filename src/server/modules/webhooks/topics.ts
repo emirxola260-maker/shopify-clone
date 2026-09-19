@@ -69,8 +69,22 @@ export const TOPICS: readonly TopicInfo[] = [
     description: "A return moved on: approved, declined, items received, closed, or refunded.",
     emitted: true,
   },
-  notYet("FULFILLMENTS_UPDATE", "fulfillments/update", "Fulfillment updated", "orders", "A fulfillment's tracking or status changed."),
-  notYet("FULFILLMENT_EVENTS_CREATE", "fulfillment_events/create", "Delivery progress", "orders", "In transit, out for delivery, delivered."),
+  {
+    topic: "FULFILLMENTS_UPDATE",
+    wire: "fulfillments/update",
+    label: "Fulfillment updated",
+    group: "orders",
+    description: "A fulfillment's tracking or status changed — a new tracking number, or the shipment cancelled.",
+    emitted: true,
+  },
+  {
+    topic: "FULFILLMENT_EVENTS_CREATE",
+    wire: "fulfillment_events/create",
+    label: "Delivery progress",
+    group: "orders",
+    description: "In transit, out for delivery, delivered — every delivery status the merchant records against a shipment.",
+    emitted: true,
+  },
   notYet("DRAFT_ORDERS_CREATE", "draft_orders/create", "Draft order created", "orders", "A draft order was created."),
   notYet("DRAFT_ORDERS_UPDATE", "draft_orders/update", "Draft order updated", "orders", "A draft order changed."),
   notYet("DRAFT_ORDERS_DELETE", "draft_orders/delete", "Draft order deleted", "orders", "A draft order was deleted."),
@@ -199,17 +213,21 @@ const SAMPLE_DATA: Partial<Record<WebhookTopic, unknown>> = {
     refundId: "0199f0c2-0000-7000-8000-0000000000ee",
     refundedAmount: 2500,
   },
-  FULFILLMENTS_CREATE: {
-    id: "0199f0c2-0000-7000-8000-0000000000bb",
+  FULFILLMENTS_CREATE: sampleFulfillment(),
+  // the same shape: one builder serves both, and an update is the shipment as it now reads
+  FULFILLMENTS_UPDATE: sampleFulfillment({ displayStatus: "IN_TRANSIT" }),
+  FULFILLMENT_EVENTS_CREATE: {
+    id: "0199f0c2-0000-7000-8000-0000000000bd",
+    fulfillmentId: "0199f0c2-0000-7000-8000-0000000000bb",
+    fulfillmentName: "#1001.1",
+    fulfillmentDisplayStatus: "IN_TRANSIT",
     orderId: "0199f0c2-0000-7000-8000-000000000001",
     orderName: "#1001",
-    name: "#1001.1",
-    status: "SUCCESS",
-    displayStatus: "FULFILLED",
-    locationId: "0199f0c2-0000-7000-8000-0000000000cc",
-    createdAt: "2026-09-16T11:00:00.000Z",
-    trackingInfo: [{ company: "Royal Mail", number: "AB123456789GB", url: "https://example.com/track/AB123456789GB" }],
-    lineItems: [{ lineItemId: "0199f0c2-0000-7000-8000-000000000011", quantity: 1 }],
+    status: "IN_TRANSIT",
+    happenedAt: "2026-09-16T13:00:00.000Z",
+    message: null,
+    city: null,
+    country: null,
   },
   PRODUCTS_CREATE: sampleProduct(),
   PRODUCTS_UPDATE: sampleProduct(),
@@ -295,6 +313,23 @@ function sampleOrder() {
     createdAt: "2026-09-16T10:00:00.000Z",
     updatedAt: "2026-09-16T10:00:00.000Z",
     adminUrl: "https://example.com/store/demo/orders/0199f0c2-0000-7000-8000-000000000001",
+  };
+}
+
+function sampleFulfillment(over: { displayStatus?: string } = {}) {
+  return {
+    id: "0199f0c2-0000-7000-8000-0000000000bb",
+    name: "#1001.1",
+    orderId: "0199f0c2-0000-7000-8000-000000000001",
+    orderName: "#1001",
+    orderFulfillmentStatus: "FULFILLED",
+    status: "SUCCESS",
+    displayStatus: over.displayStatus ?? "FULFILLED",
+    locationId: "0199f0c2-0000-7000-8000-0000000000cc",
+    notifyCustomer: true,
+    createdAt: "2026-09-16T11:00:00.000Z",
+    trackingInfo: [{ company: "Royal Mail", number: "AB123456789GB", url: "https://example.com/track/AB123456789GB" }],
+    lineItems: [{ lineItemId: "0199f0c2-0000-7000-8000-000000000011", quantity: 1 }],
   };
 }
 

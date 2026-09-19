@@ -47,6 +47,22 @@ export const blogInputSchema = z.object({
 });
 export type BlogInput = z.infer<typeof blogInputSchema>;
 
+/** What `Blog.commentPolicy` can hold. The column and this enum keep all three values; see below. */
+export type BlogCommentPolicy = BlogInput["commentPolicy"];
+
+/**
+ * What the blogs screen offers, and the only value it can write.
+ *
+ * Comments are not built: no post shows a comment form, nothing is ever submitted, stored, moderated
+ * or published. So the screen may not offer "approved first" or "appear right away" — a merchant who
+ * picked one got silence and no way to tell that from a working setting.
+ *
+ * The schema above still takes all three, deliberately, and that is why this is a list and not a
+ * boolean: a blog whose row already holds MODERATED saves unchanged (the form sends back whatever it
+ * was given), and the day comments are built this list grows its other two entries back.
+ */
+export const BLOG_COMMENT_POLICIES: readonly { value: BlogCommentPolicy; label: string }[] = [{ value: "CLOSED", label: "Comments are off" }];
+
 export const articleInputSchema = z.object({
   blogId: z.string().trim().min(1, "Choose a blog").max(64),
   title: z.string().trim().min(1, "Title is required").max(255, "Use 255 characters or fewer"),

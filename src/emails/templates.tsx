@@ -341,6 +341,11 @@ export function CustomerLoginCodeEmail({ storeName, storeUrl, code, minutes, int
 /**
  * A shopper wrote a review and it is waiting for a decision. Staff-facing, like StaffNewOrderEmail:
  * it says what was written and links to the moderation queue, because nothing in it is public yet.
+ *
+ * `pendingCount` is what makes one email enough for a burst of reviews: the sender only mails the
+ * first review of each window (see REASON_REVIEW_THROTTLED in src/server/modules/notifications), so
+ * this email speaks for the ones held behind it by saying how many are waiting. It is optional
+ * because the settings preview has no real queue to count.
  */
 export function StaffNewReviewEmail({
   storeName,
@@ -351,6 +356,7 @@ export function StaffNewReviewEmail({
   body,
   authorName,
   verifiedPurchase,
+  pendingCount,
   adminUrl,
   intro,
 }: WithIntro & {
@@ -362,6 +368,7 @@ export function StaffNewReviewEmail({
   body: string;
   authorName: string;
   verifiedPurchase: boolean;
+  pendingCount?: number | null;
   adminUrl: string;
 }) {
   const stars = `${"★".repeat(Math.max(0, Math.min(5, rating)))}${"☆".repeat(Math.max(0, 5 - rating))}`;
@@ -376,6 +383,11 @@ export function StaffNewReviewEmail({
       {title && <Paragraph>{title}</Paragraph>}
       <Text style={{ backgroundColor: "#f6f6f7", borderRadius: 6, fontSize: 14, padding: 12, whiteSpace: "pre-line" }}>{body}</Text>
       <Paragraph>It stays hidden from your storefront until you publish it.</Paragraph>
+      {typeof pendingCount === "number" && pendingCount > 0 && (
+        <Paragraph>
+          {pendingCount === 1 ? "1 review is waiting for you, this one." : `${pendingCount} reviews are waiting for you, this one included.`}
+        </Paragraph>
+      )}
       <Cta href={adminUrl}>Moderate reviews</Cta>
     </EmailLayout>
   );

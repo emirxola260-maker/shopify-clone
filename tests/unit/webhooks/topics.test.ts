@@ -8,6 +8,7 @@ import { readFileSync } from "node:fs";
 
 import { EMITTED_TOPICS, hasSampleData, sampleEnvelope, TOPIC_GROUPS, TOPICS, topicInfo, WEBHOOK_API_VERSION } from "@/server/modules/webhooks/topics";
 import { TOPIC_PAYLOAD_BUILDERS } from "@/server/modules/webhooks/payloads";
+import { NEVER_SENT } from "../../support/webhook-secrets";
 
 const SHOP = { id: "store-1", handle: "demo", name: "Demo Store", domain: null };
 
@@ -40,12 +41,21 @@ describe("the catalogue", () => {
   });
 
   it("offers only the topics something actually emits", () => {
-    expect(EMITTED_TOPICS.length).toBe(21);
+    expect(EMITTED_TOPICS.length).toBe(23);
     for (const topic of EMITTED_TOPICS) expect(topicInfo(topic).emitted).toBe(true);
     // the rest of Appendix A.20 stays in the enum so a later area never needs an ALTER TYPE
-    for (const later of ["FULFILLMENTS_UPDATE", "ORDER_TRANSACTIONS_CREATE", "DRAFT_ORDERS_CREATE"] as const) {
+    for (const later of ["ORDER_TRANSACTIONS_CREATE", "DRAFT_ORDERS_CREATE"] as const) {
       expect(topicInfo(later).emitted).toBe(false);
       expect(EMITTED_TOPICS).not.toContain(later);
+    }
+  });
+
+  it("offers both fulfillment topics, which the order paths now emit", () => {
+    for (const topic of ["FULFILLMENTS_UPDATE", "FULFILLMENT_EVENTS_CREATE"] as const) {
+      expect(topicInfo(topic).emitted).toBe(true);
+      expect(EMITTED_TOPICS).toContain(topic);
+      expect(TOPIC_PAYLOAD_BUILDERS[topic as keyof typeof TOPIC_PAYLOAD_BUILDERS], `${topic} has no payload builder`).toBeTypeOf("function");
+      expect(hasSampleData(topic), `${topic} has no sample payload`).toBe(true);
     }
   });
 
@@ -74,7 +84,9 @@ describe("sampleEnvelope", () => {
   });
 
   it("never carries anything secret, even in the samples", () => {
-    const denied = ["statusPageToken", "clientIp", "giftCardCode", "sharedSecret", "password", "userId"];
+    // the samples are held to the same list the real deliveries are (tests/support/webhook-secrets.ts),
+    // plus three names only a sample could plausibly invent — one promise, not two that drift apart
+    const denied = [...NEVER_SENT, "giftCardCode", "password", "userId"];
     for (const topic of EMITTED_TOPICS) {
       const json = JSON.stringify(sampleEnvelope(topic, SHOP));
       for (const field of denied) expect(json, `${topic} sample mentions ${field}`).not.toContain(field);

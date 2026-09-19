@@ -20,7 +20,8 @@ import { setInventoryAvailable } from "@/server/modules/inventory";
 import { saveCollection } from "@/server/modules/collections";
 import { placeOrder, type PlaceOrderInput } from "@/server/modules/orders/place";
 import type { ProductInput, VariantInput } from "@/lib/schemas/product";
-import type { CollectionInput } from "@/lib/schemas/collection";
+import { collectionInputSchema, type CollectionInput } from "@/lib/schemas/collection";
+import { COLLECTION_DOCUMENT_PRODUCT_LIMIT } from "@/server/api/documents";
 import { createTestStore } from "../support/fixtures";
 
 import * as productsRoute from "@/app/api/admin/[version]/products/route";
@@ -166,6 +167,19 @@ const collection = (over: Partial<CollectionInput> = {}): CollectionInput => ({
   productIds: [],
   ...over,
 });
+
+/**
+ * Bare products for the membership cases: a collection's document only ever names product ids, and
+ * saveCollection checks nothing about a product but that the store owns it — so 260 rows written in
+ * one statement stand in for 260 products the slow way.
+ */
+async function makeBareProducts(storeId: string, count: number, prefix: string) {
+  const ids = Array.from({ length: count }, () => randomUUID());
+  await db.product.createMany({
+    data: ids.map((id, i) => ({ id, storeId, title: `${prefix} ${i}`, handle: `${prefix}-${i}`, status: "ACTIVE" as const })),
+  });
+  return ids;
+}
 
 const orderAddress = {
   firstName: "Ada",
@@ -646,7 +660,83 @@ describe("the Admin API", () => {
     expect(await db.collection.count({ where: { id } })).toBe(0);
   });
 
-  it("refuses to replace a manual collection longer than the document it hands out", async () => {
+  it("hands back every product of a manual collection past the editor's 250, and takes it straight back", async () => {
+    const productIds = await makeBareProducts(storeA(), 260, `cap-${run}`);
+    const { id } = await saveCollection(storeA(), null, collection({ title: `Long collection ${run}`, productIds }), ownerA.id);
+
+    const got = await read(await collectionRoute.GET(request(`/api/admin/${V}/collections/${id}`, { token: adminToken }), ctx({ version: V, id })));
+    expect(got.status).toBe(200);
+    const detail = got.body.data as { productsCount: number; products: unknown[]; document: CollectionInput };
+    expect(detail.productsCount).toBe(260);
+    // the document is complete — it is what PUT takes back — while the display rows, which carry
+    // titles and images no client sends back, keep the editor's cap
+    expect(detail.document.productIds).toEqual(productIds);
+    expect(detail.products).toHaveLength(250);
+
+    const put = await read(
+      await collectionRoute.PUT(request(`/api/admin/${V}/collections/${id}`, { token: adminToken, method: "PUT", body: detail.document }), ctx({ version: V, id })),
+    );
+    expect(put.status).toBe(200);
+    expect(await db.collectionProduct.count({ where: { collectionId: id } })).toBe(260);
+    const after = await db.collectionProduct.findMany({ where: { collectionId: id }, select: { productId: true }, orderBy: [{ position: "asc" }, { createdAt: "asc" }] });
+    expect(after.map((r) => r.productId)).toEqual(productIds);
+    expect((await db.collection.findUniqueOrThrow({ where: { id } })).productsCount).toBe(260);
+
+    /*
+     * And the same document reordered, because the membership write is no longer one upsert per
+     * product: rows that already sit where the document puts them are left alone and the rest are
+     * rewritten, so a reversal is the case that proves the survivors did not keep a stale position.
+     * One product is dropped at the same time, since a removal takes a different branch than a move.
+     */
+    const reordered = [...productIds].reverse().slice(0, 259);
+    const moved = await read(
+      await collectionRoute.PUT(
+        request(`/api/admin/${V}/collections/${id}`, { token: adminToken, method: "PUT", body: { ...detail.document, productIds: reordered } }),
+        ctx({ version: V, id }),
+      ),
+    );
+    expect(moved.status).toBe(200);
+    const rows = await db.collectionProduct.findMany({ where: { collectionId: id }, select: { productId: true, position: true }, orderBy: { position: "asc" } });
+    expect(rows.map((r) => r.productId)).toEqual(reordered);
+    expect(rows.map((r) => r.position)).toEqual(reordered.map((_, i) => i));
+    expect((await db.collection.findUniqueOrThrow({ where: { id } })).productsCount).toBe(259);
+
+    await db.collection.delete({ where: { id } });
+    await db.product.deleteMany({ where: { id: { in: productIds } } });
+  });
+
+  it("keeps an automated collection's ids capped, because its PUT never reads them", async () => {
+    const productIds = await makeBareProducts(storeA(), 260, `smart-${run}`);
+    const { id } = await saveCollection(
+      storeA(),
+      null,
+      collection({ title: `Smart collection ${run}`, type: "SMART", sortOrder: "BEST_SELLING", rules: [{ column: "TITLE", relation: "STARTS_WITH", condition: `smart-${run}` }] }),
+      ownerA.id,
+    );
+    expect((await db.collection.findUniqueOrThrow({ where: { id } })).productsCount).toBe(260);
+
+    const got = await read(await collectionRoute.GET(request(`/api/admin/${V}/collections/${id}`, { token: adminToken }), ctx({ version: V, id })));
+    const detail = got.body.data as { productsCount: number; document: CollectionInput };
+    /*
+     * The complete-ids read is for manual collections only. saveCollection writes an automated
+     * collection's membership from its rules and ignores the ids it is sent, so a complete list here
+     * would be ids nothing takes back — and one past the document schema's 5000 would make the round
+     * trip below impossible over an array the write path never looks at.
+     */
+    expect(detail.productsCount).toBe(260);
+    expect(detail.document.productIds).toHaveLength(250);
+
+    const put = await read(
+      await collectionRoute.PUT(request(`/api/admin/${V}/collections/${id}`, { token: adminToken, method: "PUT", body: detail.document }), ctx({ version: V, id })),
+    );
+    expect(put.status).toBe(200);
+    expect(await db.collectionProduct.count({ where: { collectionId: id } })).toBe(260);
+
+    await db.collection.delete({ where: { id } });
+    await db.product.deleteMany({ where: { id: { in: productIds } } });
+  });
+
+  it("refuses to replace a manual collection longer than the document schema can carry", async () => {
     const created = await read(
       await collectionsRoute.POST(request(`/api/admin/${V}/collections`, { token: adminToken, body: collection({ title: `Too long ${run}`, productIds: [productA.id] }) }), ctx({ version: V })),
     );
@@ -654,15 +744,38 @@ describe("the Admin API", () => {
     const got = await read(await collectionRoute.GET(request(`/api/admin/${V}/collections/${id}`, { token: adminToken }), ctx({ version: V, id })));
     const document = (got.body.data as { document: CollectionInput }).document;
 
-    // the count is the column the guard reads; 251 real products would be a minute of setup for
-    // the same question — does PUT refuse when GET could only have shown a prefix?
-    await db.collection.update({ where: { id }, data: { productsCount: 251 } });
+    // the count is the column the guard reads; 5001 real products would be minutes of setup for the
+    // same question — does PUT refuse when the document could not have carried them all?
+    await db.collection.update({ where: { id }, data: { productsCount: COLLECTION_DOCUMENT_PRODUCT_LIMIT + 1 } });
     const put = await read(await collectionRoute.PUT(request(`/api/admin/${V}/collections/${id}`, { token: adminToken, method: "PUT", body: document }), ctx({ version: V, id })));
     expect(put.status).toBe(422);
-    expect(put.body.error?.message).toContain("251");
+    expect(put.body.error?.message).toContain("5001");
+    expect(put.body.error?.message).toContain("5000");
+    // it names the one place that can still change it: the admin's collection editor edits a window
+    // and keeps what it never loaded (tests/integration/collection-editor-window.test.ts)
+    expect(put.body.error?.message).toMatch(/keeps the others/);
     // and nothing was dropped on the way to that answer
     expect(await db.collectionProduct.count({ where: { collectionId: id } })).toBe(1);
+
+    /*
+     * The refusal has to be what a client doing the round trip actually meets, and such a client
+     * sends back the document it was handed — which past this ceiling is longer than
+     * `collectionInputSchema` will parse. So the collection's own size is answered BEFORE the body
+     * is validated; asked the other way round, the answer would be zod's "Too big" about an array,
+     * which says nothing about why this collection cannot be replaced.
+     */
+    const overLong = { ...document, productIds: Array.from({ length: COLLECTION_DOCUMENT_PRODUCT_LIMIT + 1 }, (_, i) => `p-${i}`) };
+    const long = await read(await collectionRoute.PUT(request(`/api/admin/${V}/collections/${id}`, { token: adminToken, method: "PUT", body: overLong }), ctx({ version: V, id })));
+    expect(long.status).toBe(422);
+    expect(long.body.error?.message).toContain("5001");
+    expect(long.body.error?.message).not.toMatch(/too big/i);
     await db.collection.delete({ where: { id } });
+
+    // the guard's number is the schema's number: a document of exactly the limit parses, one more
+    // does not, so the refusal can never name a ceiling the schema would have accepted
+    const ids = (n: number) => ({ ...collection(), productIds: Array.from({ length: n }, (_, i) => `p-${i}`) });
+    expect(collectionInputSchema.safeParse(ids(COLLECTION_DOCUMENT_PRODUCT_LIMIT)).success).toBe(true);
+    expect(collectionInputSchema.safeParse(ids(COLLECTION_DOCUMENT_PRODUCT_LIMIT + 1)).success).toBe(false);
   });
 
   it("reads one order and changes its note and tags, and nothing else", async () => {

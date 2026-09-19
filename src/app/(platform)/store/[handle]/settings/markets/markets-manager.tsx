@@ -16,6 +16,7 @@ import { currencyName, currencyOptions } from "@/lib/currencies";
 import { formatMoney } from "@/lib/money";
 import { toHandle } from "@/lib/handle";
 import { createMarketAction, deleteMarketAction, setMarketStatusAction, updateMarketAction } from "./actions";
+import { namesSentence, unshippedCountries } from "./shipping-gap";
 
 export type MarketCard = {
   id: string;
@@ -47,7 +48,20 @@ const formatAdjustment = (percent: number) => (percent === 0 ? "Base prices" : `
  * Settings › Markets: which countries a store prices differently, and what their buyers are shown.
  * The primary market is the catch-all and stays read-only — it *is* the store's own prices.
  */
-export function MarketsManager({ handle, markets, storeCurrency, canWrite }: { handle: string; markets: MarketCard[]; storeCurrency: string; canWrite: boolean }) {
+export function MarketsManager({
+  handle,
+  markets,
+  storeCurrency,
+  shipsToCountryCodes,
+  canWrite,
+}: {
+  handle: string;
+  markets: MarketCard[];
+  storeCurrency: string;
+  /** The countries a delivery zone covers, or **null** when the store ships everywhere. */
+  shipsToCountryCodes: string[] | null;
+  canWrite: boolean;
+}) {
   const router = useRouter();
   const [editing, setEditing] = useState<{ market: MarketCard | null; draft: Draft } | null>(null);
   const [removing, setRemoving] = useState<MarketCard | null>(null);
@@ -73,6 +87,15 @@ export function MarketsManager({ handle, markets, storeCurrency, canWrite }: { h
     for (const m of others) for (const c of m.countries) map.set(c.code, m.name);
     return map;
   }, [others]);
+
+  /**
+   * A market names the countries it prices; a delivery zone names the countries the store ships to,
+   * and nothing keeps the two in step. A country in a market with no zone behind it reads as a market
+   * the store serves, right up to the address step of that buyer's checkout. Null is "ships
+   * everywhere" — every store with a rest-of-world zone, so most of them — and warns about nothing.
+   */
+  const shipsTo = useMemo(() => (shipsToCountryCodes ? new Set(shipsToCountryCodes) : null), [shipsToCountryCodes]);
+  const unshipped = (market: MarketCard) => unshippedCountries(market.countries, shipsTo);
 
   // a store currency changed after a market was made leaves that market quoting itself
   const staleCurrency = others.filter((m) => m.displayCurrencyCode === storeCurrency);
@@ -192,30 +215,39 @@ export function MarketsManager({ handle, markets, storeCurrency, canWrite }: { h
         ) : (
           <Card title="Other markets" padded={false}>
             <ul className="divide-y divide-[var(--p-border)] border-t border-[var(--p-border)]">
-              {others.map((market) => (
-                <li key={market.id} className="space-y-2 px-4 py-3">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-[13px] font-medium">{market.name}</span>
-                    {market.status === "ACTIVE" ? <StatusBadge tone="success">Active</StatusBadge> : <StatusBadge tone="info">Draft</StatusBadge>}
-                    <StatusBadge tone={market.priceAdjustmentPercent === 0 ? "neutral" : "warning"}>{formatAdjustment(market.priceAdjustmentPercent)}</StatusBadge>
-                    <StatusBadge>{market.displayCurrencyCode ? `${market.displayCurrencyCode}, 1 ${storeCurrency} = ${market.displayRate}` : storeCurrency}</StatusBadge>
-                    {canWrite && (
-                      <span className="ml-auto flex flex-wrap gap-2">
-                        <Button variant="outline" size="sm" disabled={busy} onClick={() => open(market)}>
-                          Edit
-                        </Button>
-                        <Button variant="outline" size="sm" disabled={busy} onClick={() => toggle(market)}>
-                          {market.status === "ACTIVE" ? "Deactivate" : "Activate"}
-                        </Button>
-                        <Button variant="ghost" size="sm" className="text-[var(--p-critical)]" disabled={busy} onClick={() => setRemoving(market)}>
-                          Delete
-                        </Button>
-                      </span>
+              {others.map((market) => {
+                const gap = unshipped(market);
+                return (
+                  <li key={market.id} className="space-y-2 px-4 py-3">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-[13px] font-medium">{market.name}</span>
+                      {market.status === "ACTIVE" ? <StatusBadge tone="success">Active</StatusBadge> : <StatusBadge tone="info">Draft</StatusBadge>}
+                      <StatusBadge tone={market.priceAdjustmentPercent === 0 ? "neutral" : "warning"}>{formatAdjustment(market.priceAdjustmentPercent)}</StatusBadge>
+                      <StatusBadge>{market.displayCurrencyCode ? `${market.displayCurrencyCode}, 1 ${storeCurrency} = ${market.displayRate}` : storeCurrency}</StatusBadge>
+                      {canWrite && (
+                        <span className="ml-auto flex flex-wrap gap-2">
+                          <Button variant="outline" size="sm" disabled={busy} onClick={() => open(market)}>
+                            Edit
+                          </Button>
+                          <Button variant="outline" size="sm" disabled={busy} onClick={() => toggle(market)}>
+                            {market.status === "ACTIVE" ? "Deactivate" : "Activate"}
+                          </Button>
+                          <Button variant="ghost" size="sm" className="text-[var(--p-critical)]" disabled={busy} onClick={() => setRemoving(market)}>
+                            Delete
+                          </Button>
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-xs text-[var(--p-text-subdued)]">{countryLine(market.countries)}</p>
+                    {gap.length > 0 && (
+                      <p className="text-xs text-[var(--p-critical)]">
+                        {namesSentence(gap)} {gap.length === 1 ? "is" : "are"} in this market, but no shipping zone covers {gap.length === 1 ? "it" : "them"}, so a buyer there can&rsquo;t check out. Add{" "}
+                        {gap.length === 1 ? "it" : "them"} to a zone in Settings &rsaquo; Shipping and delivery.
+                      </p>
                     )}
-                  </div>
-                  <p className="text-xs text-[var(--p-text-subdued)]">{countryLine(market.countries)}</p>
-                </li>
-              ))}
+                  </li>
+                );
+              })}
             </ul>
           </Card>
         )}

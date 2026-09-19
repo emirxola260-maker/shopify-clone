@@ -98,7 +98,14 @@ export function adminCollectionListItem(row: CollectionListRow) {
 
 type CollectionForEdit = { id: string; input: CollectionInput; productsCount: number; imageUrl: string | null; products: { id: string; title: string; status: string }[] };
 
-/** Same contract as a product: `document` is what PUT takes back. */
+/**
+ * Same contract as a product: `document` is what PUT takes back. The two product-shaped fields are
+ * deliberately different lengths on a long manual collection — `document.productIds` is complete
+ * (getCollectionDocument reads every membership row), while `products` carries the first 250 rows
+ * with their titles and images, for a client that wants to show the collection rather than replace
+ * it. `productsCount` is the real number in both cases. An automated collection's ids stay capped
+ * at 250, because its membership is written by its rules and PUT ignores the ids it is sent.
+ */
 export function adminCollection(collection: CollectionForEdit) {
   return {
     id: collection.id,
