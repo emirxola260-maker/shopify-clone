@@ -68,7 +68,7 @@ export async function orderPayload(client: Client, storeId: string, orderId: str
       shippingAddress: true,
       billingAddress: true,
       lineItems: { orderBy: { createdAt: "asc" }, include: { taxLines: true, discountAllocations: { include: { discountApplication: { select: { index: true, title: true } } } } } },
-      shippingLines: { include: { taxLines: true } },
+      shippingLines: { orderBy: { id: "asc" }, include: { taxLines: true } },
       discountApplications: { orderBy: { index: "asc" } },
       taxLines: true,
       fulfillments: { include: { trackingInfo: true, lineItems: true } },
@@ -186,7 +186,7 @@ export async function refundPayload(client: Client, storeId: string, refundId: s
     include: {
       order: { select: { id: true, name: true, currencyCode: true, financialStatus: true } },
       lineItems: true,
-      shippingLines: true,
+      shippingLines: { orderBy: { id: "asc" } },
       transactions: { select: { kind: true, status: true, amount: true, gateway: true, formattedGateway: true, currencyCode: true, processedAt: true } },
       adjustments: { select: { kind: true, amount: true, reason: true } },
     },

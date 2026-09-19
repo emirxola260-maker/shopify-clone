@@ -185,7 +185,7 @@ async function loadOrder(orderId: string) {
     where: { id: orderId },
     include: {
       lineItems: { orderBy: { createdAt: "asc" } },
-      shippingLines: { include: { pickupLocation: { select: { name: true, address1: true, address2: true, city: true, provinceCode: true, zip: true, countryCode: true } } } },
+      shippingLines: { orderBy: { id: "asc" }, include: { pickupLocation: { select: { name: true, address1: true, address2: true, city: true, provinceCode: true, zip: true, countryCode: true } } } },
       shippingAddress: true,
       customer: { select: { firstName: true, emailMarketingState: true } },
       transactions: { where: { kind: { in: ["SALE", "AUTHORIZATION"] } }, orderBy: { createdAt: "asc" } },

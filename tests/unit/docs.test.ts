@@ -144,6 +144,89 @@ describe("the e2e suite", () => {
   });
 });
 
+/**
+ * Appendix V's Wave B list against Appendix W, which is the one bookkeeping in this file nobody can
+ * see by reading either appendix alone.
+ *
+ * Wave B built fifteen of the twenty items Appendix V postponed and left five. Three ways that goes
+ * wrong silently: an entry the wave built stays in Appendix V reading as though it still waits, so
+ * the next wave re-plans work that exists; an item is struck there and never described anywhere, so
+ * the reason behind a decision is lost; or a count is left over from before — Appendix V closed with
+ * "The twenty Wave B items above" for exactly as long as it took somebody to notice. Prose cannot be
+ * typechecked, so the list itself is.
+ */
+describe("Appendix V's Wave B list and Appendix W", () => {
+  /** The fifteen Appendix V entries wave B built, by the id each is written under. */
+  const BUILT = [
+    "unemitted-webhook-topics",
+    "webhook-subscription-fine-print",
+    "api-surface-gaps",
+    "cart-merge-on-login",
+    "review-customer-cannot-edit",
+    "blog-comments",
+    "campaign-market-pricing-in-email",
+    "review-staff-email-digest",
+    "markets-vs-shipping-zone-drift",
+    "metafield-value-editors",
+    "theme-templates-not-editable",
+    "review-publish-cache-tag",
+    "draft-order-inventory-hold",
+    "order-edit-shipping-lines",
+    "fulfillment-scheduling-and-routing",
+  ];
+
+  /** The five it did not, each of which must still read as a postponement with a reason. */
+  const STILL_WAITING = [
+    "webhook-dns-rebind",
+    "order-edit-no-auto-charge",
+    "sitemap-pagination",
+    "menu-metaobject-link",
+    "appendix-a-unverified",
+  ];
+
+  // both documents are wrapped at about a hundred columns, so every phrase looked for below can fall
+  // across a line break: compare against the text with its own wrapping collapsed, never the raw file
+  const unwrapped = (text: string) => text.replace(/\s+/g, " ").trim();
+
+  const waveB = PLAN.slice(PLAN.indexOf("### Wave B — postponed"), PLAN.indexOf("**Two items were refuted**"));
+  const appendixW = unwrapped(PLAN.slice(PLAN.indexOf("## Appendix W —")));
+
+  /** The one paragraph in Appendix V's Wave B list that is written under this id, unwrapped. */
+  const entry = (id: string) => {
+    const paragraphs = waveB.split("\n\n").filter((p) => p.startsWith(`**\`${id}\`**`));
+    expect(paragraphs.length, `Appendix V's Wave B list should hold exactly one entry for ${id}`).toBe(1);
+    return unwrapped(paragraphs[0]);
+  };
+
+  it("has both appendices, and twenty entries in the Wave B list", () => {
+    expect(appendixW, "docs/PLAN.md has no Appendix W").not.toBe("");
+    expect(waveB.length, "docs/PLAN.md has no Appendix V Wave B list").toBeGreaterThan(1000);
+    expect(BUILT.length + STILL_WAITING.length).toBe(20);
+    for (const id of [...BUILT, ...STILL_WAITING]) entry(id);
+  });
+
+  it.each(BUILT)("%s is struck in Appendix V and described in Appendix W", (id) => {
+    const text = entry(id);
+    expect(text, `Appendix V still reads ${id} as postponed`).toContain("~~");
+    expect(text, `Appendix V's ${id} entry does not point at Appendix W`).toContain("built in wave B, see Appendix W");
+    expect(appendixW, `Appendix W never names ${id}`).toContain(`\`${id}\``);
+  });
+
+  it.each(STILL_WAITING)("%s still waits, with the reason", (id) => {
+    const text = entry(id);
+    expect(text, `${id} is in the deferred list but reads as built`).not.toContain("built in wave B");
+    expect(text, `${id} does not say why it still waits after wave B`).toContain("Still waiting after wave B");
+  });
+
+  /**
+   * The count in the closing known-gaps list, which is the sentence the whole reconciliation is
+   * measured against: it said twenty while fifteen of them were built.
+   */
+  it("does not still claim twenty Wave B items wait", () => {
+    expect(PLAN).not.toContain("twenty Wave B items");
+  });
+});
+
 describe("TRUSTED_PROXY_HEADERS", () => {
   /**
    * src/server/api/rate-limit.ts is the single reference to the name in src: trustsForwardingHeaders()

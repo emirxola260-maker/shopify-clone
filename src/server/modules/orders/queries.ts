@@ -69,7 +69,8 @@ export async function listOrders(storeId: string, query: OrderListQuery = {}) {
         tags: true,
         sourceName: true,
         customer: { select: { id: true, firstName: true, lastName: true, email: true } },
-        shippingLines: { select: { title: true, deliveryMethodType: true }, take: 1 },
+        // oldest first: an edit can add a second shipping line, and "the delivery method" is the first
+        shippingLines: { select: { title: true, deliveryMethodType: true }, orderBy: { id: "asc" }, take: 1 },
         _count: { select: { lineItems: true } },
         lineItems: { select: { quantity: true } },
       },
@@ -117,7 +118,9 @@ export async function getOrderDetail(storeId: string, orderId: string) {
           refundLineItems: true,
         },
       },
-      shippingLines: { include: { taxLines: true, discountAllocations: true } },
+      // oldest first (ids are UUIDv7): every `shippingLines[0]` reader means the line the order was
+      // placed with, and an order edit can add a second one
+      shippingLines: { orderBy: { id: "asc" }, include: { taxLines: true, discountAllocations: true } },
       taxLines: true,
       discountApplications: { orderBy: { index: "asc" } },
       transactions: { orderBy: { createdAt: "asc" } },
@@ -129,7 +132,7 @@ export async function getOrderDetail(storeId: string, orderId: string) {
         orderBy: { createdAt: "asc" },
         include: { trackingInfo: true, lineItems: { include: { lineItem: true } }, location: { select: { name: true } }, events: { orderBy: { happenedAt: "desc" } } },
       },
-      refunds: { orderBy: { createdAt: "asc" }, include: { lineItems: { include: { lineItem: true } }, shippingLines: true, transactions: true } },
+      refunds: { orderBy: { createdAt: "asc" }, include: { lineItems: { include: { lineItem: true } }, shippingLines: { orderBy: { id: "asc" } }, transactions: true } },
       // what each edit changed, so the order page can mark the lines an edit added
       orderEdits: { orderBy: { createdAt: "asc" }, select: { id: true, createdAt: true, createdByUserId: true, addedSubtotal: true, addedTax: true, addedTotal: true, removedSubtotal: true, removedTax: true, removedTotal: true, refundId: true } },
       // the order page is the detail view of a return: its cards, the "Return items" button and the
@@ -156,7 +159,8 @@ export async function getOrderByStatusToken(storeId: string, token: string) {
     where: { storeId, statusPageToken: token },
     include: {
       lineItems: { orderBy: { createdAt: "asc" } },
-      shippingLines: true,
+      // oldest first: the status page names shippingLines[0] as how the order is being delivered
+      shippingLines: { orderBy: { id: "asc" } },
       shippingAddress: true,
       billingAddress: true,
       fulfillments: { where: { status: "SUCCESS" }, orderBy: { createdAt: "asc" }, include: { trackingInfo: true, lineItems: true } },

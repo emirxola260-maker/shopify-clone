@@ -159,10 +159,11 @@ Not new surface area: the gaps between what the app claims and what it does, fou
 **Done when:** `pnpm build` completes with no error on a tree where a missing `ROOT_DOMAIN` under `NODE_ENV=production` refuses to boot rather than serving a dead site; the wave's tests pass — `pnpm typecheck`, `pnpm test` (the suite's one `it.fails` in `tests/unit/commerce/pricing.test.ts` now passing, plus the new retention, consent, notifications, sitemap, gift-card-hold, dispute and email-webhook cases) and the Playwright specs each item touched; and a store left running for a simulated year does not grow its analytics, job and delivery tables without bound.
 
 ### Phase 7 — Backlog
-Not a new area either: the forty things earlier waves wrote down as known gaps, follow-ups and deferrals, re-read against the code as it actually stands rather than against the note that recorded them. Each was verified by an area skeptic before anything was built — eighteen still stood, twenty were real but not worth a slot and were postponed with a scoped v1 each, and two turned out to be settled or mis-stated and were refuted. Wave A builds the eighteen minus one, in a groundwork commit and twelve work items over three parallel groups, with the documents closing.
+Not a new area either: the forty things earlier waves wrote down as known gaps, follow-ups and deferrals, re-read against the code as it actually stands rather than against the note that recorded them. Each was verified by an area skeptic before anything was built — eighteen still stood, twenty were real but not worth a slot and were postponed with a scoped v1 each, and two turned out to be settled or mis-stated and were refuted. Wave A builds the eighteen minus one, in a groundwork commit and twelve work items over three parallel groups, with the documents closing. Wave B then re-planned the twenty postponed ones against the same tree and built fifteen of them, in the same shape — one groundwork commit, twelve work items over three parallel groups, and the documents — leaving five that still wait.
 **Built:** every single-address email lookup compared with `=` on `lower("email")` instead of Prisma's `mode: "insensitive"` (one of the five was an authorization decision); `marketing` as a permission of its own, with a data migration that grants it to every custom role already holding `customers:write`; part payments on "Mark as paid"; `/api/upload` authorizing and refusing an oversized `Content-Length` before it parses a body; redaction reaching `DiscountUsage` and the recipient and subject of notification deliveries; a gift card a buyer can address to somebody else; a refund that restocks shipped units where each parcel shipped from; `Dispute.stripeCreatedAt` so the card says "Opened"; duplicating a campaign into a new draft; the storefront login saying why it is asking and a warning before deactivating a location with stock in transit; Settings without its Plan, Billing and Languages rows or the catch-all routes behind them; and the coverage four items had only argued for (order-edit analytics per bucket, the review action's five gates in order, an e2e mail sweep and no skipped Playwright case).
-**Postponed:** twenty items, each carrying the v1 its verifier carved and the reason it waits — webhook topics and subscription fine print, the Admin API's breadth and its collection read cap, webhook DNS rebinding, cart merge on login, customer-editable reviews, blog comments, sitemap pagination, per-recipient market pricing in campaign email, a staff review digest, markets-versus-shipping-zone drift, metafield value editors, account theme templates, metaobject menu links, the store-wide review cache tag, draft-order inventory holds, order-edit shipping lines and auto-charge, fulfillment scheduling and re-routing, and Appendix I's unverified Shopify spellings. `reconcile-counters` was the one standing item dropped, for a reason worth keeping: with no drift path in the tree, a recompute pass that gets one statement wrong overwrites correct data. Appendix V's Wave B section carries all of them so the next wave starts from the repo.
-**Done when:** `grep -rn 'email: { equals' src/ --exclude-dir=generated` returns nothing; a member with `customers:read` sees no Marketing entry and `customers:write` alone cannot send a campaign, while the groundwork migration run against real rows proves nobody who could send yesterday lost it; a part payment lands the order on `PARTIALLY_PAID` without releasing its payment hold and the payment that clears the balance releases it; a refund of a line that shipped from two locations writes one inventory movement per location; every href in the admin nav resolves to a page; and `pnpm typecheck`, `pnpm test` and the full Playwright suite are green.
+**Also built, in wave B:** fifteen of the twenty items wave A postponed, through twelve work items — two fulfillment webhook topics emitted and a five-second cache window so a brand-new endpoint starts receiving in seconds; a manual collection that reads back and writes back in full through the Admin API, and an editor that no longer drops the products it never showed; an admin that stops offering a comment setting that means nothing and starts warning when a market names a country no shipping zone covers; one staff new-review email an hour, carrying how many are waiting; a cart that follows the shopper to a second browser; a campaign block priced for the market the recipient's saved address is in; custom data on the shop, a location and a draft order; the signed-in account page as a theme template; a customer who can rewrite or withdraw their own review, and one store-wide cache tag fewer; stock a draft order can hold until a date; a shipment that can be moved to another location with its units; and one postage charge an order edit can add. Appendix W records each one, its decisions and its limits.
+**Still postponed:** five of those twenty — webhook DNS rebinding (by design, with its trigger named), order-edit auto-charge (blocked on real Stripe keys), sitemap pagination (a design cost, not a scale one), metaobject menu links (blocked on a storefront route that does not exist) and Appendix I's unverified Shopify spellings (blocked on the open web, and unprovable by any test here). `reconcile-counters` was the one standing item wave A dropped, for a reason worth keeping: with no drift path in the tree, a recompute pass that gets one statement wrong overwrites correct data. Appendix V's Wave B section carries all twenty — the fifteen struck with what each v1 cut, the five whole with the reason each waits — so the next wave starts from the repo.
+**Done when:** `grep -rn 'email: { equals' src/ --exclude-dir=generated` returns nothing; a member with `customers:read` sees no Marketing entry and `customers:write` alone cannot send a campaign, while the groundwork migration run against real rows proves nobody who could send yesterday lost it; a part payment lands the order on `PARTIALLY_PAID` without releasing its payment hold and the payment that clears the balance releases it; a refund of a line that shipped from two locations writes one inventory movement per location; every href in the admin nav resolves to a page; a 260-product manual collection survives both an Admin API round trip and a save from the admin editor; signing in on a second browser finds the cart left on the first; a draft order holds its stock until a date and completing it moves those units onto the order; adding postage to a placed order leaves `totalPrice = subtotalPrice + totalShippingPrice + (taxesIncluded ? 0 : totalTax)` true; and `pnpm typecheck`, `pnpm test` and the full Playwright suite are green.
 
 ## Phase 0 in detail
 
@@ -1975,7 +1976,7 @@ Recorded after the Phase 2 engine audit (2026-09-14) so later phases know what i
 - ~~Rest-of-world free shipping (`includeRestOfWorld`) needs a Discount column, the mapping in checkout/context.ts and the rest-of-world zone match exposed by shipping/pricing.~~ — built in Phase 6, see Appendix U; the A.11 column at the top of this file and the rule in Appendix F are both implemented as written.
 - Customer-specific discounts need the checkout to know the customer (customer accounts, Phase 3); a guest whose email belongs to an eligible customer gets "Log in to use this code".
 - Outbound webhooks: built in Phase 5 for orders, refunds, fulfillments, products, collections, customers and inventory levels (Appendix M). Checkout and cart topics are in the enum but still not emitted.
-- Also later: ~~manual fulfillment holds and release~~ — built in Phase 6, see Appendix U — scheduled fulfillment (fulfillAt + "fulfill now"), moving a fulfillment order to another location, recording a partial manual payment, draft-order `reserveInventoryUntil`, VARIANTS_IN/OUT_OF_STOCK events, ~~BEST_SELLING_RECOMPUTE~~ — best-selling is a real sort from Phase 6, computed inside a cached read that each sale invalidates, so the enum value stays reserved with no handler **by design** (as does METAFIELD_CLEANUP) — ~~a STRIPE_EVENT_REPROCESS job for FAILED webhook rows (Stripe retries them for 3 days today)~~ — built in Phase 6: the value now has a producer (the `stripeEvents` maintenance pass) and a handler — and a reconcile job for incremented counters, which Phase 6 looked at and deferred with a reason (Appendix U).
+- Also later: ~~manual fulfillment holds and release~~ — built in Phase 6, see Appendix U — scheduled fulfillment (fulfillAt + "fulfill now", still unreachable: `fulfillAt` has no producer and its two banners are deliberately dead code, Appendix W), ~~moving a fulfillment order to another location~~ — built in Phase 7 wave B, see Appendix W: a shipment that has shipped nothing and holds nothing moves to another active location and its committed units move with it, under the order and stock locks, in one ledger group — ~~recording a partial manual payment~~ — built in Phase 7 wave A, see Appendix V: `markAsPaid` takes an optional amount, a part payment lands the order on PARTIALLY_PAID, and only the payment that clears the balance releases the `AWAITING_PAYMENT` hold — ~~draft-order `reserveInventoryUntil`~~ — built in Phase 7 wave B, see Appendix W: a "Reserve stock until" date on the draft editor writes it, the hold lapses through the existing sweep and `placeOrder` consumes it — VARIANTS_IN/OUT_OF_STOCK events, ~~BEST_SELLING_RECOMPUTE~~ — best-selling is a real sort from Phase 6, computed inside a cached read that each sale invalidates, so the enum value stays reserved with no handler **by design** (as does METAFIELD_CLEANUP) — ~~a STRIPE_EVENT_REPROCESS job for FAILED webhook rows (Stripe retries them for 3 days today)~~ — built in Phase 6: the value now has a producer (the `stripeEvents` maintenance pass) and a handler — and a reconcile job for incremented counters, which Phase 6 looked at and deferred with a reason (Appendix U).
 - Live Stripe verification (test card 4242, refunds visible in the Stripe dashboard) needs Stripe test keys in .env.local; the card path is covered by integration tests with a simulated Stripe client and real webhook signatures.
 
 ## Appendix K — Phase 3 as built: gift cards
@@ -2068,7 +2069,7 @@ anything else is `404 unknown_api_version`.
 - Errors are one envelope — `{ "error": { type, message, fields? } }` — with `unauthorized` 401, `forbidden` 403, `store_locked` 403, `not_found` 404, `unknown_api_version` 404, `unsupported_media_type` 415, `invalid_request` 400 (unparseable) or 422 (schema or `UserError`), `conflict` 409, `rate_limited` 429 and `server_error` 500. `UserError` messages pass through verbatim, so the API says what the admin says ("Only 2 of Blue Tee available"); a 500 returns its request id and nothing else, and logs the rest.
 - `PUT /products/{id}` and `PUT /collections/{id}` are *replaces*, because `saveProduct` and `saveCollection` are productSet-shaped and write every field they are given. So `GET` hands back `document` — the editor's own input — and `PUT` takes that document back, with every key checked for presence first. A partial body is a 422 naming what is missing, not a silent blanking: without that check, a body of `{ title, status, options, variants }` would validate and wipe the description, vendor, type, tags and SEO, and an omitted `handle` would be recomputed from the title, **changing the product's public storefront URL**. `PATCH /customers/{id}` is genuinely partial, because `customerUpdateSchema` is `.partial()` and the service writes only the keys it is sent.
 - **A replace does not replace stock.** `getProductForEdit` puts each variant's per-location `available` into the document and `saveProduct` feeds every entry to `setAvailable()`, which is an *absolute* set that writes a `CORRECTION` ledger row — so a document read before three units sold would have put those units back, and the store would believe it held stock it had already shipped. `PUT /products/{id}` therefore drops `variants[].inventory` before it saves: an existing variant keeps the levels it has, a brand-new variant still starts at 0, and stock moves only through `POST /inventory-levels`. An integration test sells between the `GET` and the `PUT` and asserts the level and the ledger are untouched.
-- **A manual collection longer than 250 products cannot be replaced.** `getCollectionForEdit` reads its products with `take: 250` (the admin editor shares that limit) while `saveCollection` deletes every product the document leaves out, so a faithful-looking round-trip would silently drop the rest. `PUT /collections/{id}` reads the collection first and answers 422 naming the count when `productsCount` is over the limit — and, on the same read, answers 404 for another store's collection instead of letting `saveCollection`'s `UserError` become a 422.
+- ~~**A manual collection longer than 250 products cannot be replaced.** `getCollectionForEdit` reads its products with `take: 250` (the admin editor shares that limit) while `saveCollection` deletes every product the document leaves out, so a faithful-looking round-trip would silently drop the rest.~~ — **the number is 5000 since Phase 7 wave B, see Appendix W**: `GET` reads through `getCollectionDocument`, whose `productIds` is complete for a CUSTOM collection, so the round trip is faithful and the ceiling is now the document schema's own `.max(5000)` rather than the editor's `take`. Unchanged: `PUT /collections/{id}` reads the collection first and answers 422 naming the count when `productsCount` is over the limit — from a cheap `getCollectionSize` pre-read, before the body is parsed, so a client doing the advertised round trip meets the sentence written for it rather than zod's — and, on the same read, answers 404 for another store's collection instead of letting `saveCollection`'s `UserError` become a 422.
 
 **Endpoints**
 - Admin: `GET|POST /products`, `GET|PUT|DELETE /products/{id}`, `GET|POST /collections`, `GET|PUT|DELETE /collections/{id}`, `GET|POST /customers`, `GET|PATCH|DELETE /customers/{id}`, `GET /orders`, `GET|PATCH /orders/{id}` (note and tags only), `GET /locations`, `GET|POST /inventory-levels`. Every one is a thin adapter over the service the admin screen calls, so cache invalidation, events and ledger rows come for free. `POST /inventory-levels` is the groundwork's `setInventoryAvailable()`, the same function the inventory action uses.
@@ -2098,7 +2099,7 @@ No OAuth, app installs or third-party apps — the merchant creates their own to
 
 **Known gaps and risks**
 - A token's scopes are a snapshot: it keeps working after the member who created it is downgraded or removed, because it belongs to the store, not the person. That matches Shopify, but revocation is the only remedy — which is why the screen shows who created each token.
-- A collection document still carries at most 250 products on `GET`, so a client cannot *read* a longer manual collection in full either; `PUT` refuses it, but the honest fix is a document read of its own without the editor's `take`.
+- ~~A collection document still carries at most 250 products on `GET`, so a client cannot *read* a longer manual collection in full either; `PUT` refuses it, but the honest fix is a document read of its own without the editor's `take`.~~ — closed for manual collections in Phase 7 wave B, see Appendix W, and by exactly the fix this line names: `getCollectionDocument` is the API's own read, so a CUSTOM collection's `document.productIds` is complete up to the 5000 `collectionInputSchema.productIds` allows, while `getCollectionForEdit` keeps its `take: 250` for the admin editor. An automated (SMART) collection still answers with the editor's 250 on purpose — `saveCollection` writes rules rather than ids for those, so the complete array would be ids nothing reads. The answer's `products` display array still stops at 250 whatever the length.
 - `DELETE` on a product, collection or customer is irreversible and skips the admin's confirmation dialogs. There is no separate delete scope: a `:write` token can destroy data, which the create-token dialog says out loud.
 - A fixed window allows up to twice the limit across a boundary, and the in-process fast path is per instance on serverless. It is abuse resistance, not a quota guarantee.
 - One write per API request on the primary (the counter). Fine at personal scale; the sweep keeps the table tiny.
@@ -2119,7 +2120,7 @@ No OAuth, app installs or third-party apps — the merchant creates their own to
 
 **Emission is a chokepoint call, not a sprinkle.** `emitWebhook(tx, storeId, topic, build)` runs inside the transaction of the write that caused it, so a rolled-back write queues nothing: the `WebhookDelivery` row and its `WEBHOOK_DELIVERY` job are written by the same transaction as the order or product. Order topics come almost entirely from `recomputeOrder`, which already loads the order before deriving status and so has both the before and the after state; `placeOrder` and `cancelOrder` pass `{ suppressWebhooks: true }` because a new order is created, not updated, and a cancelled one is cancelled. One merchant action emits at most one `orders/updated`: emissions are deduped by a key held against the transaction client itself, which is what order editing will rely on when it recomputes twice. The key is only ever held against a transaction client — marking the long-lived singleton would suppress that order's updates for the rest of the process, so outside a transaction nothing is marked and the event goes out.
 
-**Topics emitted (18 here; 21 today).** orders/create, orders/updated, orders/paid, orders/cancelled, orders/fulfilled, orders/partially_fulfilled, refunds/create, fulfillments/create, products/create, products/update, products/delete, collections/create, collections/update, collections/delete, customers/create, customers/update, customers/delete, inventory_levels/update. The rest of the Appendix A.20 list (checkouts, carts, draft orders, discounts, variants in/out of stock, inventory items, themes/publish, shop/update) and the values later areas reserved are in the Prisma enum and marked not-yet-emitted, so no later area needs an `ALTER TYPE`; the settings screen refuses them with "Shopcraft doesn't send that topic yet". Three of those reservations have since been taken: returns/create and returns/update (Appendix P) and order_edits/create (Appendix Q), which is what makes the count 21 — `EMITTED_TOPICS.length` is pinned in tests/unit/webhooks/topics.test.ts. fulfillments/update, fulfillment_events/create and order_transactions/create are still reserved and unemitted.
+**Topics emitted (18 here; ~~21~~ 23 today).** orders/create, orders/updated, orders/paid, orders/cancelled, orders/fulfilled, orders/partially_fulfilled, refunds/create, fulfillments/create, products/create, products/update, products/delete, collections/create, collections/update, collections/delete, customers/create, customers/update, customers/delete, inventory_levels/update. The rest of the Appendix A.20 list (checkouts, carts, draft orders, discounts, variants in/out of stock, inventory items, themes/publish, shop/update) and the values later areas reserved are in the Prisma enum and marked not-yet-emitted, so no later area needs an `ALTER TYPE`; the settings screen refuses them with "Shopcraft doesn't send that topic yet". Three of those reservations have since been taken: returns/create and returns/update (Appendix P) and order_edits/create (Appendix Q), which is what took the count to 21 — and Phase 7 wave B took it to 23, which is the number `EMITTED_TOPICS.length` is pinned to in tests/unit/webhooks/topics.test.ts. ~~fulfillments/update, fulfillment_events/create and order_transactions/create are still reserved and unemitted.~~ — **23 since Phase 7 wave B, see Appendix W**: fulfillments/update (from `updateTracking` and `cancelFulfillment`) and fulfillment_events/create (from `addFulfillmentEvent`) are emitted, and `orders/updated` still fires beside both, because the rule above only lets a specific topic stand in when no money column moved. order_transactions/create alone is still reserved and unemitted, for want of a `recordTransaction()` chokepoint.
 
 Things a reviewer would otherwise have to find out the hard way:
 - `orders/updated` also fires for writes that never reach `recomputeOrder` — the order note, tags, archive/unarchive, tracking edits and delivery-progress events — and for a *regression*: `cancelFulfillment` takes an order from fulfilled back to partly or not fulfilled, which is an update, not progress. `orders/fulfilled` and `orders/partially_fulfilled` are only emitted when fulfillment actually moves forward.
@@ -2654,10 +2655,16 @@ Stripe settles seconds later recomputes the order again and emits its own `order
 the money really did leave then. The count is asserted in an integration test (manual payments, so
 nothing settles later) that subscribes to all three topics.
 
-**Left out on purpose.** Shipping lines (adding, removing, re-rating, or changing the delivery
+**Left out on purpose.** ~~Shipping lines (adding, removing, re-rating, or changing the delivery
 method or pickup location: a `ShippingLine` carries tax lines, SHIPPING-class allocations and
 `currentDiscountedPrice` the refund engine reads, and re-rating means running Appendix G against a
-frozen address). Discounts — no code is re-evaluated, none is added or removed, and added units get
+frozen address).~~ — **adding one is built since Phase 7 wave B, see Appendix W**: an edit may add a
+single custom `ShippingLine` at a price the merchant types, with its own `TaxLine` rows at the
+order's stored rates, moving both halves of every total it touches; an order carrying a SHIPPING-class
+discount, a second shipping line or PICK_UP delivery refuses it and says why. The rest of that
+sentence stands — removing a line through the edit screen (refunding shipping already covers it),
+re-rating against Appendix G, and changing the delivery method or pickup location are all still out,
+for the reasons it gives. Discounts — no code is re-evaluated, none is added or removed, and added units get
 none. Price overrides and custom non-catalogue lines (that is what draft orders are for). Raising an
 existing line's quantity in place. Editing fulfilled units, cancelled orders, or a line through a
 CLOSED/CANCELLED fulfillment order. Charging the difference automatically — there are no vaulted
@@ -2745,7 +2752,7 @@ What the three share landed first, in one commit:
 - **`incoming` is not a term of on-hand**, and that rule now lives on `model InventoryLevel` as a `///` comment. It was in Appendix D and inside the `onHand` expression in `listInventoryRows` and nowhere else; transfers is the first writer of that column in this app's history, so the rule belongs where the columns are. `InventoryReason` in `src/server/modules/inventory/index.ts` was widened with `MOVEMENT_CREATED | MOVEMENT_UPDATED | MOVEMENT_RECEIVED | MOVEMENT_CANCELED` — all four have been in the Postgres enum since the init migration; only the TypeScript union blocked them.
 - **`src/components/admin/nav.ts` and `src/server/modules/staff/activity-subjects.ts` were written once**, for all three areas: Products gains Transfers and Reviews; Marketing gains `resource: "customers"` and a Campaigns child; `ACTIVITY_SUBJECTS` gains the TRANSFER subject and `subjectPath` its case (the switch has no `default`, so omitting it is a typecheck failure — the only free guard here, since `subjectLabel` and `subjectResource` fall back silently); `STORE_ACTION_PATHS` gains `["campaign", "/marketing/campaigns"]`. The Phase 5 rule "no area edits these two files" becomes "no area edits them *after* groundwork". ~~`phaseFor.marketing = 5` stays in the `[...section]` catch-all: the real routes shadow `/marketing` and `/marketing/campaigns`, but an unrouted `/marketing/anything-else` still falls through, so the entry is the correct fallback label rather than dead code.~~ — false since Phase 7, see Appendix V: the `[...section]` catch-all and the other three placeholder routes are deleted, and an unrouted `/marketing/anything-else` is a real 404. One existing screen does change behaviour here, which is worth saying out loud: Marketing was the only top-level entry with no `resource`, so `adminNav.filter(allowed)` showed it to every staff member, and it is now hidden from one without ~~`customers:read`~~ — `marketing:read` since Phase 7 (Appendix V). The campaigns e2e asserts the new gating; no suite covered the old.
 - **The queue rule both queue-driven designs broke**, written down beside `enqueue()` and generalised as `claimAndEnqueue()` in `src/server/jobs/scan.ts`: `enqueue()`'s uniqueKey upsert sets `attempts: 0`, a fresh `runAt` and `lastError: null` unconditionally, so a scan that re-arms the same key every drain resets the exponential backoff and the `maxAttempts` ceiling forever and the job can never reach FAILED. A scan must claim its unit of work with a status-guarded `updateMany` in the same transaction and enqueue only when `claimed.count`. `scheduleAbandonedCheckoutEmails` (`src/server/modules/checkout/maintenance.ts`) is the working precedent. A job that re-enqueues *itself* to continue is the same rule from the other side: write the batch down — advance the cursor, move the rows off PENDING — before arming the next one, or a crash replays it.
-- **Cache tags**: `tags.reviews(storeId)` and `tags.productReviews(productId)`, deliberately not folded into `tags.product()` so publishing a review does not expire the product catalogue read. Campaigns invalidate **nothing** — no `"use cache"` read under `src/app/(platform)` depends on a campaign — which is recorded here rather than left as a silence.
+- **Cache tags**: ~~`tags.reviews(storeId)` and `tags.productReviews(productId)`, deliberately not folded into `tags.product()` so publishing a review does not expire the product catalogue read.~~ — **one tag since Phase 7 wave B, see Appendix W**: both storefront reads carry `tags.productReviews(productId)` alone and `invalidateReviews` expires only the products it is given, because the store-wide tag expired every product's cached review summary for a read that does not exist. `tags.reviews` stays in `src/server/cache.ts` as a reserved key passed to no `cacheTag`, and a source scan holds the reservation. The rest stands: neither tag is folded into `tags.product()`, so publishing a review does not expire the product catalogue read. Campaigns invalidate **nothing** — no `"use cache"` read under `src/app/(platform)` depends on a campaign — which is recorded here rather than left as a silence.
 - **`anonKeyFromHeaders(headers, namespace = "anon")`** was extracted from `anonKey(request)`, which now delegates, so the existing `"anon:"` key string and its unit test are byte-for-byte unchanged and a Server Action (which has `Headers`, not a `Request`) can key the same hashed window under its own namespace. Namespacing matters because `/api/storefront/search` spends `anon:` at 600 a minute.
 - **Picker props, once**: `ProductPicker` gains `availableLabel?: string` (default "Available") so a transfer can say "Available at Shop" and never imply store-wide stock; `ResourcePicker` gains `mode: "single"` — a radio list that still hands back an array of zero or one — **and the `search` prop it did not have**, without which single-select is useless to the area that asked for it: the dialog hard-called module-local actions gated on `discounts:write` and `products:read`, and a customers-gated campaign screen holds neither, so it would have had to reopen the file. The two `search` props are **not the same shape**, which is the thing to get right: `ProductPicker`'s takes and returns a **bare array** (its two actions do their own `requireStore()` and return raw rows, so a caller must not wrap one in `guarded()`), while `ResourcePicker`'s returns an **`ActionResult`** (its collection and customer actions run inside `guarded()`, and the dialog prints the `error` where the results would be). Both effects depend on the identity of `search`, so a caller that closes over anything memoizes it with `useCallback`.
 - **Email signatures first**, so both areas write against the final shape: `EmailLayout` gains an optional `footer` node (every existing caller keeps today's reply-to line, which is the wrong sentence under bulk mail), and `SendEmailInput` gains optional `headers`, forwarded to Resend and nodemailer and written into `.data/mail/*.json` so an e2e can assert `List-Unsubscribe`. An existing caller's mail file is unchanged, because an absent `headers` is absent from the JSON.
@@ -3025,8 +3032,9 @@ design keyed uniqueness on `(productId, lower(email))` and called it a spam cont
 bot varies the address and the index never fires, while a stranger who types a real customer's
 address occupies that customer's slot until staff delete the row — and the refusal message answers
 "has this address reviewed this product?" for anything typed. **Uniqueness follows what is proven.**
-A signed-in customer gets one review per product, and a second attempt is a `UserError` ("You've
-already reviewed this product") rather than a P2002 escaping as a 500. Two guests typing the same
+A signed-in customer gets one review per product, and a second attempt is a `UserError` (~~"You've
+already reviewed this product"~~ — since Phase 7 wave B it ends "You can edit or remove your review
+in your account.", see Appendix W) rather than a P2002 escaping as a 500. Two guests typing the same
 address both get a row, both PENDING, and staff see both.
 
 Nothing is denormalized onto `Product`: the summary is one `groupBy` over published rows, so the
@@ -3089,8 +3097,9 @@ summary (average to one decimal, star row, count, optional 5→1 bars), the most
 reviews with the store's reply, and the form. Its settings are heading, `reviews_to_show` (3–20,
 default 5), `show_breakdown` and `show_form`. Both reads go through
 `src/server/storefront/reviews.ts`: `"use cache"` + `cacheLife("hours")` +
-`cacheTag(tags.reviews(storeId), tags.productReviews(productId))`, so the section is as static as the
-rest of the product page and moderating a review is what expires it. Nothing in the section touches
+~~`cacheTag(tags.reviews(storeId), tags.productReviews(productId))`~~ `cacheTag(tags.productReviews(productId))`
+since Phase 7 wave B (Appendix W — the store-wide tag is now reserved and passed to no `cacheTag`), so
+the section is as static as the rest of the product page and moderating a review is what expires it. Nothing in the section touches
 `cookies()` or `headers()` — which is also why a signed-in visitor's name is not pre-filled.
 
 The product page gains `aggregateRating` **only** when the published PRODUCT template really contains
@@ -5268,226 +5277,330 @@ Twenty items were confirmed real and then not built. Each is written here with t
 carved and why it waits, so the next wave can start from this file rather than from the original
 note — several of which described a tree that has since moved.
 
-**`unemitted-webhook-topics`** (webhooks/API, M). The v1 is the two fulfillment topics whose event
-already happens and whose payload already exists: emit `FULFILLMENTS_UPDATE` from `updateTracking` and
-`cancelFulfillment`, reusing `fulfillmentPayload`, and `FULFILLMENT_EVENTS_CREATE` from the one
-`fulfillmentEvent.create` in `addFulfillmentEvent` with a ~10-line builder over the row. Both keep the
-existing `emitOrderUpdated` beside them — Appendix M's rule is that a specific topic only stands in for
-`orders/updated` when no money column moved, and neither of these is that case. Explicitly out:
-`order_transactions/create`, because there is no chokepoint (14 `orderTransaction.create` sites across
-three modules, so it needs a `recordTransaction()` helper first and a payload that strips
-`paymentDetails`, `accountNumber` and `createdByUserId`), and the 21 other `notYet(...)` topics, which
-have no write path instrumented at all. Postponed because a merchant would barely notice: both
+**Fifteen of those twenty were then built, as wave B — see Appendix W.** Each of the fifteen is
+struck below, with a pointer and a clause naming what its v1 cut, because a postponement that turned
+out to be wrong is worth keeping beside the thing that proved it wrong; nothing here was deleted.
+The five that still wait keep their entries whole and carry the reason, re-audited at the top of
+wave B, at the end of each.
+
+**`unemitted-webhook-topics`** (webhooks/API, M). ~~The v1 is the two fulfillment topics whose event
+already happens and whose payload already exists: emit `FULFILLMENTS_UPDATE` from `updateTracking`
+and `cancelFulfillment`, reusing `fulfillmentPayload`, and `FULFILLMENT_EVENTS_CREATE` from the one
+`fulfillmentEvent.create` in `addFulfillmentEvent` with a ~10-line builder over the row. Both keep
+the existing `emitOrderUpdated` beside them — Appendix M's rule is that a specific topic only stands
+in for `orders/updated` when no money column moved, and neither of these is that case. Explicitly
+out: `order_transactions/create`, because there is no chokepoint (14 `orderTransaction.create` sites
+across three modules, so it needs a `recordTransaction()` helper first and a payload that strips
+`paymentDetails`, `accountNumber` and `createdByUserId`), and the 21 other `notYet(...)` topics,
+which have no write path instrumented at all. Postponed because a merchant would barely notice: both
 fulfillment writes are already announced as `orders/updated`, so a receiver hears about every one of
 them today, just with an order-shaped payload; and the settings screen refuses the rest honestly
-rather than accepting a subscription and dropping deliveries.
+rather than accepting a subscription and dropping deliveries.~~ — **built in wave B, see Appendix
+W**: its v1 cut `order_transactions/create`, which has no chokepoint (14 `orderTransaction.create`
+sites across three modules, so it needs a `recordTransaction()` helper and a payload that strips
+three fields), and the twenty other `notYet(…)` topics, which still have no write path instrumented
+at all.
 
-**`webhook-subscription-fine-print`** (webhooks/API, S). Almost all of it should stay out permanently
-unless something subscribes: `includeFields`, `metafieldNamespaces` and `filter` (reserved columns read
-nowhere), per-subscription `apiVersion` pinning (there is exactly one version), custom headers,
-per-endpoint auth beyond the HMAC, batching, compression and ordering. Replay stays out because it is
-**impossible as designed**, not merely unbuilt: `runWebhookMaintenance()` deletes SUCCEEDED deliveries
-after 7 days and everything after 30, so there is no past to replay from without a durable event log
-that does not exist. The three reserved columns should not be dropped either — a migration for zero
-behaviour change, the same call Phase 6 made for the two reserved `JobType` values. The one part with
-bite, if a lead ever wants it: give the subscriptions cache a short negative TTL (keep 30 s when the
-store has subscriptions, drop to ~5 s when the cached topic set is empty) so a brand-new endpoint on a
-second serverless instance starts receiving in seconds, and say the window out loud in the
-Add-endpoint panel. It buys 25 seconds, which is why it waits.
+**`webhook-subscription-fine-print`** (webhooks/API, S). ~~Almost all of it should stay out
+permanently unless something subscribes: `includeFields`, `metafieldNamespaces` and `filter`
+(reserved columns read nowhere), per-subscription `apiVersion` pinning (there is exactly one
+version), custom headers, per-endpoint auth beyond the HMAC, batching, compression and ordering.
+Replay stays out because it is **impossible as designed**, not merely unbuilt:
+`runWebhookMaintenance()` deletes SUCCEEDED deliveries after 7 days and everything after 30, so
+there is no past to replay from without a durable event log that does not exist. The three reserved
+columns should not be dropped either — a migration for zero behaviour change, the same call Phase 6
+made for the two reserved `JobType` values. The one part with bite, if a lead ever wants it: give
+the subscriptions cache a short negative TTL (keep 30 s when the store has subscriptions, drop to ~5
+s when the cached topic set is empty) so a brand-new endpoint on a second serverless instance starts
+receiving in seconds, and say the window out loud in the Add-endpoint panel. It buys 25 seconds,
+which is why it waits.~~ — **built in wave B, see Appendix W**: only the one part with bite was
+built — the short empty-set TTL, now `WEBHOOK_CACHE_EMPTY_TTL_MS` at 5 s beside the 30 s
+`WEBHOOK_CACHE_TTL_MS`, with the created-endpoint panel saying so. Everything else in this entry
+stayed out and stays out unless something subscribes: `includeFields`, `metafieldNamespaces`,
+`filter` (the three reserved columns are kept, not dropped), per-subscription `apiVersion`, custom
+headers, per-endpoint auth beyond the HMAC, batching, compression, ordering, and replay, which is
+impossible as designed rather than merely unbuilt.
 
-**`api-surface-gaps`** (webhooks/API, S). The breadth half is a wave, not a v1, and nothing calls the
-API — fulfillment, refund, capture, cancellation, draft-order, discount, gift-card, metafield, file,
-theme, webhook-subscription, return, transfer, review and order-editing endpoints, order creation and
-cursor pagination all stay out. The one carveable v1 is the **collection read cap**: give
-`GET /api/admin/{version}/collections/{id}` a document read whose `productIds` is complete rather than
-the admin editor's first 250, then drop the 422 `PUT` raises for a manual collection over 250, since
-the round-trip becomes faithful; the ceiling moves to the 5000 `collectionSchema.productIds` already
-allows, and past that a refusal worded for 5000. The `products` array in the answer keeps its 250 cap
-— it is display data a client does not send back. Postponed because the admin UI covers every one of
-these operations and nothing is silently lost today: `PUT` already answers 422 naming the count rather
-than dropping products.
+**`api-surface-gaps`** (webhooks/API, S). ~~The breadth half is a wave, not a v1, and nothing calls
+the API — fulfillment, refund, capture, cancellation, draft-order, discount, gift-card, metafield,
+file, theme, webhook-subscription, return, transfer, review and order-editing endpoints, order
+creation and cursor pagination all stay out. The one carveable v1 is the **collection read cap**:
+give `GET /api/admin/{version}/collections/{id}` a document read whose `productIds` is complete
+rather than the admin editor's first 250, then drop the 422 `PUT` raises for a manual collection
+over 250, since the round-trip becomes faithful; the ceiling moves to the 5000
+`collectionSchema.productIds` already allows, and past that a refusal worded for 5000. The
+`products` array in the answer keeps its 250 cap — it is display data a client does not send back.
+Postponed because the admin UI covers every one of these operations and nothing is silently lost
+today: `PUT` already answers 422 naming the count rather than dropping products.~~ — **built in wave
+B, see Appendix W**: only the collection read cap was built, and everything else in the cluster was
+cut — the fulfillment, refund, capture, cancellation, draft-order, discount, gift-card, metafield,
+file, theme, webhook-subscription, return, transfer, review and order-editing endpoints, order
+creation and cursor pagination, plus raising the answer's own 250-row `products` display cap. The
+ceiling moved to 5000 and a CUSTOM collection longer than that still cannot be replaced over the
+API.
 
 **`webhook-dns-rebind`** (webhooks/API, M). Do not build, and do not re-raise — this is a Phase 6
 decision restated. If the trigger fires (the owner invites staff holding `settings:write`, or a
 deployment is left on `PLATFORM_SIGNUP_MODE=open`), the v1 is to pin the delivery connection to the
 address `assertDeliverableUrl` already validated and nothing else: replace the single `fetch` in
-`webhooks/deliver.ts` with a `node:https`/`node:http` request carrying a `lookup` callback that hands
-back only the checked address, keeping the timeout, the manual-redirect refusal, the 2 KB response cap
-and every header. No dispatcher, no new dependency, no change to the URL guard or the save-time check,
-and no multi-address retry — the queue retries anyway. One caveat handed back rather than hidden:
-`.env.example` ships `PLATFORM_SIGNUP_MODE=open`, so invite-only is an operational step
-`docs/DEPLOY.md` tells the owner to take, not a property of the tree, and this deferral's premise
-becomes true at deploy time.
+`webhooks/deliver.ts` with a `node:https`/`node:http` request carrying a `lookup` callback that
+hands back only the checked address, keeping the timeout, the manual-redirect refusal, the 2 KB
+response cap and every header. No dispatcher, no new dependency, no change to the URL guard or the
+save-time check, and no multi-address retry — the queue retries anyway. One caveat handed back
+rather than hidden: `.env.example` ships `PLATFORM_SIGNUP_MODE=open`, so invite-only is an
+operational step `docs/DEPLOY.md` tells the owner to take, not a property of the tree, and this
+deferral's premise becomes true at deploy time. **Still waiting after wave B, and restated rather
+than reversed.** The residual TOCTOU is real, but registering an endpoint needs `settings:write` on
+a store, signup is invite-only and there is no HTTP surface for it, so the only actors are the owner
+and the staff the owner invited. The trigger above is unchanged and worth repeating: the moment the
+owner invites staff holding `settings:write`, or a deployment is left on
+`PLATFORM_SIGNUP_MODE=open`, build the carved v1. Against it, that v1 replaces the single `fetch` on
+the live delivery path for zero behaviour change in this deployment — the kind of swap that earns a
+trigger rather than a slot.
 
-**`cart-merge-on-login`** (storefront/customers, M). The skeptical finding changes the item: **the
-stated harm does not happen.** The cart cookie is `cart_{storeId}`, per browser per store, and nothing
-in the login path touches it — `completeCustomerLogin` calls `recordCustomerLogin` and `refresh()` and
-no more — so a guest who fills a cart and signs in keeps that cart whole. What is genuinely missing is
-a cart that follows a customer to a second browser, and `Cart.customerId` is written only by
-`syncCheckoutCustomer` from the checkout page, so a merge would today only ever find an old cart that
-reached checkout. The v1 if it is ever built: on a successful login, link the cookie cart to the
-customer immediately, and fold the lines of the customer's most recent *other* ACTIVE cart into it,
-marking that loser MERGED. Out: cross-device live sync, a cart that survives the cookie being cleared,
-merging discount codes, gift cards, delivery selection or addresses (only `CartLine` rows move), and
-any merge on logout. Postponed because the cost is one re-add on a second device.
+**`cart-merge-on-login`** (storefront/customers, M). ~~The skeptical finding changes the item: **the
+stated harm does not happen.** The cart cookie is `cart_{storeId}`, per browser per store, and
+nothing in the login path touches it — `completeCustomerLogin` calls `recordCustomerLogin` and
+`refresh()` and no more — so a guest who fills a cart and signs in keeps that cart whole. What is
+genuinely missing is a cart that follows a customer to a second browser, and `Cart.customerId` is
+written only by `syncCheckoutCustomer` from the checkout page, so a merge would today only ever find
+an old cart that reached checkout. The v1 if it is ever built: on a successful login, link the
+cookie cart to the customer immediately, and fold the lines of the customer's most recent *other*
+ACTIVE cart into it, marking that loser MERGED. Out: cross-device live sync, a cart that survives
+the cookie being cleared, merging discount codes, gift cards, delivery selection or addresses (only
+`CartLine` rows move), and any merge on logout. Postponed because the cost is one re-add on a second
+device.~~ — **built in wave B, see Appendix W**: its v1 cut cross-device live sync, a cart that
+survives the cookie being cleared, merging anything but `CartLine` rows (no discount codes, gift
+cards, delivery selection, addresses or note), any merge on logout, and telling the shopper about a
+line the merge dropped or clamped. It also gained a refusal the entry did not foresee: a cart whose
+card payment has moved past cancelling is never a loser.
 
-**`review-customer-cannot-edit`** (storefront/customers, M). The v1 is a fourth account section,
-`/account/reviews`, listing the signed-in customer's own reviews with two actions: a revision rewrites
-rating/title/body and sends the row back to PENDING (clearing `publishedAt`, which the
+**`review-customer-cannot-edit`** (storefront/customers, M). ~~The v1 is a fourth account section,
+`/account/reviews`, listing the signed-in customer's own reviews with two actions: a revision
+rewrites rating/title/body and sends the row back to PENDING (clearing `publishedAt`, which the
 `Review_published_pair` CHECK requires), so published text cannot be swapped without the merchant
 seeing it; a withdrawal deletes the row, which also frees the customer to review that product again.
-Out: editing `authorName` or `email` (they are the identity the moderation queue trusts), any edit for
-a review left while signed out (there is no `customerId` to prove ownership, and an emailed token is a
-whole auth surface), an edit history, and any staff notification — the queue's PENDING badge is the
-signal. Postponed because nobody is stuck: staff deleting a review both removes the text and re-opens
-the one-per-product slot. The real wart it would also fix is that a customer who already reviewed a
-product is still shown the full form and only learns on submit.
+Out: editing `authorName` or `email` (they are the identity the moderation queue trusts), any edit
+for a review left while signed out (there is no `customerId` to prove ownership, and an emailed
+token is a whole auth surface), an edit history, and any staff notification — the queue's PENDING
+badge is the signal. Postponed because nobody is stuck: staff deleting a review both removes the
+text and re-opens the one-per-product slot. The real wart it would also fix is that a customer who
+already reviewed a product is still shown the full form and only learns on submit.~~ — **built in
+wave B, see Appendix W**: its v1 cut editing `authorName` or `email`, any edit for a review left
+while signed out, an edit history and any staff notification — and the wart this entry names last is
+cut too: the product page still shows the full form to a customer who has already reviewed that
+product, because that section is a cached render that reads neither cookies nor headers. It fails
+usefully now instead, pointing at the account page.
 
-**`blog-comments`** (storefront/customers, L). The cheapest honest move now is ~30 minutes and is not
-the feature: **stop the admin offering a setting that means nothing.** The blogs manager lets a
+**`blog-comments`** (storefront/customers, L). ~~The cheapest honest move now is ~30 minutes and is
+not the feature: **stop the admin offering a setting that means nothing.** The blogs manager lets a
 merchant choose "Comments appear right away" and nothing ever appears — either drop the three-option
-control to the truth or label it "Comments (not available yet)". If comments are ever built, the v1 is
-one `article-comments` section on the ARTICLE template with a name/email/body form, a `Comment` row
-whose status derives from the blog's `commentPolicy` (CLOSED refuses, MODERATED → PENDING,
+control to the truth or label it "Comments (not available yet)". If comments are ever built, the v1
+is one `article-comments` section on the ARTICLE template with a name/email/body form, a `Comment`
+row whose status derives from the blog's `commentPolicy` (CLOSED refuses, MODERATED → PENDING,
 AUTO_PUBLISHED → PUBLISHED), published comments under the post, and an admin queue built from the
-reviews index. Out of that v1: threading, author editing, a staff email on each comment (it needs a new
-`NotificationKind` and therefore a migration), any spam service, comment counts, comment RSS and
-per-article policy overrides. Postponed because a whole public surface with abuse handling is a wave of
-its own, and comment spam is a cost the merchant pays for ever.
+reviews index. Out of that v1: threading, author editing, a staff email on each comment (it needs a
+new `NotificationKind` and therefore a migration), any spam service, comment counts, comment RSS and
+per-article policy overrides. Postponed because a whole public surface with abuse handling is a wave
+of its own, and comment spam is a cost the merchant pays for ever.~~ — **built in wave B, see
+Appendix W**: only the honest half was built — the admin stopped offering the setting, and the
+screen says comments are not available. The comment feature behind that copy is cut entire: no
+`article-comments` section, no submit path, no moderation queue, and no staff email per comment,
+which would need a new `NotificationKind` and therefore a migration. `Comment` and `CommentStatus`
+stay in the schema with no reader and no writer, by design.
 
-**`sitemap-pagination`** (storefront/customers, M). A personal-use store does not need this and should
-not pay for it: the protocol limit is 50,000 URLs or 50 MB and this store type will not approach a
-tenth of that. The v1 if ever: `generateSitemaps()` in `src/app/sitemap.ts` returning ids from a count,
-with `getSitemapEntries(storeId, { skip, take })` paging in ~40k chunks, which is the only supported
-way to split a Next metadata sitemap. Out even then: path-mode sitemaps (unserved on purpose),
-image/video/news extensions, and a hand-written index route. The one cheap thing, **if and only if that
-file is opened for another reason**: a `take: 45_000` on each of the five `findMany` calls plus a
-`console.warn` when one comes back full, so the day it matters is a log line rather than silence.
-Building it now would also cost the sitemap's one real asset — the `"use cache"` read with four tags
-would have to be re-tagged per page or lose its single-invalidation property.
+**`sitemap-pagination`** (storefront/customers, M). A personal-use store does not need this and
+should not pay for it: the protocol limit is 50,000 URLs or 50 MB and this store type will not
+approach a tenth of that. The v1 if ever: `generateSitemaps()` in `src/app/sitemap.ts` returning ids
+from a count, with `getSitemapEntries(storeId, { skip, take })` paging in ~40k chunks, which is the
+only supported way to split a Next metadata sitemap. Out even then: path-mode sitemaps (unserved on
+purpose), image/video/news extensions, and a hand-written index route. The one cheap thing, **if and
+only if that file is opened for another reason**: a `take: 45_000` on each of the five `findMany`
+calls plus a `console.warn` when one comes back full, so the day it matters is a log line rather
+than silence. Building it now would also cost the sitemap's one real asset — the `"use cache"` read
+with four tags would have to be re-tagged per page or lose its single-invalidation property. **Still
+waiting after wave B**, for a design cost rather than for scale: paging would cost
+`getSitemapEntries`' one cached read with its four tags, which any content edit expires in a single
+invalidation, and would need `orderBy: { id: "asc" }` added to five queries that do not order at all
+today, without which page boundaries shift between requests. The cheap guard-rail above is still
+worth folding in the next time that file is opened for another reason — no wave B item opened it.
 
-**`campaign-market-pricing-in-email`** (marketing/markets/analytics, M). The v1 is to price the
-featured block per recipient: resolve each recipient's country from their default `MailingAddress`, map
-it through `pickMarket`, and apply `marketPrice` and display currency inside the per-recipient render —
-the send loop already builds one email per recipient, so the shape is there. Out: per-market bodies or
-subjects, a market picker in the editor, per-market availability, and any special handling for a
-recipient with no address (they keep the base price, covered by the editor's existing warning).
-Postponed because it cannot fire here — one ACTIVE market, 0 bps, no currency, and no campaigns — and
-the editor already prints "Prices here are your base prices…" whenever a repricing market exists.
-Building it also needs a decision this wave could not make: whether a campaign's price is a promise,
-and what happens when the recipient's IP country disagrees with their saved address.
+**`campaign-market-pricing-in-email`** (marketing/markets/analytics, M). ~~The v1 is to price the
+featured block per recipient: resolve each recipient's country from their default `MailingAddress`,
+map it through `pickMarket`, and apply `marketPrice` and display currency inside the per-recipient
+render — the send loop already builds one email per recipient, so the shape is there. Out:
+per-market bodies or subjects, a market picker in the editor, per-market availability, and any
+special handling for a recipient with no address (they keep the base price, covered by the editor's
+existing warning). Postponed because it cannot fire here — one ACTIVE market, 0 bps, no currency,
+and no campaigns — and the editor already prints "Prices here are your base prices…" whenever a
+repricing market exists. Building it also needs a decision this wave could not make: whether a
+campaign's price is a promise, and what happens when the recipient's IP country disagrees with their
+saved address.~~ — **built in wave B, see Appendix W**: its v1 cut the market's
+`displayCurrency`/`displayRate` presentment — only `priceAdjustmentBps` is applied, so an adjusted
+email still prints the store's currency — as well as per-market bodies or subjects, a market picker,
+per-market availability and any use of the recipient's IP country. This entry's closing sentence is
+also stale: the editor no longer prints "Prices here are your base prices…", it says which price
+each subscriber is quoted and warns that the page they land on is priced for wherever they are
+browsing from.
 
-**`review-staff-email-digest`** (marketing/markets/analytics, S). The honest v1 is a **throttle, not a
-digest**: cap `STAFF_NEW_REVIEW` to one email per store per hour and have that email say how many
-reviews are waiting, using the existing `consume()` window rather than a new job type or notification
-kind. A real digest — hold reviews, batch on a schedule, render a multi-review template — is a second
-thing and stays out. Postponed because the ceiling is real but remote (`REVIEWS_PER_STORE_PER_MINUTE`
-is 60, and this store has zero reviews) and the Settings toggle stops the burst in one click.
+**`review-staff-email-digest`** (marketing/markets/analytics, S). ~~The honest v1 is a **throttle,
+not a digest**: cap `STAFF_NEW_REVIEW` to one email per store per hour and have that email say how
+many reviews are waiting, using the existing `consume()` window rather than a new job type or
+notification kind. A real digest — hold reviews, batch on a schedule, render a multi-review template
+— is a second thing and stays out. Postponed because the ceiling is real but remote
+(`REVIEWS_PER_STORE_PER_MINUTE` is 60, and this store has zero reviews) and the Settings toggle
+stops the burst in one click.~~ — **built in wave B, see Appendix W**: the throttle was built and
+the digest behind it was cut: nothing is held back and re-sent, there is no batching schedule and no
+multi-review template. What the held reviews have instead is the moderation queue and the count in
+the next email.
 
-**`markets-vs-shipping-zone-drift`** (marketing/markets/analytics, S). The v1 is one read and one line
-of copy on Settings › Markets: compute the countries the store ships to with the checkout's own rule
-and print an inline warning on any market card naming a country outside it. Nothing more — no
+**`markets-vs-shipping-zone-drift`** (marketing/markets/analytics, S). ~~The v1 is one read and one
+line of copy on Settings › Markets: compute the countries the store ships to with the checkout's own
+rule and print an inline warning on any market card naming a country outside it. Nothing more — no
 auto-creating a zone, no blocking the save, no province-level check, and no warning in the other
 direction, since a shipping zone with no market is normal. Postponed because it would be permanently
-silent here: `shippingCountries` returns every country as soon as any zone is rest-of-world, and this
-store has one. Worth doing when Markets is next opened for another reason.
+silent here: `shippingCountries` returns every country as soon as any zone is rest-of-world, and
+this store has one. Worth doing when Markets is next opened for another reason.~~ — **built in wave
+B, see Appendix W**: its v1 cut auto-creating a zone, blocking the save, a province-level check and
+any warning in the other direction — and, as this entry predicted, the warning is permanently silent
+on a store with a rest-of-world zone, so it is proved against a throwaway store rather than by a
+browser spec.
 
-**`metafield-value-editors`** (catalog/theme/settings, M). The v1 ends the dead end on the three owner
-types that already have a page and a stable id — add `<MetafieldsCard>` to Settings › General (SHOP),
-the location page and the draft order page — and flips PRODUCTVARIANT to `available: false`, which
-makes Settings › Custom data show it with the "Coming later" badge the page already renders. Out: a
-per-variant editor (variants are rows in a dialog whose draft rows may have no id yet, so its card
-would need save semantics that fight the form's save bar), PAGE/ARTICLE/BLOG/MARKET/DISCOUNT, and any
-storefront or API read of metafield values. Postponed because the payoff is thin: metafield *values*
-are read by nothing outside that admin card — no storefront, neither HTTP API — so what the v1 gives a
-merchant back is a note only the admin shows. **If a later wave wants the ten-minute version, the
-`available: false` flip alone is honest and costs four lines.**
+**`metafield-value-editors`** (catalog/theme/settings, M). ~~The v1 ends the dead end on the three
+owner types that already have a page and a stable id — add `<MetafieldsCard>` to Settings › General
+(SHOP), the location page and the draft order page — and flips PRODUCTVARIANT to `available: false`,
+which makes Settings › Custom data show it with the "Coming later" badge the page already renders.
+Out: a per-variant editor (variants are rows in a dialog whose draft rows may have no id yet, so its
+card would need save semantics that fight the form's save bar), PAGE/ARTICLE/BLOG/MARKET/DISCOUNT,
+and any storefront or API read of metafield values. Postponed because the payoff is thin: metafield
+*values* are read by nothing outside that admin card — no storefront, neither HTTP API — so what the
+v1 gives a merchant back is a note only the admin shows. **If a later wave wants the ten-minute
+version, the `available: false` flip alone is honest and costs four lines.**~~ — **built in wave B,
+see Appendix W**: its v1 cut the per-variant editor (PRODUCTVARIANT is now `available: false` and
+shows the "Coming later" badge), PAGE/ARTICLE/BLOG/MARKET/DISCOUNT, and any storefront or HTTP-API
+read of metafield values — so this entry's own "the payoff is thin" verdict still holds: the values
+are read by nothing outside the admin card.
 
-**`theme-templates-not-editable`** (catalog/theme/settings, L). The v1 is CUSTOMERS_ACCOUNT and
-CUSTOMERS_LOGIN only: add those two kinds to `TEMPLATE_KINDS`, give each a default template holding one
-new section type rendering exactly today's React, and wrap the pages in `<RenderTemplate>` so a
+**`theme-templates-not-editable`** (catalog/theme/settings, L). ~~The v1 is CUSTOMERS_ACCOUNT and
+CUSTOMERS_LOGIN only: add those two kinds to `TEMPLATE_KINDS`, give each a default template holding
+one new section type rendering exactly today's React, and wrap the pages in `<RenderTemplate>` so a
 merchant can add sections above and below. Out: GIFT_CARD and METAOBJECT — **there is no storefront
 route for either**, so those are new features rather than missing templates — CUSTOMERS_ORDER and
 CUSTOMERS_ADDRESSES until the pattern is proven, and any settings on the account section itself.
-Postponed because nothing is broken: the account pages already render inside the shop layout with the
-theme's header, footer and CSS variables, so what is missing is section composability on four
-low-traffic pages, for an operator who is also the developer.
+Postponed because nothing is broken: the account pages already render inside the shop layout with
+the theme's header, footer and CSS variables, so what is missing is section composability on four
+low-traffic pages, for an operator who is also the developer.~~ — **built in wave B, see Appendix
+W**: its v1 was cut in half again, to CUSTOMERS_ACCOUNT alone: CUSTOMERS_LOGIN and four other kinds
+— GIFT_CARD, METAOBJECT, CUSTOMERS_ORDER and CUSTOMERS_ADDRESSES — stay out, and so do settings on
+the account section itself. CUSTOMERS_LOGIN was cut for a concrete reason rather than for size: wave
+A put a conditional "why we are asking" banner on that page, and moving it into a section would
+either lose the banner or make a theme section read a checkout setting.
 
-**`menu-metaobject-link`** (catalog/theme/settings, S). **Nothing to build until a metaobject entry has
-a storefront URL.** The gap is real — `MENU_ITEM_TYPES` lists 12 of the schema's 13 values — but the
-original justification ("a plain URL item reaches the same page today") is wrong in the merchant's
-favour, because there is no page: nothing under the storefront knows the word metaobject, and such an
-item would fall through `urlFor`'s default to `/`. When a destination exists, the v1 is: add
-METAOBJECT to `MENU_ITEM_TYPES`, add a `case` to `urlFor` resolving entry id to
-`/{definition-handle}/{entry-handle}`, load the entries in `resolveMenu`'s existing `Promise.all`, and
-add it to the editor's pickable list. Shipping the enum value alone would ship a nav item that
-silently links to the home page.
+**`menu-metaobject-link`** (catalog/theme/settings, S). **Nothing to build until a metaobject entry
+has a storefront URL.** The gap is real — `MENU_ITEM_TYPES` lists 12 of the schema's 13 values — but
+the original justification ("a plain URL item reaches the same page today") is wrong in the
+merchant's favour, because there is no page: nothing under the storefront knows the word metaobject,
+and such an item would fall through `urlFor`'s default to `/`. When a destination exists, the v1 is:
+add METAOBJECT to `MENU_ITEM_TYPES`, add a `case` to `urlFor` resolving entry id to
+`/{definition-handle}/{entry-handle}`, load the entries in `resolveMenu`'s existing `Promise.all`,
+and add it to the editor's pickable list. Shipping the enum value alone would ship a nav item that
+silently links to the home page. **Still waiting after wave B**, blocked on a prerequisite that is
+its own feature rather than a smaller version of this one: nothing under the storefront knows the
+word metaobject, there is no `(shop)/{definition}/{handle}` route, and `MetaobjectEntry` has no
+handle or per-store unique index — which would be a migration wave B's groundwork deliberately did
+not carry. When a destination exists, the v1 above is four small edits plus a drift guard asserting
+`MENU_ITEM_TYPES` equals the Prisma enum exactly.
 
-**`review-publish-cache-tag`** (catalog/theme/settings, S). The over-invalidation is real and broader
-than the original note: **both** cached storefront review reads carry `tags.reviews(storeId)`, so
-publishing one review expires the cached review summary of every product in the store. The v1 is to
-drop that tag from the two reads and from `invalidateReviews`, leaving the per-product tag alone, and
-either delete `tags.reviews` or keep the key with a comment saying it is reserved. Postponed for two
-reasons: nobody perceives the cost at a few reviews a week (both readers are per-product and their
-pages were going to re-render on their own `cacheLife("hours")` anyway), and `src/server/cache.ts`
-writes the intent down — removing the tag reverses a documented reservation for a read that may yet be
-built, in the same spirit as the reserved `JobType` values.
+**`review-publish-cache-tag`** (catalog/theme/settings, S). ~~The over-invalidation is real and
+broader than the original note: **both** cached storefront review reads carry
+`tags.reviews(storeId)`, so publishing one review expires the cached review summary of every product
+in the store. The v1 is to drop that tag from the two reads and from `invalidateReviews`, leaving
+the per-product tag alone, and either delete `tags.reviews` or keep the key with a comment saying it
+is reserved. Postponed for two reasons: nobody perceives the cost at a few reviews a week (both
+readers are per-product and their pages were going to re-render on their own `cacheLife("hours")`
+anyway), and `src/server/cache.ts` writes the intent down — removing the tag reverses a documented
+reservation for a read that may yet be built, in the same spirit as the reserved `JobType` values.~~
+— **built in wave B, see Appendix W**: of this entry's two endings the wave took the second:
+`tags.reviews` was **not** deleted. The key is kept in `src/server/cache.ts`, reserved and passed to
+no `cacheTag`, in the same spirit as the reserved `JobType` values — and a source scan holds the
+reservation, so putting it back on a read means putting the write that expires it back too.
 
-**`draft-order-inventory-hold`** (orders/money, M). `DraftOrder.reserveInventoryUntil` is genuinely
-dead — declared and read nowhere. The v1 is a "Reserve stock until <date>" control that writes it,
-holds `available → reserved` per routed line through a draft-scoped twin of `reserveForCart`, and
-consumes those rows when the draft completes; out even then are re-reserving on every edit, reserving
-custom non-variant lines, and any buyer-facing "held for you" copy. Postponed because the merchant
-already has a better path: completing the draft turns it into a real order through `placeOrder`, which
-commits the stock and, with `holdUnpaidFulfillment`, opens it with an `AWAITING_PAYMENT` hold that
-`markAsPaid` clears. Nothing in the admin offers or implies the reservation, so nobody is misled; and
-building it means a second claim path through the hottest stock-locking code in the app, since
-`consumeCartReservations` and `claimOpenForCart` are keyed on `cartId`.
+**`draft-order-inventory-hold`** (orders/money, M). ~~`DraftOrder.reserveInventoryUntil` is
+genuinely dead — declared and read nowhere. The v1 is a "Reserve stock until <date>" control that
+writes it, holds `available → reserved` per routed line through a draft-scoped twin of
+`reserveForCart`, and consumes those rows when the draft completes; out even then are re-reserving
+on every edit, reserving custom non-variant lines, and any buyer-facing "held for you" copy.
+Postponed because the merchant already has a better path: completing the draft turns it into a real
+order through `placeOrder`, which commits the stock and, with `holdUnpaidFulfillment`, opens it with
+an `AWAITING_PAYMENT` hold that `markAsPaid` clears. Nothing in the admin offers or implies the
+reservation, so nobody is misled; and building it means a second claim path through the hottest
+stock-locking code in the app, since `consumeCartReservations` and `claimOpenForCart` are keyed on
+`cartId`.~~ — **built in wave B, see Appendix W**: its v1 cut re-reserving on every edit (completion
+reconciles the difference instead), reserving custom non-variant lines, any buyer-facing "held for
+you" copy, and silently re-taking a lapsed hold — its date stays as history until the merchant
+clears it.
 
-**`order-edit-shipping-lines`** (orders/money, L). The v1 for a later wave: add or remove **one whole**
-shipping line on a placed order at a price the merchant types, with its own `TaxLine` rows at the
-order's stored rates, priced through the same two-halves money model as items. Out of that v1: re-rating
-against Appendix G, changing `deliveryMethodType` or `pickupLocationId`, editing an existing line's
-price in place, and touching SHIPPING-class discount allocations — a free-shipping discount on the
-order would have to refuse the edit rather than be re-evaluated. The workaround is only half real:
-refunding shipping is built, but there is no way to *add* a shipping charge, so a merchant who
-under-charged postage raises a second draft-order invoice. Clunky rather than broken, and the cost is
-the reason to wait — `currentDiscountedPrice` is read by `suggestRefund`, `RefundShippingLine` rows
-accumulate against it and analytics sum `ShippingLine.discountedPrice`, so a badly-shaped added line
-corrupts refunds and reporting at once.
+**`order-edit-shipping-lines`** (orders/money, L). ~~The v1 for a later wave: add or remove **one
+whole** shipping line on a placed order at a price the merchant types, with its own `TaxLine` rows
+at the order's stored rates, priced through the same two-halves money model as items. Out of that
+v1: re-rating against Appendix G, changing `deliveryMethodType` or `pickupLocationId`, editing an
+existing line's price in place, and touching SHIPPING-class discount allocations — a free-shipping
+discount on the order would have to refuse the edit rather than be re-evaluated. The workaround is
+only half real: refunding shipping is built, but there is no way to *add* a shipping charge, so a
+merchant who under-charged postage raises a second draft-order invoice. Clunky rather than broken,
+and the cost is the reason to wait — `currentDiscountedPrice` is read by `suggestRefund`,
+`RefundShippingLine` rows accumulate against it and analytics sum `ShippingLine.discountedPrice`, so
+a badly-shaped added line corrupts refunds and reporting at once.~~ — **built in wave B, see
+Appendix W**: only the adding half was built. The removal half is cut: over-charged postage still
+comes back through the refund screen's shipping rows, which has always worked. Also cut, as this
+entry asked: re-rating against Appendix G, changing `deliveryMethodType` or `pickupLocationId`, and
+editing an existing line's price in place. An order carrying a SHIPPING-class discount refuses the
+edit rather than having the discount re-evaluated, exactly as written here.
 
-**`order-edit-no-auto-charge`** (orders/money, L). Nothing to build. The feature is "charge the buyer's
-saved card for the difference an edit created", which needs a vaulted payment method: a SetupIntent at
-checkout, a stored `payment_method` per customer, and an off-session PaymentIntent raised by the edit.
-That is Stripe scope, and the same keys gate the roadmap already used to defer subscriptions — a
-fake-Stripe test of an off-session charge would assert our own assumptions back to us. The one
-sub-piece buildable against the fake, capturing a partial amount of an open authorisation from the UI,
-is separate work and is already covered by the `amount` parameter `capturePayment` takes. Meanwhile the
-manual path works and the order page offers it: `canMarkAsPaid` includes `addedByEdit` for exactly this
-case.
+**`order-edit-no-auto-charge`** (orders/money, L). Nothing to build. The feature is "charge the
+buyer's saved card for the difference an edit created", which needs a vaulted payment method: a
+SetupIntent at checkout, a stored `payment_method` per customer, and an off-session PaymentIntent
+raised by the edit. That is Stripe scope, and the same keys gate the roadmap already used to defer
+subscriptions — a fake-Stripe test of an off-session charge would assert our own assumptions back to
+us. The one sub-piece buildable against the fake, capturing a partial amount of an open
+authorisation from the UI, is separate work and is already covered by the `amount` parameter
+`capturePayment` takes. Meanwhile the manual path works and the order page offers it:
+`canMarkAsPaid` includes `addedByEdit` for exactly this case. **Still waiting after wave B**,
+blocked environmentally rather than by a judgement about value: a vaulted payment method needs a
+SetupIntent at checkout, a `stripeCustomerId` and a stored payment method per customer, and the keys
+here are empty, so a fake-Stripe test of an off-session charge would assert our own assumptions back
+to us. The manual path still works and wave A gave Mark as paid an amount; wave B's added postage
+rides the same `addedByEdit` route to it.
 
-**`fulfillment-scheduling-and-routing`** (orders/money, M). Both halves are confirmed missing:
+**`fulfillment-scheduling-and-routing`** (orders/money, M). ~~Both halves are confirmed missing:
 `FulfillmentOrder.fulfillAt` is read in four places and written nowhere, so SCHEDULED is unreachable
 and two banners are dead code, and `assignedLocationId` is written only at creation. The half worth
 building later is **re-routing alone**: move a fulfillment order that has shipped nothing and holds
 nothing to another active location, moving its committed units with it under `lockStockRows`.
-Scheduling stays out — writing `fulfillAt` needs a `SCHEDULE_DUE` producer, which is a fifth claimant
-on the cron route for a feature no screen asks for. Postponed because neither half hurts anybody at
-this scale: a one-location store cannot mis-route, `routeLines` is deterministic on stock, and the
-merchant's escape (fulfil from the assigned location, correct with an inventory adjustment) is the one
-they would need anyway. Phase 6 deferred it over contention in `operations.ts`; that reason has lapsed,
-and this one replaced it.
+Scheduling stays out — writing `fulfillAt` needs a `SCHEDULE_DUE` producer, which is a fifth
+claimant on the cron route for a feature no screen asks for. Postponed because neither half hurts
+anybody at this scale: a one-location store cannot mis-route, `routeLines` is deterministic on
+stock, and the merchant's escape (fulfil from the assigned location, correct with an inventory
+adjustment) is the one they would need anyway. Phase 6 deferred it over contention in
+`operations.ts`; that reason has lapsed, and this one replaced it.~~ — **built in wave B, see
+Appendix W**: only the re-routing half was built; scheduling is cut. `FulfillmentOrder.fulfillAt`
+still has no producer, SCHEDULED is still unreachable, and the two banners this entry calls dead
+code stay dead — now deliberately so, because a `SCHEDULE_DUE` producer is a new claimant on the
+cron route for a feature no screen asks for.
 
-**`appendix-a-unverified`** (ops/tests, M). Not a wave item at all. Appendix I's "Not verified against
-shopify.dev" sentence still stands, but nothing downstream depends on Shopify's spellings: Appendix N's
-deviations open with "REST, not GraphQL" and offset paging, so this app's HTTP API is explicitly not
-Shopify-shaped, and the enum and union names are internal vocabulary no external client reads. The two
-behavioural points with teeth are already pinned against our own rule, and the abandoned-checkout delay
-is not a constant to verify at all — it is `Store.abandonedCheckoutDelayMinutes`, chosen per store. The
-decisive point: it is a research pass against a live external site with no code change on either
-outcome, so no test can prove it done, which is the bar every other item here is held to. If it is ever
-wanted, fold each point into the next area that already touches that file and strike it from the list
-then.
+**`appendix-a-unverified`** (ops/tests, M). Not a wave item at all. Appendix I's "Not verified
+against shopify.dev" sentence still stands, but nothing downstream depends on Shopify's spellings:
+Appendix N's deviations open with "REST, not GraphQL" and offset paging, so this app's HTTP API is
+explicitly not Shopify-shaped, and the enum and union names are internal vocabulary no external
+client reads. The two behavioural points with teeth are already pinned against our own rule, and the
+abandoned-checkout delay is not a constant to verify at all — it is
+`Store.abandonedCheckoutDelayMinutes`, chosen per store. The decisive point: it is a research pass
+against a live external site with no code change on either outcome, so no test can prove it done,
+which is the bar every other item here is held to. If it is ever wanted, fold each point into the
+next area that already touches that file and strike it from the list then. **Still waiting after
+wave B**, blocked on the open web with no code change on either outcome. No test in this repo can
+prove it done, which is the bar every built item is held to; if it is ever wanted, fold each point
+into the next area that already touches that file.
 
 **Two items were refuted** — not postponed, not gaps.
 
@@ -5542,7 +5655,11 @@ Deferred with a reason, and none of them blocking:
   keep its builder small. The banner and the confirm dialog are where the decision is taken; a badge on
   the list is decoration, and it was the only part of the item that would have put a third file in that
   builder's hands for no new information.
-- **The twenty Wave B items above**, each with the v1 its verifier carved.
+- **The five Wave B items above that still wait** — `webhook-dns-rebind`, `order-edit-no-auto-charge`,
+  `sitemap-pagination`, `menu-metaobject-link` and `appendix-a-unverified` — each with the v1 its
+  verifier carved and the reason it waits, re-audited at the top of wave B. The other fifteen of that
+  list were built in wave B and are struck there; Appendix W records what each one shipped and what
+  its v1 cut.
 
 True but unfinished, said plainly:
 
@@ -5565,3 +5682,798 @@ True but unfinished, said plainly:
 - **The groundwork migration is a fixed point for every row, and byte-preserving for none it matches.**
   A matched role's permission column comes back as canonical `jsonb` text rather than the bytes its
   writer sent. Harmless today, recorded so nobody builds on the assumption that the column round-trips.
+
+## Appendix W — Phase 7 as built: the backlog, wave B
+
+Appendix V postponed twenty items, each carrying the v1 its verifier carved. Wave B re-planned those
+twenty and built **fifteen of them, through twelve work items**, leaving five that still wait: one
+groundwork commit (`7097e1d`), three group commits (`b3f4886`, `2323c15`, `d2908a1`) and this
+document. Fifteen and twelve are different numbers because three work items each close two Appendix V
+entries — `webhook-fulfillment-topics` closes `unemitted-webhook-topics` and
+`webhook-subscription-fine-print`, `admin-stops-over-promising` closes `blog-comments` and
+`markets-vs-shipping-zone-drift`, and `customer-reviews-and-one-tag-fewer` closes
+`review-customer-cannot-edit` and `review-publish-cache-tag`. Every one of the twenty is still in
+Appendix V: the fifteen struck there with a pointer here and a clause naming what its v1 cut, the
+five restated with the reason each waits. Nothing was deleted, because a postponement that turned out
+to be wrong is worth keeping beside the thing that proved it wrong.
+
+**No environment variable came out of this wave, and no column.** The plan predicted that; what makes
+it true is the commits, and they were read rather than trusted: `git show --stat` over all four
+touches `.env.example`, `README.md` and `docs/DEPLOY.md` not at all, and `prisma/` exactly once — one
+line in `schema.prisma` and one migration holding one statement. So those three files are unchanged
+by this wave, and this appendix says so instead of them. `tests/unit/docs.test.ts`'s env scan (which
+sees a literal `process.env.NAME` under `src/` and nothing else) therefore needed nothing, and
+neither did anything else a deployment has to know about: no new enum value, no `JobType`, no
+`NotificationKind`, no `WebhookTopic`, no maintenance pass and no cron response key. The two webhook
+topics wave B started emitting were already `WebhookTopic` values; moving a topic from reserved to
+emitted is a code change and not a schema one.
+
+### Groundwork — one index, one rule, one guard
+
+**One migration, and it is an index.** `prisma/migrations/20260920090000_phase7b_groundwork/migration.sql`
+holds a single `CREATE INDEX "InventoryReservation_draftOrderId_idx" ON "InventoryReservation"("draftOrderId");`,
+beside `@@index([draftOrderId])` in the schema. Postgres does not index a foreign key on its own and
+Prisma does not add one, and `draft-order-inventory-hold` claims and releases reservations by that
+column. After it landed, `prisma/` was closed for the wave and no work item opened it. **Correction to
+the plan's own wording, carried here so a later reader does not repeat it:** `InventoryReservation`
+did *not* index "only `cartId`". It already carried three indexes — `[storeId, expiresAt]`,
+`[cartId]` and `[inventoryItemId, locationId]` — and the gap was simply that none of them covered
+`draftOrderId`. The migration is unchanged; the sentence explaining why it was needed is.
+
+**Where this store ships at all is now stated once**, in `src/lib/commerce/shipping.ts`:
+`shipsEverywhere(rows)` and `shippingCountryCodes(rows)`, pure over a flat list of zone country rows
+typed `ShippingCountryRule` — a `Pick<>` of the module's own `DeliveryZoneCountryInput`, so there is
+no second vocabulary. Checkout's `shippingCountries()` is the first caller and the admin's markets
+warning is the second; copying three lines of a money-adjacent rule into a settings screen is how two
+answers drift. **Second correction to the plan's wording:** the plan told the builder to *create*
+`src/lib/commerce/shipping.ts` and `tests/unit/commerce/shipping.test.ts`. Both already existed — the
+first is the ~570-line Appendix G rate resolver (`resolveDeliveryOptions`, `matchZone`,
+`destinationIsRestOfWorld`), the second is its pin — so groundwork added two exports to one and five
+cases to the other. **That is one of the six things a reader would otherwise rediscover:** that file
+now carries two small pure helpers alongside the Appendix G resolver, which is a second
+responsibility in one file, and it was chosen over a new file on purpose, because the helpers are the
+same subject read a different way and a `shipping-countries.ts` beside `shipping.ts` is how a reader
+learns to look in two places.
+
+The consolidation is **not** byte-for-byte equivalent to the three lines it replaced, and the one
+input where it differs is worth the sentence. A `DeliveryZoneCountry` row may carry both a
+`countryCode` and `restOfWorld: true` — the two are independent columns with no constraint between
+them, kept consistent only by the two write sites in `src/server/modules/shipping/index.ts`. The old
+code put such a code into the union; `shippingCountryCodes` drops it, because it tests the marker flag
+rather than trusting that a marker's code happens to be null. Checkout cannot see the difference —
+such a row answers `shipsEverywhere` first, and the full `COUNTRIES` list comes back before a union
+is built — but the second caller was specified to ask for codes *without* asking `shipsEverywhere`
+first, so the contract had to be true by construction rather than by writer discipline. Three further
+contract points, all stated in the module: an empty row list means everywhere rather than nowhere (a
+store that has drawn no map ships anywhere); the codes come back exactly as stored, unnormalized on
+purpose, so the helper never disagrees with what `matchZone` does with the same rows; and
+`shippingCountries` keeps its own `COUNTRIES` filter and its empty-union fallback unchanged — an
+address form with no countries on it cannot be completed at all, which is what makes that fallback
+load-bearing rather than defensive.
+
+**`tests/unit/theme-kinds.test.ts` pins the five places a template kind has to be wired**:
+`TEMPLATE_KINDS` (`src/lib/schemas/theme.ts`), the `TemplateKind` union
+(`src/storefront/theme/types.ts`), `TEMPLATE_LABELS` (the theme editor's `types.ts`),
+`DEFAULT_TEMPLATES` (`src/storefront/theme/defaults.ts`) and `previewPageData`'s switch
+(`src/server/storefront/preview.ts`). Three design facts, each a correction to the brief it was built
+from:
+
+1. **`previewPageData` keeps a `default` arm**, so the guard reads the *source* for an explicit
+   `case "<KIND>"` rather than calling the function. The switch ends
+   `default: return { page: {}, missing: null };`, so any runtime assertion that it "answers for every
+   kind without throwing" is true for every string — including a kind wired nowhere — and could never
+   fail. A kind is excused only by the test's own `NO_PREVIEW_DATA` allowlist, which today holds
+   exactly INDEX, LIST_COLLECTIONS, CART, PASSWORD and NOT_FOUND.
+2. **The `TemplateKind` union itself is pinned by `tsc --noEmit`**, through
+   `TEMPLATE_LABELS: Record<TemplateKind, string>`, and not by the test file. A `satisfies` written in
+   a `.test.ts` proves nothing, because vitest transpiles without type checking. So the test compares
+   `TEMPLATE_KINDS`, `Object.keys(TEMPLATE_LABELS)` and `Object.keys(DEFAULT_TEMPLATES)` as runtime
+   sets — `DEFAULT_TEMPLATES` is typed `Partial<Record<…>>`, which is exactly why a missing entry
+   there is invisible to `tsc` and visible only here — and says in a comment where the union's own
+   guard lives.
+3. **A guard with two ways around it guards nothing**, so the fixer pass closed both. `NO_PREVIEW_DATA`
+   is pinned to its five literal entries, because widening it was the one way to make the preview
+   check green while shipping the half-feature the guard exists to catch; widening it is now an
+   explicit, reviewable edit. And the `case "KIND":` scan is scoped to the text between
+   `switch (kind) {` and its `default:` arm, with block and line comments stripped and the arm
+   required to begin a line — so an arm written in a comment, in a removed draft, in a message string,
+   in another switch in the same file, or after `default:` no longer counts as wiring. A synthetic
+   source with six decoys and one real arm pins that scoping: a source-scanning guard needs a test of
+   the scanner, not only of the thing scanned.
+
+Both sides of the test derive from the lists, so the eleventh kind becoming the twelfth needed no
+edit here — and group 2's theme builder did not make one.
+
+### Group 1 — an admin that promises less, and a long collection that survives
+
+**`admin-stops-over-promising`** (closes `blog-comments` and `markets-vs-shipping-zone-drift`). Two
+screens stopped offering a merchant something the store cannot deliver.
+
+*Blogs.* The comment setting is now one value. `BLOG_COMMENT_POLICIES` in
+`src/lib/schemas/content.ts` is the exported option list the admin renders — `CLOSED`, "Comments are
+off" — while `blogInputSchema` and `Blog.commentPolicy` keep all three values on purpose: a row
+already holding MODERATED or AUTO_PUBLISHED saves unchanged, so nothing is lost and the list grows
+its entries back the day comments are built. The screen states the truth in two places, under the
+blogs table and as help on the dialog's Comments field ("Comments aren't available yet: a post never
+shows a comment form, so nothing is collected, moderated or published"), and the Comments column
+reads "Comments are off" for any stored value, because that is what actually happens. The page
+subtitle was fixed rather than left contradicting the table below it — it read "Every post belongs to
+a blog. Each blog gets its own address and comment setting." and now stops at the address —
+and `tests/e2e/online-store-content.spec.ts` asserts the page shows no "comment setting" text, so the
+two halves of that screen cannot disagree again. Any document quoting "Comments are approved first"
+is stale. The comment feature itself stays unbuilt, and this is the record of why: a public submit
+surface with abuse handling, a moderation queue and permanent spam cost is a wave of its own, and a
+staff email per comment would need a new `NotificationKind` — a migration this wave does not carry.
+`Comment` and `CommentStatus` stay in the schema with no reader and no writer, by design.
+
+*Markets.* Settings › Markets warns, per market card, when a market names a country no delivery zone
+covers: "<Country> is in this market, but no shipping zone covers it, so a buyer there can't check
+out. Add it to a zone in Settings › Shipping and delivery." It asks checkout's own rule through
+groundwork's helpers, via `shippingCountryCodesForStore(storeId)` in `src/server/modules/markets/index.ts`
+— one read of `DeliveryZoneCountry` answering `Set<string>` or **null meaning everywhere** — so the
+warning and checkout's "We don't ship to this country yet" refusal cannot drift apart. **Checkout has
+three branches and the admin matches all three**, which the first cut did not:
+`shippingCountryCodesForStore` answers null for no zone rows, for any rest-of-world row, *and* for a
+code union that filters the real country list down to nothing — the case checkout covers with
+`return list.length ? list : COUNTRIES`. Two states the schema permits reach that third branch (a row
+carrying neither a code nor the marker, and a zone naming codes no country list knows), and without
+it the admin flagged every country of every non-primary market as un-shippable while checkout shipped
+there happily: the exact drift the item exists to prevent. The screen's two pure rules live beside it
+in `settings/markets/shipping-gap.ts` — `unshippedCountries(countries, shipsTo)` (null warns about
+nothing) and `namesSentence(countries)` ("Norway", "Iceland and Norway", "Iceland, Norway, Denmark and
+1 more") — pinned by `tests/unit/markets-shipping-gap.test.ts`, so deleting the prop or the warning
+element no longer leaves the item's tests green. Codes are compared exactly as stored, never
+case-folded, matching the helper's contract. It is a warning and never a guard: the save path still
+accepts a market created before its shipping zone, which is a legitimate order of work. Deliberately
+out: auto-creating a zone, a province-level check, blocking the save, and any warning in the other
+direction — a shipping zone with no market is normal, and the primary market catches it. **The
+warning is silent on any store with a rest-of-world zone**, which includes the seeded demo store, so
+`tests/e2e/settings-markets.spec.ts` cannot see it; it is proved instead against a throwaway store in
+`tests/integration/markets.test.ts`.
+
+**`collection-document-read-cap`** (closes the one carveable piece of `api-surface-gaps`). A manual
+collection now round-trips through the HTTP API instead of being refused.
+`GET /api/admin/2026-09/collections/{id}` reads through `getCollectionDocument`, so a CUSTOM
+collection's `document.productIds` holds every product it contains — all membership rows, ordered
+`position` then `createdAt` — with no cap below the collection's own size, and `productsCount` is the
+real count. The answer's `products` array (the picker's id/title/status/imageUrl rows) still stops at
+250 on purpose: it is display data a client does not send back, and loading 5000 products with their
+featured media into one response is a different problem. On a long manual collection those two fields
+are therefore deliberately different lengths.
+
+**An automated (SMART) collection's `productIds` is *not* complete** — it keeps the editor's 250. The
+first cut did not branch on type, which broke a round trip that worked before: `saveCollection`
+ignores `productIds` for SMART (it writes rules), so the complete array was ids nothing reads, and a
+SMART collection of more than 5000 could no longer be `PUT` at all, because its own document failed
+`collectionInputSchema`'s `.max(5000)` on the way back in. `getCollectionDocument` now returns the
+editor's read unchanged for any non-CUSTOM collection.
+
+`COLLECTION_DOCUMENT_PRODUCT_LIMIT` (`src/server/api/documents.ts`) moved from 250 to 5000 and its
+*meaning* moved with it: it used to mirror `getCollectionForEdit`'s `take`, it now mirrors
+`collectionInputSchema.productIds`' own `.max(5000)`. The two numbers are pinned to each other by two
+assertions in `tests/integration/api-tokens.test.ts` — a document of exactly the limit parses, one
+more does not — so whoever raises the schema's max raises the constant in the same commit or that
+test goes red. **The over-limit 422 is answered before the body is parsed**, from a cheap pre-read
+(`getCollectionSize`, `{ type, productsCount }`), because a client doing the advertised round trip
+sends back a document longer than the schema will parse and would otherwise meet zod's "Too big:
+expected array to have <=5000 items" instead of the sentence written for it. Three reads, three jobs,
+and they are commented to say so: `getCollectionForEdit` (`take: 250`) is the admin editor screen's,
+`getCollectionDocument` is the API's, `getCollectionSize` is the API write's pre-read. They should not
+be merged later.
+
+**The membership write is no longer one upsert per product.** `saveCollection`'s CUSTOM branch reads
+the current rows, leaves alone every row already sitting where the document puts it, deletes the rest
+in one `deleteMany` and writes the additions in one `createMany` — a fixed handful of statements
+instead of N sequential round trips inside one interactive transaction. That is what makes "a manual
+collection of any length round-trips" true at the new ceiling rather than only at 260: the old loop
+would have been 5000 round trips against a hosted database, past any serverless request budget (the
+collections route declares no `maxDuration`, and `docs/DEPLOY.md` records Vercel Hobby's 60 s
+ceiling). What a moved row loses is its `createdAt`, which is only ever read as the tiebreaker behind
+the explicit `position`.
+
+**One bug the review turned up, fixed by the lead in the same commit.** The admin collection editor
+loaded `getCollectionForEdit`'s first 250 products and saved what it had loaded, and
+`saveCollection`'s CUSTOM branch deletes every product the saved list leaves out — so opening a
+260-product collection in the admin and pressing Save dropped ten rows with nothing on the screen
+saying so. `saveCollection` now takes `opts.seenWindow`: the caller says it was shown only the first
+N products, in the editor's own order, and every membership row past that window is kept, in order,
+after the edited ones, minus any the edit itself already names. The editor's action passes
+`{ seenWindow: COLLECTION_EDITOR_WINDOW }`, and that constant (250) is also `getCollectionForEdit`'s
+`take`, so the read and the write cannot drift. **The API passes no window, so a document is still
+the whole truth** — that is its contract. The form now says "Showing the first 250 of 260 products.
+The other 10 stay in this collection, after these, when you save." Because the editor is safe again,
+the API's over-5000 refusal points back at it. Remaining limit, said out loud: the editor still
+cannot *show* or reorder products past its first 250 — it keeps them, it does not page them — and
+the window is computed at save time, so a membership change by somebody else between load and save
+shifts which rows count as unseen.
+
+**How a client pages past the display cap: it does not, because there is nothing to page.** The
+endpoint takes no `page`/`pageSize` and did not gain one. A client that wants the products beyond the
+first 250 display rows takes their ids from `document.productIds` and reads each through
+`GET /api/admin/2026-09/products/{id}`; the products list endpoint has no `ids` filter and no
+collection filter, so there is no bulk shortcut. The only real ceiling left is 5000: a CUSTOM
+collection longer than that cannot be replaced over the API at all.
+
+**`review-staff-throttle`** (closes `review-staff-email-digest`). STAFF_NEW_REVIEW is **throttled, not
+digested**: at most `STAFF_REVIEW_EMAILS_PER_WINDOW` (1) email per store per `STAFF_REVIEW_WINDOW_MS`
+(one hour), against the existing `ApiRateWindow` limiter under `review-digest:<storeId>`
+(`reviewThrottleKey`). No new `JobType`, `NotificationKind`, schedule, schema or environment
+variable. The key keeps the plan's "review-digest:" name although the feature is a throttle, which a
+comment says, so the rows stay greppable against the plan.
+
+**Where the window is spent is the part worth writing down**, because the first cut spent it in the
+wrong place. It is not taken in `prepare()`'s STAFF_NEW_REVIEW arm; the arm *names* it
+(`Prepared.throttle` = key, limit, windowMs, reason) and `dispatch` takes it **last of all the
+reasons not to send** — after the store's on/off override, after the recipient list, after the
+suppression list — and at most once per job run, skipping the consume when a `NotificationDelivery`
+row already exists for that jobId. Two defects that closes: a send whose transport failed spent a
+second slot on the retry and came back SUPPRESSED, which the queue treats as success, so the review
+generated *no* email at all while the log claimed one had been sent within the hour (the staff Retry
+button took the same path, since it resets `attempts`); and a store that had switched the
+notification off, or whose every recipient was suppressed, still spent its hour and read "another
+new-review email was sent within the hour" instead of "Turned off in Settings › Notifications".
+
+A held email is not a lost email: it is a `NotificationDelivery` row with status SUPPRESSED whose
+`error` reads "Another new-review email was sent within the hour; the review is waiting in your
+moderation queue and the next email will count it" — which the delivery log on Settings ›
+Notifications already renders as the reason. The email that does go carries a line built from
+`db.review.count({ storeId, status: PENDING })` — "N reviews are waiting for you, this one included",
+singular "1 review is waiting for you, this one." — and a new merchant placeholder
+`{{pending_review_count}}` is available in that notification's subject and intro, covered end to end
+by a case that saves a subject using it and asserts the delivered subject carries the real count.
+The remaining limit is one, not three: test sends from the notification editor go through `dispatch`
+with sample data and no `throttle`, so they neither spend the window nor are stopped by it — which is
+the merchant's way to prove the template works while an hour is spent. `ApiRateWindow` rows under
+`review-digest:%` are ordinary limiter rows swept by the existing `sweepRateWindows()`; they carry no
+FK to `Store`, so a deleted store's row can linger until the sweep, and a suite that sends a review
+email should delete its own key.
+
+**`webhook-fulfillment-topics`** (closes `unemitted-webhook-topics` and
+`webhook-subscription-fine-print`). `EMITTED_TOPICS` is **23** and the `notYet(…)` count in
+`src/server/modules/webhooks/topics.ts` drops from 23 to 21. Nothing else about the catalogue moved:
+the Add-endpoint dialog, `webhookTopicSchema` and `createSubscription`'s guard all derive from
+`EMITTED_TOPICS`.
+
+Where each fires, and the ordering rules, which are the interesting part.
+`fulfillments/update` fires from two places in `orders/operations.ts`: `updateTracking`, after the
+tracking rows are rewritten, so the payload carries the number the merchant just typed; and
+`cancelFulfillment`, **after** the `status: CANCELLED` / `displayStatus: CANCELED` write and before
+`recomputeOrder`, because emitted any earlier the receiver is told about a cancellation over a payload
+that still reads SUCCESS. `fulfillment_events/create` fires from `addFulfillmentEvent`, after the
+`fulfillment.updateMany` status claim so the payload's `fulfillmentDisplayStatus` is what the row now
+holds, and on **every** recorded event rather than only when the claim moved a row. All three sit
+inside transactions that already existed, and each function already returns `done(storeId, orderId)`,
+which kicks the queue after commit. **`orders/updated` still fires beside both**, deliberately:
+Appendix M's rule is that a specific topic stands in for `orders/updated` only when no money column
+moved, and neither of these is that case — a receiver subscribed to `orders/updated` must not go
+quiet because a more specific topic now exists.
+
+New builder `fulfillmentEventPayload(client, storeId, eventId)` carries id, fulfillmentId,
+fulfillmentName, fulfillmentDisplayStatus, orderId, orderName, status, happenedAt, message, city and
+country. `fulfillmentName` and `fulfillmentDisplayStatus` are two more than the plan's list named, on
+purpose: the event row is the news while the fulfillment's own `displayStatus` is what the shipment
+now reads, the two can
+legitimately differ, and carrying the display status is what makes the "emit after the claim"
+ordering rule observable and therefore testable. `fulfillments/update` reuses `fulfillmentPayload` —
+one builder for create and update. Both topics have `SAMPLE_DATA`, so Send test and the endpoint
+page's payload preview work for them, and the samples are now held to the **shared** deny-list:
+`tests/unit/webhooks/topics.test.ts` iterates `NEVER_SENT` from `tests/support/webhook-secrets.ts`
+instead of its own older, narrower literal, which was missing `codeHash`, `encryptedCode` and
+`sessionToken`. No sample ever leaked one; the promise is now single. One sample-shape correction
+rode along: FULFILLMENTS_CREATE's literal was missing `orderFulfillmentStatus` and `notifyCustomer`,
+which the real builder does send, so both samples now come from one `sampleFulfillment()` factory
+that matches the builder.
+
+**The subscriptions cache has two windows, not one** — `WEBHOOK_CACHE_TTL_MS` (30 s) when the store's
+cached topic set is non-empty and `WEBHOOK_CACHE_EMPTY_TTL_MS` (5 s) when it is empty. A brand-new
+endpoint therefore starts receiving within about 5 s on another serverless instance instead of up to
+30; a just-deleted one can still receive for up to 30 s, unchanged. The reason the short window is
+affordable is that `load()` is bounded by **time, not traffic** — one load per store per process per
+TTL however busy the writes are, since every `emitWebhook` on a cached store is a map lookup — so a
+5 s empty window costs at most about 12 reloads a minute per store per instance. Stated precisely,
+because an earlier draft of this sentence understated it about fourfold: a reload is **four** small
+reads issued together (the subscriptions `groupBy`, the organization, the store and its primary
+domain), so roughly 48 queries a minute rather than 12, and a miss on the order paths lands inside the
+caller's transaction, one of which (`cancelFulfillment`) holds `lockOrder`'s row lock. The 30 s window
+is kept for the non-empty case because that path already pays for the subscription read and the
+payload build. The created-endpoint panel says so — "Real events can take a few seconds to start
+reaching a brand-new endpoint. Send test doesn't wait for that…" — and it is create-only, rendered
+by `SecretPanel` when its `isNew` prop is set: the same component is the rotate-secret panel on an
+endpoint that may be months old and already receiving, where nothing about the cache applies, since
+the signing secret is read from the row at delivery time. Send test bypasses the cache entirely and
+remains the merchant's instant proof of life.
+
+**A number to watch:** `EMITTED_TOPICS` (23) is now two under `MAX_SUBSCRIPTIONS` (25), and
+`tests/integration/order-edit.test.ts` subscribes to every emitted topic on one store. Emitting three
+more topics turns that test red with "A store can have 25 endpoints", a message naming neither the
+test nor the catalogue — so the next wave that crosses 25 raises the cap or narrows that loop in the
+same change. A comment on the constant says so.
+
+Still not emitted, and why: `order_transactions/create` has no chokepoint (14 `orderTransaction.create`
+sites across three modules), so it needs a `recordTransaction()` helper first and a payload that
+strips `paymentDetails`, `accountNumber` and `createdByUserId`. The other twenty `notYet` topics have
+no write path instrumented at all. And everything else in the fine-print entry stays out permanently
+unless something subscribes — `includeFields`, `metafieldNamespaces`, `filter` (the three reserved
+columns stay in the schema; dropping them is a migration for zero behaviour change, the same call
+Phase 6 made for the two reserved `JobType` values), per-subscription `apiVersion`, custom headers,
+per-endpoint auth beyond the HMAC, batching, compression and ordering. Replay stays out because it is
+impossible as designed rather than merely unbuilt: `runWebhookMaintenance()` deletes SUCCEEDED
+deliveries after 7 days and everything after 30, so there is no past to replay from. Receivers dedupe
+on `X-Shopcraft-Event-Id`, which `deliver.ts` keeps stable across retries.
+
+### Group 2 — carts that follow the shopper, prices that follow the market
+
+**`cart-merge-on-login`**. On a successful storefront code sign-in, `completeCustomerLogin` calls
+`adoptCartOnLogin`, which folds the customer's most recent *other* ACTIVE cart into the cart this
+browser holds (`mergeCartsForCustomer`) and then links that cart to the customer with
+`syncCheckoutCustomer`. No environment variable, no schema change: `CartStatus.MERGED` and the index
+the read uses already existed. **Linking at login is itself new behaviour**: `Cart.customerId` used
+to be written only by the checkout page, so a merge could only ever have found a cart that had
+already reached checkout. Logging in now links earlier in the funnel, which is what makes a later
+login in a third browser able to find the cart at all.
+
+**A cart whose card payment has moved past cancelling is never a merge loser.** `retireOpenPayment`
+now answers a boolean — false for `processing`, `succeeded`, `requires_capture` and for the "already
+being processed" refusal — and the checkout module exports that answer as
+`settleCartPayment(storeId, cartId)` for any caller about to take a cart's stock or gift card money
+away. The merge calls it first and returns null, touching nothing, when it says no: those holds are
+owed to the order the Stripe webhook is about to place, and releasing them would have let
+`placeOrder` spend the gift card a second time and route a paid order's lines from stock another
+buyer may have taken. `stripePaymentIntentId` is not a usable discriminator for this — `retireIntent`
+cancels at Stripe and never clears the column.
+
+**The order the merge writes in** is the other decision worth recording. The losing cart gives its
+stock and gift card money back *before* the fold (it is usually holding the very units the fold asks
+for), but it is only spent *after* it: one update at the end sets `MERGED`, clears `customerId` and
+both intent columns, and each line is deleted from the loser as it is folded. So a fold that stops
+part-way leaves an ACTIVE, still-linked cart holding exactly what did not come across — still the
+cart the other browser's cookie points at, still selectable by the next login — instead of stranding
+lines on a MERGED, customer-less cart nothing can reach. It also makes a re-run idempotent for
+untracked lines, and the error path logs the store, both cart ids and how many lines moved and
+remain, so the swallow in `adoptCartOnLogin` is not the only record. What is left on a merged cart is
+therefore exactly what did not come across: the folded lines are gone, the dropped (no longer
+sellable) and clamped-out ones remain, which is the readable record of what the shopper lost.
+
+**The merge is not atomic with its own stock check, by design and stated in the code.**
+`assertSellable` — now a wrapper over a private `sellableCeiling()` answering the same question as a
+number, with the same reads, throws and wording for every existing caller — reads through the
+module-level Prisma client, not a transaction client, exactly as `addToCart` always has. A merge can
+oversell by a race with another buyer, never by arithmetic; the checkout's own reservation, which
+locks the stock rows, is where that is caught. A folded line's `attributesKey` is derived from the
+normalized attributes exactly as `addToCart` derives it, not copied off the row, so a line stored
+before or outside the normalizing path self-heals on the way across rather than arriving as a line the
+next add-to-cart cannot find — and a gift line addressed to one person never silently merges with one
+addressed to another. A cart carrying `draftOrderId` is never chosen as a loser; that clause is
+forward-looking, nothing writes `Cart.draftOrderId` today, and the code says so.
+
+A pleasant side effect worth recording: a merged cart drops out of abandoned-checkout recovery mail,
+because `scheduleAbandonedCheckoutEmails` filters `status: "ACTIVE"`.
+
+**`campaign-market-pricing`** (closes `campaign-market-pricing-in-email`). A campaign's featured block
+is priced per recipient through `pickMarket` + `marketPrice`. **Only the price adjustment is applied,
+not the display currency** — the market's `priceAdjustmentBps` and nothing else. A market's
+`displayCurrency`/`displayRate` presentment is **not** applied, so every campaign email prints
+amounts in `store.currencyCode`: a market that only re-denominates changes nothing in an email, while
+a market that adjusts prices changes every quoted number. That is the fourth of the six things a
+reader would otherwise rediscover, and it is the reason the editor's copy could not simply be
+deleted.
+
+**The recipient's country comes from their saved default address only**
+(`Customer.defaultAddressId` → `CustomerAddress.countryCode`). A recipient with no default address, or
+one whose address has no country, keeps the base prices. **No IP country is used**, deliberately:
+nothing about the price changes between the moment a campaign is queued and the moment it sends.
+**And the email must not be described as matching the page.** The storefront routes by the
+market-country cookie, then `x-vercel-ip-country`, then the store's own country, and never by the
+saved address; the editor's warning also fires for presentment-only markets, where the email prints
+store currency and the page prints the market's. So the editor now reads: "Each subscriber is quoted
+the price for the market their saved address is in. A subscriber with no address on file sees your
+base prices, and every email prints your store currency — a market that only changes the currency
+shown changes nothing here. The page they land on is priced for wherever they are browsing from,
+which need not be the address on file." It is still gated on `hasRepricingMarket(storeId)`.
+
+**The per-recipient cost claim was false in the plan and is corrected here.** Prisma loads a nested
+relation as its own SELECT (no join strategy is enabled on this client), so `defaultAddress` on the
+per-recipient customer read would have been one extra round trip per email on the app's one
+deliberately one-by-one loop. The country map is read once per batch in `recipientCountries` beside
+`routableMarkets`: **two extra queries per batch, none per recipient**, and nothing at all for a
+campaign whose block is NONE. A test pins that exactly one `db.customer.findMany` per batch selects
+`defaultAddress`. Previews and test sends show base prices: `SAMPLE_RECIPIENT` carries
+`countryCode: null` and both preview callers pass an empty markets list, so a merchant proofreading
+the editor sees their own catalogue price however many markets the store has.
+
+Shape change worth recording: `campaignBlockView` now returns `CampaignBlockSource` (raw integer
+minor units) instead of the formatted `CampaignBlockView`, and `buildCampaignEmail` is still
+synchronous, taking the block source and `markets: RoutableMarket[]` as two more arguments.
+`src/emails/templates.tsx` is unchanged by this item on purpose — it belonged to group 1 this wave.
+
+**`metafield-value-editors`**. Custom data can now be filled in on three more owner types — the shop
+(Settings › General, below "Store details"), a location, and a draft order (the right-hand column of
+the draft editor) — the same three lines each, `loadMetafieldCard(store.id, TYPE, id)` plus
+`<MetafieldsCard settingsHref=…>`, so the count of render sites went **from four to seven**. No
+server module was touched: the value services are generic over the owner type, `ownerExists` already
+answered for all three (SHOP's existence being `ownerId === storeId`, the one owner id in the app that
+is not a row of its own table), and the write permission is table-driven through `ownerResource` —
+LOCATION and SHOP need `settings:write`, DRAFTORDER needs `orders:write`.
+
+**`available` on an owner type now means exactly one thing: there is an admin page that renders the
+metafields card for it.** `tests/unit/metafield-owner-pages.test.ts` holds the flag to that meaning
+with a hard-coded owner → page map read from source, and fails four ways. The Custom data list's
+wording moved with it: an unavailable owner reads " · no place to fill these in yet" rather than
+" · no admin pages for this resource yet", because a variant *does* have an admin screen (the product
+form's variant dialog) and what it lacks is a place for its custom data. PRODUCTVARIANT is now
+`available: false`, so Settings › Custom data shows Variants with the "Coming later" badge the page
+already renders. Two consequences: `/settings/custom-data/variants` (and its `/new` and `/[id]`
+pages) now `notFound()`, because those pages have always refused an unavailable owner; and a store
+that already created variant definitions keeps them — the rows stay, still counted on the Custom data
+row, their values still deleted with the variant — but they cannot be edited or deleted from the UI
+until a variant editor exists.
+
+Two placement rules that are not obvious from the diff. **The metafields card on a COMPLETED draft
+order is not read-only**: it passes the page's plain `canWrite` (`orders:write`), which is exactly
+what `saveMetafieldValuesAction` checks. A completed draft's contents are frozen server-side — the
+module refuses the edit, the invoice and the completion — but its custom data is merchant notes and
+the service allows them, so the page no longer presents a lock nothing enforces. And the draft
+editor's metafields prop is **optional and omitted on `orders/drafts/new`**, because an unsaved draft
+has no id to hang values on; for the same reason the location page renders no card while
+`id === "new"`. The location card is a sibling of `<LocationForm>` inside a container that repeats
+AdminPage's width, because the form owns the page frame and its save bar, and the shared card's empty
+state is worded per owner — the shop, being a singleton, reads "Add a definition to keep your own
+fields on the store itself" rather than "to give every one of these the same extra field".
+
+**`theme-account-template`** (closes `theme-templates-not-editable`). The signed-in account page is
+a theme template: `CUSTOMERS_ACCOUNT` is the **twelfth** template kind the app writes
+(ThemeTemplateType still carries 17 values; five remain unwritten), and it appears in the theme
+editor's Template select as "Account". **Only the page body is themed** — `AccountShell` (greeting,
+Orders/Addresses/Profile/Reviews nav, Log out) still frames the page in React and is not a section.
+The new section type is `main-account`, name "Order history", `enabledOn: ["CUSTOMERS_ACCOUNT"]`,
+with no settings of its own; being a `main-` section, the editor will not let it be added twice.
+`RenderContext["page"]` gained an `account` field (`{ orders, page, pageCount, total }`): the page
+runs `requireCustomer`, reads the orders and hands them over, because nothing inside a section may
+decide who is signed in.
+
+**A security note the appendix should carry: the editor's preview of the account template draws
+invented orders, not the store's own.** The preview route is gated on `content: ["read"]` alone,
+`content` and `orders` are independent permission statements, and every order row carries
+`statusPageToken` — the bearer credential the session-less order-status page authenticates on —
+straight into the preview's hrefs. Previewing real rows would have handed a content-only staff member
+a customer's order history and a capability secret. `previewPageData("CUSTOMERS_ACCOUNT")` returns
+three fabricated rows (paid/unfulfilled, fulfilled, cancelled) in the store's currency with plainly
+fake `sample-order-N` tokens. It is still the one kind that never answers `missing`, because there is
+nothing a merchant could add to make it previewable.
+
+Existing stores need no migration or backfill: their theme has no `ThemeTemplate` row for the new
+kind, and both `loadEditor` and `loadPublishedTheme` fall back to `DEFAULT_TEMPLATES`, so the
+merchant's first save upserts the row; new stores get it from `installDefaultTheme`. CUSTOMERS_LOGIN
+is cut for a concrete reason rather than for size: wave A put a conditional "why we are asking"
+banner on the login page (`loginRequiredForCheckout`), and moving that page into a section would
+either lose the banner or make a theme section read a checkout setting.
+
+### Group 3 — a shopper's own reviews, stock held for a draft, a shipment moved
+
+**`customer-reviews-and-one-tag-fewer`** (closes `review-customer-cannot-edit` and
+`review-publish-cache-tag`).
+
+*The customer's own reviews.* `/account/reviews` is a new storefront route: the account area now has
+**four** sections (Orders, Addresses, Profile, Reviews) while `AccountPath` holds **five** values, the
+fifth being `/account/reviews` — `/account/login` is a path and not a section. It is deliberately not
+themed, unlike `/account`: the orders page is the CUSTOMERS_ACCOUNT template, a customer's own reviews
+are a plain list. A customer may rewrite the rating, headline and body, or withdraw the review. A
+rewrite sends the row back to PENDING and clears `publishedAt` (the `Review_published_pair` CHECK
+requires the pair to move together), so it leaves the product page until staff publish it again —
+published words cannot be swapped for different ones without the merchant seeing them. A withdrawal
+deletes the row, which is also what frees the one-per-product slot. Two decisions worth writing down:
+a rewrite **clears** `moderatedByUserId` (the row is unmoderated again) and **keeps** the store's
+reply if there is one — staff wrote those words and only staff take them back, and they see the reply
+beside the new text in Products › Reviews before publishing again. The ownership rule, for anyone
+extending this: `Review.customerId` is the only proof, matched as `(id, storeId, customerId)`, never
+the email; no Server Action takes a customer id, because `asCustomer` resolves the store from the
+request host and the customer from the session; and an empty customerId is refused before the query,
+because `where: { customerId: undefined }` is a filter Prisma drops. Two new PRODUCT `Event` actions,
+`review_revised` and `review_withdrawn`, both attributed to the app exactly like `review_submitted` —
+`Event.action` is a free string, so no enum value and no migration.
+
+Out of v1, each with its reason: editing `authorName` or `email` (the identity the moderation queue
+trusts), any edit for a review left while signed out (no `customerId` to prove ownership, and an
+emailed token is a whole auth surface), an edit history, and any staff notification that a review
+changed — the queue's PENDING badge is the signal. One more is a Cache Components consequence rather
+than a choice: **the product page still shows the full review form to a customer who has already
+reviewed that product.** That section is a cached render that reads neither cookies nor headers, so it
+cannot know who is looking. What it does now is fail usefully — the refusal reads "You've already
+reviewed this product. You can edit or remove your review in your account."
+
+*One cache tag fewer.* **`tags.reviews(storeId)` is reserved and passed to no `cacheTag`** — the third
+of the six things a reader would otherwise rediscover. Publishing one review used to expire the cached
+review summary of every product in the store, because both storefront reads carried the store tag and
+`invalidateReviews` fired it, while no store-wide read exists. Both reads now carry only
+`tags.productReviews(productId)` and `invalidateReviews(storeId, ids)` expires only those products.
+The key is kept in `src/server/cache.ts` for the store-wide review list that does not exist yet — the
+same call Phase 6 made for the reserved `JobType` values — and `invalidateReviews` keeps its `storeId`
+parameter, so its external caller in `customers/mutations.ts` is unchanged.
+`tests/unit/reviews-cache-tag.test.ts` fails if any file under `src/` ever passes `tags.reviews` to
+`cacheTag` again: the reservation is what makes the removal safe to keep. **The lesson is worth more
+than the feature.** That guard shipped reading each `cacheTag(` call only as far as the first `)`, so
+`cacheTag(tags.productReviews(productId), tags.reviews(storeId))` — the likeliest re-add, and the
+exact shape of the deleted code with its arguments swapped — was invisible to it, and the file's own
+self-check read the same truncated text and was satisfied. It now reads the whole call with balanced
+parentheses and pins its own reader against six positive and five negative decoys. A source-scanning
+guard needs a test of the scanner, not only of the thing scanned.
+
+**`draft-order-inventory-hold`**. `DraftOrder.reserveInventoryUntil` has a writer at last: a "Reserve
+stock until" date control in the Stock card of the draft editor's right column. `claimOpenForCart` is
+now `claimOpen`, taking `{cartId}` or `{draftOrderId}` and composing its UPDATE with `Prisma.sql` so
+each owner is claimed by its own indexed equality — the groundwork index is exactly what the draft
+claims and releases read by — and `reserveForDraftOrder`, `releaseDraftOrderReservations`,
+`consumeDraftOrderReservations` and `retimeDraftOrderReservations` sit beside the cart trio. No schema
+change of any kind beyond groundwork's index. Appendix D's row "Draft order with
+`reserveInventoryUntil` → `available −q`, `reserved +q`, RESERVATION_CREATED" is true as written; the
+ledger's `referenceDocumentUri` for it is `draft_order:<id>`, a new prefix beside `cart:`, `order:`,
+`fulfillment:`, `refund:` and `reservation:`.
+
+**A date-only control means the hold runs through the end of that day, UTC**: the stored instant is
+`<date>T23:59:59.999Z`. The precedent in this tree is `AccessToken` expiry (`expiryFromDay`). **Gift
+cards take the other route** — they store midnight and add a day when reading — so nobody should
+write "the same rule gift card expiry uses": the two store opposite ends of the same day. Because the
+stored instant is the end of the named day, *today* is an acceptable choice, which is where this
+differs from gift cards' "Choose today or a later date"; only a **changed** date must be in the
+future, so a draft whose hold lapsed can still be saved. A tracked DENY line short of stock refuses
+the whole save ("<Product> (<Variant>) doesn't have enough stock to reserve.") and nothing is held —
+the transaction rolls back, so a brand-new draft is not created either — while a CONTINUE line holds
+regardless, as at checkout.
+
+**The boundary this feature ships across is worth stating once for every schema like it.**
+`saveDraftOrderAction` parses `draftOrderInputSchema` and hands `saveDraftOrder` the parsed **output**,
+which parses the same schema again. **Every transform in that schema must therefore be idempotent.**
+`reserveInventoryUntil` was not — a `Date` is neither `""` nor a string date — so the first date a
+merchant picked threw a raw ZodError out of the Server Action and no draft was saved, while every
+integration case passed, because they called the service with a raw string. The union now carries a
+`z.date()` arm. Gift cards have the identical schema shape and are safe only because their service
+takes the parsed output type and never re-parses; that is an accident of that call chain, not a rule
+the code states.
+
+**The column says what is held, not what was typed.** `syncInventoryHold` reports the date it actually
+honoured and `saveDraftOrder` stores that, so a draft with nothing reservable in it — only custom
+lines, or only untracked variants — produces no allocations, stores no date, and its card does not
+offer to clear a reservation that was never taken. The one case where a stored date outlives its hold
+is deliberate: a lapsed hold keeps its date as history until the merchant clears it and sets a new
+one. `releaseExpiredReservations` needed no change, because the statement deliberately reads no draft
+id and a lapsed draft hold comes back referenced `reservation:<id>`; the consequence worth writing
+down is that a draft's lapsed rows count **one each** in the number that function returns (a cart's
+count once), so the cron figure is a maintenance number and not a count of anything. `placeOrder`
+consumes a draft's hold alongside the cart branch, merging into the same `consumed` map, so the
+existing "commit the remainder from `available`" split and the leftover give-back loop already serve
+both paths — and a draft with no hold claims no rows and gets an empty map, which is what makes every
+pre-existing draft complete exactly as before. **Deleting a draft releases its hold before the row
+goes**: `InventoryReservation.draftOrderId` cascades, so deleting first would drop the rows with the
+units still missing from `available` and nothing left to say where they went. Two new DRAFT_ORDER
+activity actions, `stock_reserved` and `stock_released`, and `invalidate(tags.products(storeId))`
+whenever stock actually moved, because a hold takes units out of what the storefront sells from. A
+COMPLETED draft's Stock card no longer claims a live hold: completion turned the reservation into the
+order's committed units, so it reads "Stock was reserved … ; completing it moved those items onto the
+order".
+
+`DraftEditorState` gained `reserveInventoryUntil: string | null` ("YYYY-MM-DD"), and `DraftEditorProps`
+gained `today: string`, passed by both pages that render the editor as `isoDate(new Date())`: the date
+control's `min` is computed on the server, the way the two gift card screens do it, because
+`DraftEditor` is a client component that is still server-prerendered and a browser clock would emit a
+different `min` on hydration for a few hours of every day. It is the UTC day, because that is the
+calendar the service validates against.
+
+**`fulfillment-relocate`** (closes the re-routing half of `fulfillment-scheduling-and-routing`).
+`moveFulfillmentOrder(storeId, fulfillmentOrderId, locationId, actor)` moves one shipment to another
+of the store's active locations and moves the units it still holds with it, in one transaction:
+`lockOrder`, re-read under the lock, `lockStockRows`, then per tracked line a `moveInventory` pair
+(old location `committed −q` / `available +q`, reason ORDER_LINE_REMOVED; new location
+`available −q` / `committed +q`, reason ORDER_PLACED) sharing one `groupId` and
+`referenceDocumentUri: order:<id>`. No schema change: `OrderEvent.action` is a free string, so
+`fulfillment_relocated` needed no enum, and both inventory reasons were already in it.
+
+**What a move refuses, all of it under the order lock**: a cancelled order; any unreleased hold
+("Release the hold before moving these items to another location"); status CLOSED, CANCELLED or
+IN_PROGRESS; **any** `Fulfillment` row for that shipment, cancelled parcels included — deliberately
+the stricter reading of "nothing has shipped from here", because units once packed at the old shelf
+are a restock decision rather than a re-route; PICK_UP, because where a buyer collects is the delivery
+method's promise and not a routing choice; and a target that is the same location, deactivated, or
+another store's. A later wave that wants a re-route after a cancelled parcel should relax exactly one
+clause (`fo._count.fulfillments`) and say so. **What it deliberately does not check is stock at the
+destination.** A re-route is what a merchant does because the counts were wrong, so refusing on the
+counts would refuse the case the control exists for; the move can leave `available` negative at the
+target, which reads on the Inventory screen exactly like an oversold order. Two related facts: the
+units that move are each line's `remainingQuantity`, so a refund or an edit that already took units
+off cannot move them twice, and an untracked item travels with the shipment and moves no counts at
+all.
+
+**Webhooks, stated correctly**, because a receiver's owner would otherwise be misled: a relocation
+emits exactly one ORDER topic — `orders/updated` — plus the `inventory_levels/update` that every stock
+move emits, one per location per tracked line, so two for a single-line move. `recomputeOrder` would
+have emitted no ORDER topic by itself, since a move changes none of the columns `emitOrderTransition`
+watches, so the service emits `orders/updated` explicitly the way a note or a tag edit does, and the
+`once` key keeps it to a single delivery. Also worth documenting for receivers: the order payload
+carries parcels (`fulfillments`) but no fulfillment orders, so nothing in the body names the new
+location — the event is the receiver's cue to re-read. Adding the assigned location to the order
+payload is a payload change nobody owned this wave. There is no Admin API endpoint for re-routing
+either: it is an admin-screen action only, and nothing else in the tree writes `assignedLocationId`
+after order creation.
+
+**The control shipped dead, and the fix is a rule.** The order page's fulfillment-order card gains
+"Move to another location" beside "Hold fulfillment", drawn only when there is somewhere to move to;
+the view model decides that (`moveTargets`) using the service's own rules on data the page already
+holds, and the service re-checks every rule under its lock, so a stale page gets a refusal rather than
+a silent move. But the page never passed `locations`, every card got an empty list, and the suite was
+green because its own helper passed what the page did not. `locations` is now a **required** option on
+`buildOrderView`, so `tsc` names any caller that forgets it: an omitted list is a page that forgot to
+read them, not a one-location store. **A view-model option that silently degrades to "draw nothing"
+must be required, not optional.**
+
+**Scheduling was cut, and the two dead banners are now deliberately dead** — the second of the six
+things a reader would otherwise rediscover. Writing `FulfillmentOrder.fulfillAt` still has no
+producer, so SCHEDULED remains unreachable and both SCHEDULED banners in `fulfillment-order-card.tsx`
+(the "Scheduled to fulfill on …" line and "Items can be fulfilled on the scheduled date") stay dead
+code on purpose. Scheduling would need a `SCHEDULE_DUE` maintenance pass — a new claimant on the cron
+route for a feature no screen asks for. The engine arms for it already exist in
+`src/lib/commerce/order-status.ts`.
+
+**`order-edit-add-shipping-line`** (closes the adding half of `order-edit-shipping-lines`). The edit
+screen can now put **one** postage charge on a placed order, at a price the merchant types, under the
+same `orders: ["write"]` permission an item addition needs — no refund permission, because nothing
+goes back. It is written in the edit's first transaction as a custom `ShippingLine`: `custom: true`,
+`source: "platform"`, `deliveryMethodType: SHIPPING`, no `shippingRateHandle`, no `code`, with
+`originalPrice = discountedPrice = currentDiscountedPrice` and its own `TaxLine` rows carrying
+`orderId` as well as `shippingLineId`. No schema change and no migration: everything it needed was
+already on `ShippingLine`.
+
+**Three orders refuse it outright**, and the screen says so before the control is offered (the plan
+carries `shippingBlocked`, so the card shows the reason instead of an input): an order carrying a
+SHIPPING-class `DiscountApplication`, because re-evaluating a free-shipping discount against a new
+line is what would corrupt the allocations the refund engine prorates against; an order that already
+carries more than one shipping line, because `deliveryPlan` and `taxAddressOf` both read
+`shippingLines[0]` and a third line has no owner; and a PICK_UP order, which has no postage.
+**Consequence worth recording: an order can now legitimately end up with two shipping lines** (the one
+it was placed with plus one an edit added), so `EDIT_INCLUDE.shippingLines` is ordered by id ascending
+and `shippingLines[0]` stays the line the order was placed with — the delivery plan and the tax
+address must never be decided by a charge an edit added.
+
+**The money.** Adding postage of P with tax T moves **both twins**, the way Appendix Q's "Totals" rule
+moves them for an addition: `totalShippingPrice` and `currentShippingPrice` by P, `totalTax` and
+`currentTotalTax` by T, `totalPrice` and `currentTotalPrice` by P + (taxesIncluded ? 0 : T). No
+line-item column moves. That is what keeps
+`totalPrice = subtotalPrice + totalShippingPrice + (taxesIncluded ? 0 : totalTax)` true and the order
+page's payment card rows summing to the Total it prints; an integration case pins both identities. The
+typed amount is capped at 1,000,000,000 minor units — the project's own money ceiling — because every
+column it reaches is an INTEGER and a larger figure previewed fine and then died on a Prisma P2020 that
+`guarded()` rethrows. The postage is counted inside the edit's added half (`OrderEdit.addedSubtotal`,
+`addedTax`, `addedTotal` include it, and `amountDue` is items plus postage), which is deliberate and
+load-bearing: the order page offers "Mark as paid" on an already-paid order only when some edit has
+`addedTotal > 0`, and Mark as paid collects the charge to the cent. **Tax** is `computeTax` at the
+order's stored `taxesIncluded`/`taxExempt` and the address the order was taxed at (Appendix H: pickup
+→ shipping → billing → store), using the **store's** `taxShipping` setting. There is no per-order
+shipping-tax column, so a store that turns `taxShipping` off after an order was placed will add
+untaxed postage to it — the same shape as the existing "an edit after a rate change can leave two rates
+with the same title on one order".
+
+**The customer email adds up.** `ORDER_EDITED` builds its "Added to your order" list from
+`OrderEdit.lineItems`, and a `ShippingLine` carries no column saying which edit wrote it — so the
+postage is named by the same arithmetic the timeline entry uses, `OrderEdit.addedSubtotal` less the
+added line items' own `discountedTotal`, and listed as a "Shipping" row so the list sums to the figure
+beneath it. The sentence now reads "… is still to pay for what was added to your order" rather than
+"for the items that were added", which a postage-only edit asserted over an empty list — by default,
+because the notification checkbox is on whenever the order has an address. The row is titled "Shipping"
+rather than by the merchant's own title, which is the one thing the arithmetic cannot recover; the
+resumed edit's timeline entry has the same shape ("Order edited: added shipping ($6.00 owed)"), exact
+in money and missing only the name. A mixed edit reads e.g. `Order edited: added 1 × Mixed Mug,
+shipping "Next day" ($16.00 owed); removed 1 × Mixed Tee ($25.00 refunded)`.
+
+**A resumed edit, and the rule the screen must keep.** A resume writes the added half no second time,
+so a request still carrying a shipping charge is refused with "Part of this edit is already saved, so
+a shipping charge can't be added to it" — the same rule an item picked after the refusal gets, and for
+the same reason. **The Shipping card is therefore drawn on a resume whenever the draft still holds a
+charge**, showing the charge and its remove button, because hiding it removed the only control that
+could clear an error the merchant is told to clear: an error that never clears, a Save that never
+enables, and a page whose only escape was a reload. The added-items card was already drawn on a resume
+for exactly this reason. Relatedly, the refusal names what was written: when the refund half is
+declined after the added half committed, the message appends "The items you added are already on this
+order; …" only when items were written, and "The shipping charge you added is already on this order;
+…" for a postage-only edit — the service carries `wroteAdditions: "items" | "shipping" | null` rather
+than a boolean for this. The `order_edits/create` payload is unchanged in shape: `addedSubtotal` /
+`addedTax` / `addedTotal` now include the postage while `addedLineItems` still lists only line items,
+so a subscriber adding up `addedLineItems` will not reach `addedTotal` on an edit that charged
+postage.
+
+### The gate, and how the wave was reviewed
+
+At `d2908a1`, the wave's last code commit: `pnpm typecheck` and `eslint` clean, vitest **92 files /
+2113 tests**, `pnpm build` passes and `prisma migrate diff` is empty. This document's own commit
+adds twenty-two cases, in four checks, to `tests/unit/docs.test.ts` and no files — they check the
+reconciliation below, because an entry left in Appendix V's Wave B list reading as though it still
+waits is how the next wave re-plans work that already exists. The Playwright suite is **87 tests**,
+85 before the wave — `tests/e2e/metafield-owner-cards.spec.ts` and
+`tests/e2e/account-reviews.spec.ts` are new. Groups 1 and 2 each passed the browser suite in one run
+(85/85, 86/86). **Group 3 did not, and this appendix should not say it did:**
+`tests/e2e/settings-markets.spec.ts` timed out once waiting 30 s for the header search dropdown,
+because that is usually the run's first hit on the suggest route and the gate clears the Turbopack
+dev cache first, so the wait covered a cold compile; a failed chrome-settings test stops the
+dependent chrome-exclusive and chrome-alone projects, so five specs did not run. The spec passes in
+15 s warm, its first-hit wait now allows 90 s (the neighbouring first-hit page wait already allowed
+60), and the five held-back specs were then run one project at a time and pass.
+
+Across the wave the skeptics raised **45 findings the fixers applied** — 2 in groundwork, then 15, 13
+and 15 by group — **none refuted**, one coverage gap accepted and written down, plus one lead fix
+after group 1 (the collection editor's 250-row window) and two blockers in group 3 that the builders'
+own green tests hid: the draft-order date that could not be saved from the admin while every test
+passed a raw string, and the move control that never rendered while every `moveTargets` assertion
+passed.
+
+**One more defect, found by this document's own gate and fixed in its commit.** The full vitest run
+that closes the docs item went red on `tests/integration/order-edit.test.ts` — "keeps the admin's
+payment card adding up" — then green alone and green on the next full run, which is the signature of
+an unordered read rather than of a flaky test. `order-edit-add-shipping-line` made it legitimate for an order to carry
+**two** shipping lines and ordered them in the edit's own read (`EDIT_INCLUDE`), but every other load
+of the relation was still bare: the order page's `getOrderDetail`, the order list's `take: 1`, the
+storefront's order-status read, the refund context, the order webhook payload and the order emails.
+Postgres returns a bare relation in heap order, and under the parallel suite other files' deletes free
+earlier pages, so the added "Courier" row could sit physically before "Standard". Nine places say
+`shippingLines[0]` and mean *the delivery this order was placed with* — the order list (its query and
+its page), the order page's fulfillment card, the fulfill page, the packing slip, the order emails,
+the order-status page, and the edit's delivery plan and tax address — so after an edit any of them
+could have named the added postage as the delivery method.
+Every load now states `orderBy: { id: "asc" }` (ids are UUIDv7, so that is creation order), and
+`tests/unit/shipping-lines-order.test.ts` holds the rule with a source scan over `src/`: a bare
+`shippingLines: true`, or a relation argument with an `include`/`select`/`take` and no `orderBy` of
+its own, names the file and fails; writes, type literals and payload maps are not loads. The scan's
+first catch was itself — a greedy reduction hid an `orderBy` written between two nested objects — so
+that shape is one of its pinned decoys. With it the suite is **93 files / 2138 tests**, green on two
+consecutive full runs.
+
+### Known gaps, said out loud
+
+Deferred with a reason, and none of them blocking:
+
+- **The five Wave B items that still wait** — `webhook-dns-rebind`, `order-edit-no-auto-charge`,
+  `sitemap-pagination`, `menu-metaobject-link` and `appendix-a-unverified` — each restated in
+  Appendix V with the v1 its verifier carved and the reason it waits, re-audited at the top of this
+  wave. Two are hard environmental blocks (empty Stripe keys; the open web), one is blocked on a
+  prerequisite that is its own feature plus a migration, one is a by-design decision with its trigger
+  named, and one would trade a documented cache property for an unreachable ceiling.
+- **Merged carts are swept by nothing.** `runCartCleanup` deletes only ACTIVE carts and its own
+  comment says MERGED and EXPIRED are somebody else's states to own. A retention pass for them is a
+  known gap rather than an oversight, and wave B made more of them.
+- **A dropped or clamped line in a cart merge is not reported to the shopper.** The login succeeds
+  silently; what did not come across stays readable on the merged cart, but nobody is told.
+- **Nothing renders the live account page from a published, merchant-edited CUSTOMERS_ACCOUNT
+  template.** `tests/integration/theme-account.test.ts` proves the document round-trips through
+  `saveDraft`/`publishDraft`/`loadPublishedTheme` and `tests/e2e/customer-accounts.spec.ts` proves the
+  DEFAULT template renders; the composition of the two is unexercised. The path was read instead and
+  is right (`render.tsx` picks `ctx.theme.templates[kind] ?? DEFAULT_TEMPLATES[kind]`, and the theme
+  module seeds from `DEFAULT_TEMPLATES` before overlaying rows). Closing it wants a Playwright that
+  edits and publishes the demo store's live theme, which is a shared-fixture mutation with no safe
+  restore; rendering the section in vitest is not an option, because `RenderSections` pulls
+  `next/link` through an RSC tree. The honest record is this line.
+- **The admin collection editor still cannot show or reorder products past its first 250.** It keeps
+  them now rather than dropping them, and says how many it is not showing, but paging that screen is
+  unbuilt — and the window is computed at save time, so a membership change by somebody else between
+  load and save shifts which rows count as unseen.
+- **A CUSTOM collection of more than 5000 products cannot be replaced over the API at all**, and the
+  answer's `products` display array stops at 250 whatever the collection's length, so a client reads
+  the rest one product at a time.
+- **`order_transactions/create` is still reserved and unemitted**, and so are twenty other topics. The
+  first needs a `recordTransaction()` chokepoint and a payload that strips three fields; the rest have
+  no write path instrumented at all.
+- **`EMITTED_TOPICS` is two under `MAX_SUBSCRIPTIONS`.** The next wave that emits three more topics
+  turns `tests/integration/order-edit.test.ts` red with a message naming neither the test nor the
+  catalogue.
+- **Comments, and the `Comment` model behind them, stay unbuilt.** The admin no longer offers the
+  setting; the schema still carries the model and its status enum with no reader and no writer, by
+  design.
+- **Variant custom data has nowhere to live.** PRODUCTVARIANT is `available: false`, definitions
+  already created stay and are still counted, and they cannot be edited or deleted from the UI until a
+  variant editor exists.
+- **A relocation can leave `available` negative at the destination**, on purpose, and no order payload
+  names the new location — the receiver's cue is `orders/updated` and a re-read.
+- **Removing a shipping line through the edit screen is still unbuilt.** Over-charged postage comes
+  back through the refund screen's shipping rows, which has always worked; re-rating against
+  Appendix G, changing `deliveryMethodType` or `pickupLocationId`, and editing an existing line's
+  price in place all stay out.
+- **A campaign email prints the store's currency whatever market the recipient is in.** Only
+  `priceAdjustmentBps` is applied; a market that only re-denominates changes nothing in an email,
+  while the landing page it links to is priced for wherever the reader is browsing from.
+- **A lapsed draft hold keeps its date as history**, and is not silently re-taken; a draft's hold is
+  not re-taken when its lines change either — completion reconciles the difference in both directions.

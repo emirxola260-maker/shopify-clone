@@ -725,7 +725,7 @@ async function loadRefundState(tx: Tx | typeof db, orderId: string) {
           variant: { include: { inventoryItem: true } },
         },
       },
-      shippingLines: { include: { taxLines: true, refundShippingLines: true } },
+      shippingLines: { orderBy: { id: "asc" }, include: { taxLines: true, refundShippingLines: true } },
       transactions: true,
     },
   });
@@ -1167,7 +1167,7 @@ export async function cancelOrder(storeId: string, orderId: string, raw: unknown
   const input = cancelInputSchema.parse(raw);
   const order = await db.order.findFirst({
     where: { id: orderId, storeId },
-    include: { lineItems: true, transactions: true, shippingLines: true, returns: { where: { status: { in: ["REQUESTED", "OPEN"] } }, select: { name: true } } },
+    include: { lineItems: true, transactions: true, shippingLines: { orderBy: { id: "asc" } }, returns: { where: { status: { in: ["REQUESTED", "OPEN"] } }, select: { name: true } } },
   });
   if (!order) throw new UserError("Order not found");
   if (order.cancelledAt) throw new UserError("This order is already cancelled");
