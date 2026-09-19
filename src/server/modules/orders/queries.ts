@@ -82,7 +82,10 @@ export async function listOrders(storeId: string, query: OrderListQuery = {}) {
     rows: rows.map((o) => ({
       ...o,
       itemCount: o.lineItems.reduce((s, l) => s + l.quantity, 0),
-      customerName: o.customer ? [o.customer.firstName, o.customer.lastName].filter(Boolean).join(" ") || o.customer.email : o.email,
+      // the order's own email last, so a customer whose personal data was redacted — no name, no
+      // address on the row — is still named by the address the order was placed with, which is kept
+      // as the record of the sale. The order detail page has always read it that way.
+      customerName: o.customer ? [o.customer.firstName, o.customer.lastName].filter(Boolean).join(" ") || o.customer.email || o.email : o.email,
       deliveryMethod: o.shippingLines[0]?.title ?? null,
     })),
   };

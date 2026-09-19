@@ -34,12 +34,21 @@ function badId<T>(): ActionResult<T> {
   return fail("Order not found");
 }
 
-export async function markAsPaidAction(handle: string, orderId: string): Promise<ActionResult<string>> {
+/**
+ * What the merchant typed into "Mark as paid": whole minor units above zero, or null for the whole
+ * outstanding balance. How much of the balance it may be is the service's to say — it re-reads the
+ * order under its own lock, and this side of the wire cannot know what is still owed.
+ */
+const paymentAmountSchema = z.number().int().positive().nullable();
+
+export async function markAsPaidAction(handle: string, orderId: string, rawAmount: unknown = null): Promise<ActionResult<string>> {
   const id = idSchema.safeParse(orderId);
   if (!id.success) return badId();
+  const amount = paymentAmountSchema.safeParse(rawAmount ?? null);
+  if (!amount.success) return fail("Enter the amount you received");
   return orderAction(async () => {
     const { store, session } = await requireStore(handle, { orders: ["write"] });
-    return markAsPaid(store.id, id.data, session.user.id);
+    return markAsPaid(store.id, id.data, session.user.id, amount.data);
   });
 }
 

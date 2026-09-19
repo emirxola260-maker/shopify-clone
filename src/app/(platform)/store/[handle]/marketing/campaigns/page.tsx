@@ -16,13 +16,14 @@ export const metadata = { title: "Campaigns" };
 /**
  * Marketing › Campaigns.
  *
- * Read-gated on `customers`, like the Customers screen it is built on: looking at what was sent to
- * whom is reading. Every button here needs `customers:write`, and every action re-checks it.
+ * Read-gated on `marketing`: looking at what was sent to whom is reading, and the subscriber list is
+ * what Marketing is a right over. Every button here needs `marketing:write`, and every action
+ * re-checks it.
  */
 export default suspended(async function CampaignsPage({ params, searchParams }: PageProps<"/store/[handle]/marketing/campaigns">) {
   const { handle } = await params;
   const sp = await searchParams;
-  const { store } = await requireStoreOrRedirect(handle, { customers: ["read"] });
+  const { store } = await requireStoreOrRedirect(handle, { marketing: ["read"] });
   const { canWrite } = await campaignPermissions(handle);
   const str = (k: string) => (typeof sp[k] === "string" ? (sp[k] as string) : undefined);
   const q = str("q")?.trim() ?? "";

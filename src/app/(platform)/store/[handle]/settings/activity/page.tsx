@@ -50,7 +50,8 @@ export default suspended(async function ActivityPage({ params, searchParams }: P
     message: e.message,
     type: subjectLabel(e.subjectType),
     // link only to pages this member can open
-    href: can(permissions, subjectResource(e.subjectType), "read") ? `/store/${handle}${subjectPath(e.subjectType, e.subjectId, e.action)}` : null,
+    // the action, not only the subject type: a campaign event is a STORE row whose page is Marketing
+    href: can(permissions, subjectResource(e.subjectType, e.action), "read") ? `/store/${handle}${subjectPath(e.subjectType, e.subjectId, e.action)}` : null,
     when: listDateLabel(e.createdAt, now, tz),
     whenTitle: longDateLabel(e.createdAt, tz),
     // `actor`, not `userName`: an app's write carries no user id, so reading the name alone left the

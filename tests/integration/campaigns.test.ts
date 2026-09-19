@@ -2,6 +2,7 @@ import { readFileSync, readdirSync } from "node:fs";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { db } from "@/server/db";
+import type { Prisma } from "@/generated/prisma/client";
 import { DEV_MAIL_DIR } from "@/server/email";
 import type { JobRow } from "@/server/jobs";
 import { UserError } from "@/lib/action";
@@ -33,6 +34,7 @@ import {
 import { saveProduct } from "@/server/modules/products";
 import { listActivity } from "@/server/modules/staff/activity";
 import { campaignBlockView, campaignStore } from "@/server/modules/campaigns/render";
+import { can, parseStoredPermission } from "@/server/modules/staff/roles";
 import type { ProductInput, VariantInput } from "@/lib/schemas/product";
 import { createTestStore } from "../support/fixtures";
 import { sweepDevMail } from "../support/dev-mail";
@@ -1005,6 +1007,132 @@ describe("the campaign list", () => {
 
       const searched = await listCampaigns(mine.store.id, { q: "sent one" });
       expect(searched.rows.map((r) => r.title)).toEqual(["A sent one"]);
+    } finally {
+      await mine.cleanup();
+    }
+  });
+});
+
+// ───────────── who may send one ─────────────
+
+/**
+ * The permission behind every screen above, against the database that holds it.
+ *
+ * `marketing` is a right of its own from Phase 7, and the one thing that must not happen is a
+ * colleague who could mail the list on Monday being refused on Tuesday. Built-in roles are code and
+ * are pinned beside it (src/server/modules/staff/roles.test.ts). Custom roles are rows — one JSON
+ * *string* per store per role name — and the only thing that carries them across is the data
+ * migration in 20260919090000_phase7_groundwork. So this case runs that migration's own statement,
+ * read from the file rather than retyped, against rows written the way Better Auth writes them.
+ *
+ * The statement is run **exactly as it ships** — unscoped, walking the whole table, which is what it
+ * does on a real deployment and is why its `FOR r IN SELECT …` has no store filter. That is also why
+ * every case below runs inside a transaction this file rolls back: `localhost:5433` is shared with
+ * the dev server and with whatever Playwright is doing, and tests/e2e/staff-permissions.spec.ts
+ * creates a custom role of its own through the UI. Rewriting somebody else's row and leaving it
+ * rewritten would be this suite reaching outside its own store, which nothing here is allowed to do.
+ * Its own two rows belong to a throwaway store and go with it.
+ */
+describe("the marketing permission migration", () => {
+  /** The DO block of the groundwork migration, exactly as it will run on a deployment. */
+  const backfill = () => {
+    const file = readFileSync(path.join(process.cwd(), "prisma/migrations/20260919090000_phase7_groundwork/migration.sql"), "utf8");
+    const block = file.slice(file.indexOf("DO $$"));
+    expect(block, "the DO block of the groundwork migration").toContain(`'{"marketing":["read","write"]}'::jsonb`);
+    // it really is unscoped — that is the statement under test, and the reason for the rollback below
+    expect(block, "the shipped statement walks every row").not.toContain(`"organizationId" =`);
+    return block;
+  };
+
+  /** Thrown to roll the transaction back once the case has had its answers. */
+  class Rollback extends Error {}
+
+  /**
+   * Run `fn` against the database and undo every write it made, including the migration's own.
+   * Rows committed before the call are visible inside it, so the fixtures above are set up normally.
+   */
+  async function rolledBack(fn: (tx: Prisma.TransactionClient) => Promise<void>) {
+    try {
+      await db.$transaction(async (tx) => {
+        await fn(tx);
+        throw new Rollback();
+      });
+    } catch (e) {
+      if (!(e instanceof Rollback)) throw e;
+    }
+  }
+
+  const storedPermission = async (tx: Prisma.TransactionClient, id: string) => (await tx.organizationRole.findUniqueOrThrow({ where: { id }, select: { permission: true } })).permission;
+
+  it("grants marketing to every custom role that could already mail the list, and to no other", async () => {
+    const mine = await createTestStore("Marketing roles");
+    try {
+      // what Better Auth stores today: the matrix as JSON, written by toAuthPermission
+      const canMail = '{"products":["read"],"customers":["read","write"]}';
+      const cannotMail = '{"orders":["read"],"customers":["read"]}';
+      const editor = await db.organizationRole.create({
+        data: { id: `${mine.store.id}-editor`, organizationId: mine.store.id, role: "customer editor", permission: canMail, createdAt: new Date() },
+        select: { id: true },
+      });
+      const viewer = await db.organizationRole.create({
+        data: { id: `${mine.store.id}-viewer`, organizationId: mine.store.id, role: "customer viewer", permission: cannotMail, createdAt: new Date() },
+        select: { id: true },
+      });
+
+      await rolledBack(async (tx) => {
+        await tx.$executeRawUnsafe(backfill());
+
+        // the one that could mail the list keeps being able to, under the name the app now uses
+        const granted = parseStoredPermission(await storedPermission(tx, editor.id));
+        expect(granted.marketing).toEqual(["read", "write"]);
+        expect(can(granted, "marketing", "write")).toBe(true);
+        // and everything else it held is untouched
+        expect(granted.customers).toEqual(["read", "write"]);
+        expect(granted.products).toEqual(["read"]);
+
+        // the read-only one gains nothing at all — the row is byte-identical to what went in
+        expect(await storedPermission(tx, viewer.id)).toBe(cannotMail);
+        expect(can(parseStoredPermission(cannotMail), "marketing")).toBe(false);
+
+        // safe to run again: a role somebody has since narrowed is not handed the right back
+        await tx.organizationRole.update({ where: { id: editor.id }, data: { permission: '{"customers": ["read", "write"], "marketing": ["read"]}' } });
+        await tx.$executeRawUnsafe(backfill());
+        expect(parseStoredPermission(await storedPermission(tx, editor.id)).marketing).toEqual(["read"]);
+      });
+
+      // and the rollback really undid it, so nothing outside this store was left rewritten
+      expect(await storedPermission(db, editor.id)).toBe(canMail);
+    } finally {
+      await mine.cleanup();
+    }
+  });
+
+  /**
+   * The migration is one statement for the whole table, so a single unreadable value must not take
+   * the file — and with it the `Dispute.stripeCreatedAt` column in the same migration — down. The
+   * suite already pins that `parseStoredPermission` reads `{not json` as no permissions at all; this
+   * is the other half of that story, in Postgres rather than in TypeScript.
+   */
+  it("skips a permission that is not JSON instead of failing", async () => {
+    const mine = await createTestStore("Broken role");
+    try {
+      const broken = await db.organizationRole.create({
+        data: { id: `${mine.store.id}-broken`, organizationId: mine.store.id, role: "broken", permission: "{not json", createdAt: new Date() },
+        select: { id: true },
+      });
+      const sound = await db.organizationRole.create({
+        data: { id: `${mine.store.id}-sound`, organizationId: mine.store.id, role: "sound", permission: '{"customers":["read","write"]}', createdAt: new Date() },
+        select: { id: true },
+      });
+
+      await rolledBack(async (tx) => {
+        await expect(tx.$executeRawUnsafe(backfill())).resolves.toBeDefined();
+
+        expect(await storedPermission(tx, broken.id)).toBe("{not json");
+        expect(parseStoredPermission(await storedPermission(tx, broken.id))).toEqual({});
+        // and the row beside it was still migrated
+        expect(parseStoredPermission(await storedPermission(tx, sound.id)).marketing).toEqual(["read", "write"]);
+      });
     } finally {
       await mine.cleanup();
     }

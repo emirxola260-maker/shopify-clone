@@ -14,6 +14,7 @@ import { emitWebhook } from "@/server/modules/webhooks/emit";
 import { kickWebhooks } from "@/server/modules/webhooks/kick";
 import { customerPayload, deletePayload } from "@/server/modules/webhooks/payloads";
 import { deleteOwnerMetafields } from "@/server/modules/metafields/owners";
+import { NOTIFICATIONS } from "@/server/modules/notifications/catalog";
 import { invalidateReviews, redactReviewsOf } from "@/server/modules/reviews";
 
 /*
@@ -434,9 +435,41 @@ export async function deleteCustomer(storeId: string, customerId: string): Promi
   return deleted;
 }
 
+/**
+ * The notification kinds whose recipient is the store's own address, not the buyer's.
+ *
+ * Read off the catalogue rather than listed here, so a staff notification added later is covered
+ * without anybody remembering this file exists. The three of them (`STAFF_NEW_ORDER`,
+ * `STAFF_NEW_REVIEW`, `STAFF_PAYMENT_FAILED`) carry the customer's id — which is how the log filters
+ * to a person — while addressing the store's notification recipients.
+ */
+const STAFF_NOTIFICATION_KINDS = NOTIFICATIONS.filter((n) => n.audience === "staff").map((n) => n.kind);
+
+/** What a subject says where it used to print the address, so the row still reads as a sentence. */
+const REDACTED_ADDRESS = "[redacted]";
+
+/**
+ * `text` with every occurrence of `folded` taken out, matched without case and **literally**.
+ *
+ * No pattern is built from the address: `indexOf` over a lower-cased copy, so `_` and `%` in a local
+ * part stay the ordinary characters they are, which is the same rule the SQL in this file follows
+ * for the opposite reason (see `assertUniqueContact`). `folded` is already lower-cased by the caller.
+ */
+function withoutAddress(text: string, folded: string): string {
+  const haystack = text.toLowerCase();
+  let out = "";
+  let from = 0;
+  for (;;) {
+    const at = haystack.indexOf(folded, from);
+    if (at === -1) return out + text.slice(from);
+    out += text.slice(from, at) + REDACTED_ADDRESS;
+    from = at + folded.length;
+  }
+}
+
 /** Everything the person keeps a claim on, once a redaction request has been honoured. */
 export const REDACTION_REMOVES =
-  "their name, email, phone, note, saved addresses, custom fields, customer timeline and abandoned checkouts, the address kept in past campaign sends, their name and email on any review they left, and every email this store would have sent them — marketing, checkout reminders and mail about the orders they already placed";
+  "their name, email, phone, note, saved addresses, custom fields, customer timeline and abandoned checkouts, the address kept in past campaign sends, in the log of every email this store sent them and beside the discount codes they redeemed, their name and email on any review they left, and every email this store would have sent them — marketing, checkout reminders and mail about the orders they already placed";
 /** Everything the store keeps, because the store is required to. */
 export const REDACTION_KEEPS =
   "their orders — including the name, address and email address each order was placed with, which is kept as the record of the sale and never written to again, and that order's own timeline — and the rating and text of their reviews";
@@ -454,8 +487,18 @@ export const REDACTION_KEEPS =
  * `CustomerAddress`; every CUSTOMER metafield; the customer's own timeline, whose messages and
  * `arguments` quote the very addresses and names it recorded being changed; the email, phone, note
  * and address snapshot of every checkout they left behind — theirs whether they were signed in for it
- * or not; the address every past campaign delivery kept in `CampaignDelivery.recipient`; the link to
- * their storefront login; and the reviewer's name and address on every review they left.
+ * or not; the address every past campaign delivery kept in `CampaignDelivery.recipient`, every email
+ * the store logged **sending them** kept in `NotificationDelivery.recipient`, the address in the
+ * subject of any delivery that names them, and every discount code they redeemed kept in
+ * `DiscountUsage.email`; the link to their storefront login; and the reviewer's name and address on
+ * every review they left.
+ *
+ * **What a delivery row keeps, and why.** The three staff kinds carry the buyer's `customerId` and
+ * address the *store's* own notification recipients, so their `recipient` is not this person's data
+ * and survives: erasing it would delete the store's record of which of its people were told about
+ * this person's order. Their subject is another matter — the staff alert's default subject prints
+ * `{{customer_email}}` — and it is rewritten, so Settings › Notifications holds no address of theirs
+ * on either line.
  *
  * **Keeps**: the orders — their line items, their name/address snapshots and `Order.email`, which is
  * the address that order was placed with and is never touched here — and the rating, title and body
@@ -474,6 +517,14 @@ export const REDACTION_KEEPS =
  * customer and answers SUPPRESSED for every customer-facing kind, leaving the staff's own mail about
  * the same order alone. So the dialog's promise is the whole one: no email from the store reaches
  * them again, by any route.
+ *
+ * **One enforcement is given up with the address, knowingly.** A discount with
+ * `appliesOncePerCustomer` re-checks what was already redeemed by customer id *or* address
+ * (src/server/modules/checkout/context.ts, src/server/modules/orders/place.ts). Emptying
+ * `DiscountUsage.email` leaves the customer-id half — which still holds for a buyer who signs in —
+ * and takes the address half, so the same person checking out as a guest could use a
+ * once-per-customer code a second time. Keeping the address to enforce a discount limit is keeping
+ * the address, and the store has answered a deletion request instead.
  *
  * Nothing here writes `EmailSuppression`: that list is for addresses that bounced, and a redacted
  * customer has no address to put on it. The unique indexes tolerate the nulls — Postgres treats NULLs
@@ -541,6 +592,50 @@ export async function redactCustomer(storeId: string, customerId: string, userId
     // stays — it is the store's record that this customer was mailed, and it still points at them —
     // but the address on it goes with the rest.
     await tx.campaignDelivery.updateMany({ where: { storeId, customerId }, data: { recipient: "" } });
+
+    // The same address again, in two more logs — one of which is on screen, at Settings ›
+    // Notifications. `DiscountUsage.email` is the one nothing displays: it is copied from
+    // `Order.email` when a code is redeemed (src/server/modules/orders/place.ts) and no sweep
+    // ages that table out at all; the row itself stays, with its discount, its order and its
+    // customer, because it is the store's record that the code was used. Matched by address as well
+    // as by customer for the reason the carts above are: an order placed with this person's address
+    // under somebody else's customer id carries it just the same. Raw `lower()` equality rather than
+    // `mode: "insensitive"`, which compiles to ILIKE and would read `_` or `%` in an address as a
+    // wildcard over other people's rows.
+    await tx.$executeRaw`
+      UPDATE "DiscountUsage"
+         SET "email" = NULL
+       WHERE "storeId" = ${storeId}
+         AND ("customerId" = ${customerId} OR lower("email") = ${email}::text)`;
+    // And the delivery log of every email the store sent *them*, which keeps its recipient for 90
+    // days (NOTIFICATION_DELIVERY_RETENTION_DAYS, src/server/modules/maintenance/retention.ts). The
+    // row stays as the record that it was sent; `recipient` is NOT NULL, so it is emptied rather
+    // than nulled — the convention the campaign line above already uses. Settings › Notifications
+    // draws this column, and prints "Redacted" where it is empty, the way the campaign report does.
+    //
+    // `kind` is the scope that matters, not just `customerId`. The three STAFF_* kinds carry the
+    // *buyer's* customerId while their recipient holds the store's own notification addresses
+    // (src/server/modules/notifications/index.tsx: STAFF_NEW_ORDER shares `refs` with the
+    // confirmation beside it), so matching on the customer alone would erase the store's record of
+    // which of its own people were told about this person's orders — data that was never theirs,
+    // and not what the dialog promises. By customer id within that: a delivery the notifications
+    // module could not attach to anybody (a guest's abandoned checkout) carries no customerId, and
+    // the sweep is what takes that one out.
+    await tx.notificationDelivery.updateMany({ where: { storeId, customerId, kind: { notIn: STAFF_NOTIFICATION_KINDS } }, data: { recipient: "" } });
+
+    // The address again, one line higher on the same screen: a subject is rendered from the
+    // notification's template and the staff alert's default subject interpolates `{{customer_email}}`
+    // ("Order #1001 placed by ada@example.com"). Those rows keep their recipient, above, because the
+    // recipient is the store's — but the address in the subject is this person's, and the delivery
+    // log prints it. Rewritten rather than blanked: the subject is what tells a merchant which email
+    // the row is, and every row that is not about this person keeps its own subject untouched.
+    if (email) {
+      const named = await tx.notificationDelivery.findMany({ where: { storeId, customerId }, select: { id: true, subject: true } });
+      for (const row of named) {
+        const cleaned = withoutAddress(row.subject, email);
+        if (cleaned !== row.subject) await tx.notificationDelivery.update({ where: { id: row.id }, data: { subject: cleaned } });
+      }
+    }
 
     // the default address is `ON DELETE SET NULL`, but clearing it first keeps the order of writes
     // the same as deleteCustomer's

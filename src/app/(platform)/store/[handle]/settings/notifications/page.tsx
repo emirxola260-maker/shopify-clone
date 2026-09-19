@@ -50,7 +50,8 @@ function DeliveryRow({ handle, delivery, zone }: { handle: string; delivery: Del
         <span className="block font-medium">{info.title}</span>
         <span className="block text-xs text-[var(--p-text-subdued)]">{delivery.subject}</span>
       </td>
-      <td className="px-4 py-2 break-all">{delivery.recipient}</td>
+      {/* a redaction empties the address and keeps the row: this email really was sent */}
+      <td className="px-4 py-2 break-all">{delivery.recipient || <span className="text-[var(--p-text-subdued)]">Redacted</span>}</td>
       <td className="px-4 py-2">
         <StatusBadge tone={DELIVERY_TONES[delivery.status]}>{DELIVERY_LABELS[delivery.status]}</StatusBadge>
         {delivery.reason && <span className="mt-0.5 block text-xs text-[var(--p-text-subdued)]">{delivery.reason}</span>}

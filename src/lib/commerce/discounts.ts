@@ -20,7 +20,8 @@
  * - A CUSTOMERS-only discount with no identified customer is CUSTOMER_REQUIRED (prompt to log
  *   in / enter email); an identified customer not on the list is CUSTOMER_NOT_ELIGIBLE. A blank
  *   (empty or whitespace-only) customer id or email counts as absent. Emails are never compared here:
- *   the caller resolves DiscountUsage by customer id or case-insensitive email into `usedDiscountIds`.
+ *   the caller resolves DiscountUsage by customer id or by the address folded with `lower("email")`
+ *   — never ILIKE, which would read `_` and `%` in a local part as wildcards — into `usedDiscountIds`.
  * - Free-shipping destination rules are checked only once a country is known, so a code entered
  *   before the address is provisionally accepted. `includeRestOfWorld` matches when the caller
  *   says the destination fell into the store's rest-of-world zone.
@@ -135,7 +136,7 @@ export type DiscountContext = {
   now: Date;
   customerId: string | null;
   email: string | null;
-  /** Discount ids already redeemed by this customer or email (from DiscountUsage). */
+  /** Discount ids already redeemed by this customer id or folded address (from DiscountUsage). */
   usedDiscountIds: ReadonlySet<string> | readonly string[];
   /** ISO country code of the shipping address, or null when not known yet. */
   shippingCountryCode: string | null;

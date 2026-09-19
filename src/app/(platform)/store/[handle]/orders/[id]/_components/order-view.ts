@@ -291,7 +291,9 @@ export function buildOrderView(
     // a capture never takes more than the order still owes (items may have been taken off)
     captureAmount: Math.min(order.totalCapturable, order.totalOutstanding),
     gatewayName: order.paymentGatewayNames[0] ?? null,
-    canMarkAsPaid: !cancelled && order.totalOutstanding > 0 && order.totalCapturable === 0 && (hasPendingManual || order.totalReceived === 0 || addedByEdit),
+    // PARTIALLY_PAID is here for the part payment that consumed the pending manual row: money has
+    // arrived, so `totalReceived === 0` no longer answers, and the rest still has to be collectable
+    canMarkAsPaid: !cancelled && order.totalOutstanding > 0 && order.totalCapturable === 0 && (hasPendingManual || order.totalReceived === 0 || addedByEdit || order.financialStatus === "PARTIALLY_PAID"),
     canCapture: !cancelled && order.totalCapturable > 0 && order.totalOutstanding > 0 && hasAuthorization,
     cancelled,
     transactions: order.transactions.map((t) => {

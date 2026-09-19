@@ -13,7 +13,7 @@ import {
 } from "lucide-react";
 
 /** Store resource whose "read" permission a section needs (see src/server/permissions.ts). */
-export type NavResource = "products" | "orders" | "customers" | "discounts" | "content" | "analytics" | "settings" | "staff";
+export type NavResource = "products" | "orders" | "customers" | "discounts" | "content" | "analytics" | "settings" | "staff" | "marketing";
 
 export type NavItem = {
   label: string;
@@ -70,8 +70,8 @@ export const adminNav: NavItem[] = [
     ],
   },
   { label: "Analytics", href: "/analytics", icon: BarChart3, resource: "analytics", children: [{ label: "Reports", href: "/analytics/reports" }] },
-  // campaigns mail the store's customers, so Marketing is gated on the customers resource
-  { label: "Marketing", href: "/marketing", icon: Megaphone, resource: "customers", children: [{ label: "Campaigns", href: "/marketing/campaigns" }] },
+  // mailing the whole subscriber list is its own right, not a corner of customers (Phase 7)
+  { label: "Marketing", href: "/marketing", icon: Megaphone, resource: "marketing", children: [{ label: "Campaigns", href: "/marketing/campaigns" }] },
   { label: "Discounts", href: "/discounts", icon: Tag, resource: "discounts" },
 ];
 

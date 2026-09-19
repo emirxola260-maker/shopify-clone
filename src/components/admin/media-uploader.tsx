@@ -7,12 +7,17 @@ import { cn } from "@/lib/utils";
 
 export type MediaItem = { id: string; url: string; alt: string | null; mimeType?: string | null };
 
-/** Upload a file through /api/upload (stores it and creates a MediaFile row). */
+/**
+ * Upload a file through /api/upload (stores it and creates a MediaFile row).
+ *
+ * The store handle goes in the query string, not the form: the route authorizes the request before
+ * it reads the body, so it must be able to name the store without parsing anything. This is the one
+ * caller — every upload in the admin comes through here.
+ */
 export async function uploadFile(storeHandle: string, file: File): Promise<MediaItem> {
   const body = new FormData();
-  body.set("store", storeHandle);
   body.set("file", file);
-  const res = await fetch("/api/upload", { method: "POST", body });
+  const res = await fetch(`/api/upload?store=${encodeURIComponent(storeHandle)}`, { method: "POST", body });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error ?? `Upload failed (${res.status})`);
   return { id: data.media.id, url: data.media.url, alt: data.media.alt, mimeType: data.media.mimeType };

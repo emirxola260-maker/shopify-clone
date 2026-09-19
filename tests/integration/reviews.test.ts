@@ -10,6 +10,8 @@ import { saveProduct } from "@/server/modules/products";
 import { listActivity } from "@/server/modules/staff/activity";
 import { placeOrder, type PlaceOrderInput, type PlaceOrderLine, type PlaceOrderPayment } from "@/server/modules/orders/place";
 import { cancelOrder } from "@/server/modules/orders/operations";
+import { listOrders } from "@/server/modules/orders/queries";
+import { listReturns } from "@/server/modules/orders/returns";
 import { addCustomerAddress, deleteCustomer, redactCustomer, updateCustomer, updateMarketingConsent } from "@/server/modules/customers";
 import { audienceWhere, campaignJobKey, createCampaign, runCampaignBatch, sendCampaignNow } from "@/server/modules/campaigns";
 import { clearWebhookCache, createSubscription } from "@/server/modules/webhooks";
@@ -176,7 +178,11 @@ function orderLine(p: MadeProduct, quantity = 1): PlaceOrderLine {
 const PAID: PlaceOrderPayment = { kind: "paid", gatewayName: "Manual" };
 const UNPAID: PlaceOrderPayment = { kind: "manual", providerId: null, gatewayName: "Cash on delivery" };
 
-async function place(p: MadeProduct, opts: { customerId?: string | null; payment?: PlaceOrderPayment; store?: string; email?: string } = {}) {
+/** A code discount to put on the order, so it leaves a `DiscountUsage` row carrying the buyer's address. */
+type PlacedCode = { discountId: string; code: string; amount: number };
+
+async function place(p: MadeProduct, opts: { customerId?: string | null; payment?: PlaceOrderPayment; store?: string; email?: string; code?: PlacedCode } = {}) {
+  const code = opts.code;
   const input: PlaceOrderInput = {
     storeId: opts.store ?? storeId(),
     currencyCode: "USD",
@@ -189,8 +195,26 @@ async function place(p: MadeProduct, opts: { customerId?: string | null; payment
     shippingAddress: address,
     billingAddress: address,
     lines: [orderLine(p)],
-    applications: [],
-    allocations: [],
+    applications: code
+      ? [
+          {
+            index: 0,
+            type: "DISCOUNT_CODE",
+            discountId: code.discountId,
+            redeemCodeId: null,
+            title: code.code,
+            code: code.code,
+            discountClass: "ORDER",
+            allocationMethod: "ACROSS",
+            targetSelection: "ALL",
+            targetType: "LINE_ITEM",
+            valueType: "FIXED_AMOUNT",
+            percentageBps: null,
+            amount: code.amount,
+          },
+        ]
+      : [],
+    allocations: code ? [{ applicationIndex: 0, lineKey: p.variants[0].id, amount: code.amount }] : [],
     shipping: null,
     taxLines: [],
     payment: opts.payment ?? PAID,
@@ -620,7 +644,9 @@ describe("redacting a customer's personal data", () => {
         email,
         firstName: "Ada",
         lastName: "Lovelace",
-        phone: `+1555${String(9_000_000 + seq).slice(0, 7)}`,
+        // ++seq, not seq: a caller that brings its own address never went through `redactionEmail`,
+        // and the phone is unique per store too
+        phone: `+1555${String(9_000_000 + ++seq).slice(0, 7)}`,
         note: "Prefers email",
         state: "ENABLED",
         verifiedEmail: Boolean(opts.userId),
@@ -649,7 +675,36 @@ describe("redacting a customer's personal data", () => {
     const email = `redaction-ada_b-${stamp}@example.com`;
     const lookalike = `redaction-adaxb-${stamp}@example.com`;
     const { id: customerId } = await makeSubject("target", { userId: accountHolder.id, email });
-    const order = await place(product, { customerId, store: shop(), email });
+    // a code redeemed on the order, because `DiscountUsage` copies `Order.email` onto a row of its
+    // own (src/server/modules/orders/place.ts) that nothing displays and no sweep ages out
+    const discount = await db.discount.create({
+      data: { storeId: shop(), title: "REDACT5", method: "CODE", type: "BASIC", discountClass: "ORDER", valueType: "FIXED_AMOUNT", amount: 500 },
+      select: { id: true },
+    });
+    const code = { discountId: discount.id, code: "REDACT5", amount: 500 };
+    const order = await place(product, { customerId, store: shop(), email, code });
+    // one email the store really sent them about it: `NotificationDelivery.recipient` is the same
+    // shape of leftover, kept for 90 days by the retention sweep
+    await sendNotification({ kind: "ORDER_CONFIRMATION", orderId: order.orderId }, null);
+    expect((await db.notificationDelivery.findMany({ where: { storeId: shop(), customerId }, select: { recipient: true } })).map((d) => d.recipient)).toEqual([email]);
+    // …and one the store sent *itself* about the same order. It carries this buyer's customerId (the
+    // staff kinds share `refs` with the confirmation) while addressing the store's own notification
+    // recipients, and its default subject prints the buyer's address. Both halves are asserted below:
+    // the recipient is the store's and must survive, the subject is the buyer's and must not.
+    await sendNotification({ kind: "STAFF_NEW_ORDER", orderId: order.orderId }, null);
+    const staffMail = await db.notificationDelivery.findFirstOrThrow({ where: { storeId: shop(), customerId, kind: "STAFF_NEW_ORDER" }, select: { id: true, recipient: true, subject: true } });
+    expect(staffMail.recipient, "the staff alert goes to the store, not the buyer").not.toBe(email);
+    expect(staffMail.recipient.length).toBeGreaterThan(0);
+    expect(staffMail.subject, "the staff alert names the buyer in its subject").toContain(email);
+
+    // a second customer, whose own address differs from theirs only where the underscore is…
+    const { id: neighbourId } = await makeSubject("neighbour", { email: lookalike });
+    const neighbourOrder = await place(product, { customerId: neighbourId, store: shop(), email: lookalike, code });
+    await sendNotification({ kind: "ORDER_CONFIRMATION", orderId: neighbourOrder.orderId }, null);
+    // …and one order of that second customer placed with *this* person's address in another case, the
+    // way a signed-in buyer who types a different contact address at checkout leaves one: the row
+    // names somebody else and still carries the address the request is about
+    const addressedOrder = await place(product, { customerId: neighbourId, store: shop(), email: email.toUpperCase(), code });
 
     // the case the hard delete refuses, which is the reason this path exists at all
     await expect(deleteCustomer(shop(), customerId)).rejects.toThrow(/can't be deleted/i);
@@ -692,6 +747,40 @@ describe("redacting a customer's personal data", () => {
     expect(orderRow.shippingAddress?.address1).toBe(address.address1);
     expect(orderRow.shippingAddress?.lastName).toBe(address.lastName);
     expect(orderRow.billingAddress?.zip).toBe(address.zip);
+
+    // ── the code they redeemed keeps the sale and loses the address ──
+    const usage = await db.discountUsage.findFirstOrThrow({ where: { storeId: shop(), orderId: order.orderId } });
+    expect(usage.email).toBeNull();
+    // the row itself is the store's record that this code was redeemed on this order, and it stays
+    expect([usage.customerId, usage.discountId, usage.orderId]).toEqual([customerId, discount.id, order.orderId]);
+    // the address on somebody else's order goes too, because it is still this person's address
+    const addressed = await db.discountUsage.findFirstOrThrow({ where: { storeId: shop(), orderId: addressedOrder.orderId } });
+    expect(addressed.email).toBeNull();
+    expect(addressed.customerId).toBe(neighbourId);
+    // and the address that differs only where the underscore is does not, which an ILIKE match would
+    const neighbour = await db.discountUsage.findFirstOrThrow({ where: { storeId: shop(), orderId: neighbourOrder.orderId } });
+    expect(neighbour.email).toBe(lookalike);
+
+    // ── the log of every email sent to them keeps the row and loses the recipient ──
+    const mailed = await db.notificationDelivery.findMany({ where: { storeId: shop(), customerId, kind: "ORDER_CONFIRMATION" }, select: { recipient: true, kind: true, orderId: true } });
+    // the row still says which email this was and which order it was about; only the address goes
+    expect(mailed.map((d) => [d.kind, d.orderId, d.recipient])).toEqual([["ORDER_CONFIRMATION", order.orderId, ""]]);
+    // and the log of what was sent to the customer next door is untouched
+    expect((await db.notificationDelivery.findMany({ where: { storeId: shop(), customerId: neighbourId, kind: "ORDER_CONFIRMATION" }, select: { recipient: true } })).map((d) => d.recipient)).toEqual([
+      lookalike,
+    ]);
+
+    // ── the mail the store sent itself about them keeps its recipient and loses their address ──
+    const staffAfter = await db.notificationDelivery.findUniqueOrThrow({ where: { id: staffMail.id }, select: { recipient: true, subject: true } });
+    // the store's record of which of its own people were told about this order is the store's, not
+    // the person's: erasing it would answer a deletion request with somebody else's data
+    expect(staffAfter.recipient).toBe(staffMail.recipient);
+    // but the address the subject prints is theirs, and the delivery log draws the subject one line
+    // above the recipient
+    expect(staffAfter.subject).not.toContain(email);
+    expect(staffAfter.subject).toContain("[redacted]");
+    // the rest of the subject is intact, so the merchant can still tell which email the row is
+    expect(staffAfter.subject).toContain(orderRow.name);
 
     // ── the reviews keep what they said and lose who said it ──
     const rows = await db.review.findMany({ where: { id: { in: [signedIn.id, guest.id, stranger.id] } }, orderBy: { createdAt: "asc" } });
@@ -841,5 +930,39 @@ describe("redacting a customer's personal data", () => {
 
     // ── and none of that went through the suppression list, which belongs to bounces ──
     expect(await db.emailSuppression.count({ where: { storeId: shop() } })).toBe(0);
+  });
+
+  it("still names the buyer on the orders list and the returns list, by the address that order was placed with", async () => {
+    const product = await makeProduct({ title: "Listed Kettle" }, shop());
+    const { id: customerId, email } = await makeSubject("listed");
+    const order = await place(product, { customerId, store: shop(), email });
+    // a return on that order, written straight to the table: what is under test is the name the
+    // returns list prints, not how a return comes to exist (tests/integration/returns.test.ts owns that)
+    const lineItem = await db.lineItem.findFirstOrThrow({ where: { orderId: order.orderId }, select: { id: true } });
+    const returned = await db.return.create({
+      data: {
+        storeId: shop(),
+        orderId: order.orderId,
+        number: 1,
+        name: `${order.name}-R1`,
+        status: "OPEN",
+        lineItems: { create: [{ storeId: shop(), lineItemId: lineItem.id, quantity: 1 }] },
+      },
+      select: { id: true },
+    });
+
+    await redactCustomer(shop(), customerId, null);
+
+    // the customer's name and address are all null now, so both lists fell through to nothing and
+    // printed "No customer" for an order that plainly has an address on it: the order keeps
+    // `Order.email` as the record of the sale, and that is the name to show
+    const listed = (await listOrders(shop(), {})).rows.find((r) => r.id === order.orderId);
+    expect(listed, "the redacted customer's order is still on the list").toBeDefined();
+    expect(listed!.customerName).toBe(email);
+    expect(listed!.email).toBe(email);
+
+    const listedReturn = (await listReturns(shop(), {})).rows.find((r) => r.id === returned.id);
+    expect(listedReturn, "the return is still on the returns list").toBeDefined();
+    expect(listedReturn!.customerName).toBe(email);
   });
 });

@@ -5,6 +5,7 @@ import { UserError } from "@/lib/action";
 import { indexStock, routeLines } from "@/lib/commerce/routing";
 import { initialFulfillmentOrderStatus } from "@/lib/commerce/order-status";
 import { formatMoney } from "@/lib/money";
+import { normalizeEmail } from "@/lib/customers/schemas";
 import { invalidate, tags } from "@/server/cache";
 import { enqueue } from "@/server/jobs";
 import { kickJobs } from "@/server/jobs/kick";
@@ -263,11 +264,19 @@ export async function placeOrder(tx: Tx, input: PlaceOrderInput): Promise<Placed
     for (const d of discounts) {
       if (d.usageLimit !== null && d.usageCount >= d.usageLimit) limitProblems.push(`${d.title} has reached its usage limit`);
       if (d.appliesOncePerCustomer && (input.email || input.customerId)) {
-        const used = await tx.discountUsage.findFirst({
-          where: { discountId: d.id, OR: [...(input.customerId ? [{ customerId: input.customerId }] : []), ...(input.email ? [{ email: { equals: input.email, mode: "insensitive" as const } }] : [])] },
-          select: { id: true },
-        });
-        if (used) limitProblems.push(`${d.title} can only be used once per customer`);
+        // The same fold checkout priced with (checkout/context.ts), re-run here under the discount's
+        // row lock: `=` on `lower("email")`, never `mode: "insensitive"`, which is ILIKE with the
+        // buyer's own address as the pattern — `_` and `%` are ordinary characters in a local part,
+        // so a stranger's redemption would refuse this order. A null parameter matches nothing,
+        // which is what omitting that branch meant; the guard above skips the read when both are
+        // absent. `@@index([discountId, email])` does not serve a `lower()` predicate, so this
+        // scans one discount's usage rows — accepted rather than adding a second index.
+        const used = await tx.$queryRaw<{ id: string }[]>`
+          SELECT "id" FROM "DiscountUsage"
+          WHERE "storeId" = ${storeId} AND "discountId" = ${d.id}
+            AND ("customerId" = ${input.customerId ?? null}::text OR lower("email") = ${normalizeEmail(input.email)}::text)
+          LIMIT 1`;
+        if (used.length) limitProblems.push(`${d.title} can only be used once per customer`);
       }
     }
     if (limitProblems.length && !input.paymentTaken) throw new UserError(`Discount ${limitProblems[0]}`);

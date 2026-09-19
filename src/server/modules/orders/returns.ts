@@ -410,7 +410,9 @@ export async function listReturns(storeId: string, query: ReturnListQuery = {}) 
       createdAt: r.createdAt,
       orderId: r.order.id,
       orderName: r.order.name,
-      customerName: r.order.customer ? [r.order.customer.firstName, r.order.customer.lastName].filter(Boolean).join(" ") || r.order.customer.email : r.order.email,
+      // falls through to the order's own address, the same as the orders list: a redacted customer
+      // has no name and no address left on the row, and the order keeps the one it was placed with
+      customerName: r.order.customer ? [r.order.customer.firstName, r.order.customer.lastName].filter(Boolean).join(" ") || r.order.customer.email || r.order.email : r.order.email,
       itemCount: r.lineItems.reduce((s, l) => s + l.quantity, 0),
       receivedCount: r.lineItems.reduce((s, l) => s + l.receivedQuantity, 0),
     })),

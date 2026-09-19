@@ -32,7 +32,22 @@ export function subjectLabel(type: EventSubjectType): string {
   return ACTIVITY_SUBJECTS.find((s) => s.type === type)?.label ?? type;
 }
 
-export function subjectResource(type: EventSubjectType): StaffResource {
+/**
+ * The permission needed to open an event's subject.
+ *
+ * Every subject but STORE answers from ACTIVITY_SUBJECTS above. STORE is the bucket the log keeps
+ * for everything that happened to the store itself, and its rows do not all live in Settings: a
+ * `campaign_*` event is written against STORE (there is no CAMPAIGN subject type, and inventing one
+ * would be an enum migration for a log label) but its page is Marketing, which has been a right of
+ * its own since Phase 7. So the answer follows the action, the same way `subjectPath` does.
+ *
+ * `action` is optional, and omitting it answers `settings` for STORE — what this function returned
+ * before campaigns had a resource — because a caller asking about any other subject has no action to
+ * give. The one caller that renders STORE rows passes `e.action`, and a case in
+ * tests/unit/marketing/permission-gates.test.ts fails if it stops.
+ */
+export function subjectResource(type: EventSubjectType, action = ""): StaffResource {
+  if (type === "STORE") return STORE_ACTION_RESOURCES.find(([prefix]) => action.startsWith(prefix))?.[1] ?? "settings";
   return ACTIVITY_SUBJECTS.find((s) => s.type === type)?.resource ?? "settings";
 }
 
@@ -74,9 +89,9 @@ export function subjectPath(type: EventSubjectType, id: string, action: string):
 /**
  * Where a store-level action was taken, by the prefix its `Event.action` carries.
  *
- * Every STORE subject is gated on `settings` (subjectResource above), so a member who can only
- * read customers does not see campaign_* events in the activity log even though the campaign
- * screens are theirs. Known and accepted — see the Phase 5b groundwork notes in docs/PLAN.md.
+ * The STORE bucket holds more than Settings, which is why the table beneath it exists: the link this
+ * one builds and the permission `subjectResource` asks for have to agree, or the log offers a page
+ * the reader is redirected out of.
  */
 const STORE_ACTION_PATHS: readonly [prefix: string, path: string][] = [
   ["staff", "/settings/users"],
@@ -93,6 +108,17 @@ const STORE_ACTION_PATHS: readonly [prefix: string, path: string][] = [
   ["article_", "/online-store/blogs"],
   ["redirect", "/online-store/redirects"],
 ];
+
+/**
+ * Store-level actions whose page belongs to a resource other than `settings`, by the same prefix.
+ *
+ * Only campaigns, on purpose. The rest of STORE_ACTION_PATHS points at Settings and the Online Store
+ * (themes, pages, blogs, redirects), and those pages are open to a member with `settings:read`
+ * today; re-gating them on `content` would take away a link somebody already has, which is not what
+ * this change is for. Marketing is the one whose page was already refusing the reader the log sent
+ * there.
+ */
+const STORE_ACTION_RESOURCES: readonly [prefix: string, resource: StaffResource][] = [["campaign", "marketing"]];
 
 /**
  * How one app is named in the log's `user` parameter.

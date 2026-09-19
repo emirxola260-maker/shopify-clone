@@ -124,7 +124,8 @@ export function CustomerHeader({
                 <div className="space-y-2">
                   <p>
                     <strong className="font-medium text-[var(--p-text)]">Removed:</strong> their name, email, phone, note, saved addresses, custom fields and customer timeline; the checkouts
-                    they abandoned; the address kept in your past campaign sends; and their name and email on every review they left.
+                    they abandoned; the address kept in your past campaign sends, in the log of every email your store sent them and beside the discount codes they redeemed; and their name and
+                    email on every review they left.
                   </p>
                   <p>
                     <strong className="font-medium text-[var(--p-text)]">Kept:</strong> their {orderCount === 1 ? "order" : "orders"}, including the name, address and email address each order

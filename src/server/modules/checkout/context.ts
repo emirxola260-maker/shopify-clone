@@ -2,6 +2,7 @@ import "server-only";
 import type { Prisma } from "@/generated/prisma/client";
 import { db } from "@/server/db";
 import { normalizeDiscountCode, type DiscountDefinition } from "@/lib/commerce/discounts";
+import { normalizeEmail } from "@/lib/customers/schemas";
 import type { DeliveryProfileInput } from "@/lib/commerce/shipping";
 import type { TaxOverrideInput, TaxRateInput } from "@/lib/commerce/tax";
 import type { RoutingLocation, StockLevel } from "@/lib/commerce/routing";
@@ -300,16 +301,35 @@ export async function loadCheckoutContext(client: Client, storeId: string, cartI
   const taxOverrides: TaxOverrideInput[] = overrideRows.map((o) => ({ collectionId: o.collectionId, isShipping: o.isShipping, countryCode: o.countryCode, provinceCode: o.provinceCode, ratePpm: o.ratePpm }));
   const automatic = automaticRows.map(toDiscountDefinition);
 
-  // discounts this buyer already used (appliesOncePerCustomer)
+  /*
+   * Discounts this buyer already used (appliesOncePerCustomer).
+   *
+   * The address is matched with `=` on `lower("email")`, never Prisma's `mode: "insensitive"`:
+   * that compiles to ILIKE with the *searched* address as the pattern, and `_` and `%` are
+   * ordinary, deliverable characters in a local part — so a guest whose address contains one would
+   * inherit a stranger's redemption and be told the discount "can only be used once per customer".
+   * The check is fail-closed, so a wrong match can only ever refuse. Both sides are folded because
+   * `DiscountUsage.email` is written from `Order.email` rather than normalized on the column
+   * (place.ts), and this read must not assume what a past write spelled.
+   *
+   * A null parameter compares to nothing, which is exactly what leaving that branch out meant:
+   * `"customerId" = NULL` is NULL, not true, even for rows whose customerId is null. The guard
+   * above still skips the query when neither half is present.
+   *
+   * `DiscountUsage.@@index([discountId, email])` cannot serve a `lower()` predicate, so this scans
+   * the usage rows of the candidate discounts. That is the trade, taken deliberately: at this scale
+   * it is cheaper than a second index that exists only for this read.
+   */
   const candidateIds = [...automatic.map((d) => d.id), ...codes.flatMap((c) => (c.discount ? [c.discount.id] : []))];
-  const email = cart.email?.toLowerCase() ?? null;
+  const email = normalizeEmail(cart.email);
   const customerId = cart.customerId;
   const used =
     candidateIds.length && (email || customerId)
-      ? await client.discountUsage.findMany({
-          where: { storeId, discountId: { in: candidateIds }, OR: [...(customerId ? [{ customerId }] : []), ...(email ? [{ email: { equals: email, mode: "insensitive" as const } }] : [])] },
-          select: { discountId: true },
-        })
+      ? await client.$queryRaw<{ discountId: string }[]>`
+          SELECT DISTINCT "discountId" FROM "DiscountUsage"
+          WHERE "storeId" = ${storeId}
+            AND "discountId" = ANY(${candidateIds}::text[])
+            AND ("customerId" = ${customerId}::text OR lower("email") = ${email}::text)`
       : [];
 
   const settings = readCheckoutSettings(store.checkoutSettings);

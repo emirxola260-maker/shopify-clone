@@ -18,11 +18,12 @@ export const metadata = { title: "Campaign" };
  * because a campaign that starts sending while the editor is open should become its own report on
  * the next refresh rather than 404.
  *
- * Read-gated like the list; `canWrite` decides which buttons exist and every action re-checks it.
+ * Read-gated on `marketing` like the list; `canWrite` decides which buttons exist and every action
+ * re-checks it.
  */
 export default suspended(async function CampaignPage({ params }: PageProps<"/store/[handle]/marketing/campaigns/[id]">) {
   const { handle, id } = await params;
-  const { store } = await requireStoreOrRedirect(handle, { customers: ["read"] });
+  const { store } = await requireStoreOrRedirect(handle, { marketing: ["read"] });
   const campaign = await getCampaign(store.id, id);
   if (!campaign) notFound();
   const { canWrite } = await campaignPermissions(handle);

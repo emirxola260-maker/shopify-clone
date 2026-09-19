@@ -10,6 +10,7 @@ import type { EmailJobPayload } from "@/server/modules/notifications";
 import { addressInputSchema, allocateDraftOrderNumber, snapshotAddress, type AddressInput } from "@/server/modules/orders/core";
 import { afterOrderPlaced, placeOrder, type PlaceOrderDiscountApplication, type PlaceOrderInput, type PlacedOrder } from "@/server/modules/orders/place";
 import { deleteOwnerMetafields } from "@/server/modules/metafields/owners";
+import { findCustomerIdByEmail } from "@/server/modules/customers/consent";
 import { readCheckoutSettings } from "@/lib/schemas/checkout-settings";
 import { priceDraft, type DraftAppliedDiscount, type DraftPricing, type DraftShipping, type DraftTaxContext } from "./pricing";
 import type { DraftAddressForm, DraftCustomerSummary, DraftEditorLine, DraftEditorState, DraftPickerProduct, DraftStatus } from "./types";
@@ -308,7 +309,9 @@ export async function listDraftOrders(storeId: string, query: DraftListQuery = {
         createdAt: d.createdAt,
         status: (completed ? "COMPLETED" : d.status) as DraftStatus,
         currencyCode: d.currencyCode,
-        customerName: d.customer ? (fullName(d.customer) ?? d.customer.email) : d.email,
+        // a redacted customer has no name and no email left, but the draft still holds the address
+        // it was typed with: printing "No customer" for a row that has one is the thing to avoid
+        customerName: d.customer ? (fullName(d.customer) ?? d.customer.email ?? d.email) : d.email,
         itemCount: d.lineItems.reduce((s, l) => s + l.quantity, 0),
         totalPrice: d.order ? d.order.totalPrice : pricingFor(d, ctx).totalPrice,
         orderId: d.order?.id ?? null,
@@ -476,6 +479,9 @@ async function buildLineRows(tx: Tx, storeId: string, lines: LineInput[], previo
   });
 }
 
+/** What a draft copies off its customer: the contact and the tax flag the pricing needs. */
+const customerContact = { id: true, email: true, phone: true, taxExempt: true } as const;
+
 /** Create (draftId null) or update a draft order. Completed drafts are read-only. */
 export async function saveDraftOrder(storeId: string, draftId: string | null, raw: unknown, userId: string | null): Promise<{ id: string; name: string }> {
   const input = draftOrderInputSchema.parse(raw);
@@ -489,11 +495,21 @@ export async function saveDraftOrder(storeId: string, draftId: string | null, ra
       existing = row;
     }
 
-    // customer: the one picked, else an existing customer with the typed email (created at completion otherwise)
+    /*
+     * The customer: the one picked, else an existing customer with the typed email (created at
+     * completion otherwise).
+     *
+     * The typed address is matched with `=` on `lower("email")` through findCustomerIdByEmail, not
+     * with Prisma's `mode: "insensitive"`. That compiles to ILIKE with what the merchant typed as
+     * the pattern, and `_` and `%` are ordinary characters in a local part — so typing
+     * `a_b@example.com` attached the store's `axb@example.com`, and with them the phone number and
+     * tax exemption copied into `data` below, to somebody else's order.
+     */
+    const typedMatchId = input.customerId ? null : await findCustomerIdByEmail(tx, storeId, input.email);
     const customer = input.customerId
-      ? await tx.customer.findFirst({ where: { id: input.customerId, storeId }, select: { id: true, email: true, phone: true, taxExempt: true } })
-      : input.email
-        ? await tx.customer.findFirst({ where: { storeId, email: { equals: input.email, mode: "insensitive" } }, select: { id: true, email: true, phone: true, taxExempt: true } })
+      ? await tx.customer.findFirst({ where: { id: input.customerId, storeId }, select: customerContact })
+      : typedMatchId
+        ? await tx.customer.findUnique({ where: { id: typedMatchId }, select: customerContact })
         : null;
     if (input.customerId && !customer) throw new UserError("Customer not found");
 

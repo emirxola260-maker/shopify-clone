@@ -8,6 +8,7 @@ import { platformUrl, storefrontUrl } from "@/lib/hosts";
 import { PLATFORM_NAME } from "@/lib/brand";
 import { UserError } from "@/lib/action";
 import { getDraftInvoice } from "@/server/modules/draft-orders";
+import { findCustomerIdByEmail } from "@/server/modules/customers/consent";
 import { logOrderEvent } from "@/server/modules/orders/core";
 import { carrierTrackingUrl } from "@/lib/carriers";
 import { readCheckoutSettings } from "@/lib/schemas/checkout-settings";
@@ -678,8 +679,11 @@ export async function sendCustomerLoginCode(input: { store: { id: string; name: 
     await sendEmail({ to: input.email, subject: subject ?? defaultSubject("CUSTOMER_LOGIN_CODE", vars), html: await render(plain), text: await render(plain, { plainText: true }) });
     return;
   }
-  const customer = await db.customer.findFirst({ where: { storeId: store.id, email: { equals: input.email, mode: "insensitive" } }, select: { id: true } });
-  await dispatch({ kind: "CUSTOMER_LOGIN_CODE", store, to: [input.email], vars, subject, element, refs: { customerId: customer?.id ?? null }, secrets: [input.code] }, null);
+  // whose delivery log row this is: `lower("email") = $1`, the same fold the sign-in itself uses,
+  // never `mode: "insensitive"` — ILIKE would file a code sent to `j_hn@…` under the customer
+  // `john@…`, which is the wrong person's timeline for a message about signing in
+  const customerId = await findCustomerIdByEmail(db, store.id, input.email);
+  await dispatch({ kind: "CUSTOMER_LOGIN_CODE", store, to: [input.email], vars, subject, element, refs: { customerId }, secrets: [input.code] }, null);
 }
 
 // ───────────── editor: preview and test emails ─────────────

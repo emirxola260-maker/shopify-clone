@@ -10,11 +10,12 @@ export const metadata = { title: "New campaign" };
  * An empty editor. Nothing is written until Save, which creates the campaign and replaces the URL
  * with its own — so a merchant who wanders off leaves no empty draft behind.
  *
- * Write-gated, unlike the list and the report: everything this screen can do is a write.
+ * Write-gated on `marketing`, unlike the list and the report: everything this screen can do is a
+ * write. The audience select lists the store's segments, which is part of what Marketing grants.
  */
 export default suspended(async function NewCampaignPage({ params }: PageProps<"/store/[handle]/marketing/campaigns/new">) {
   const { handle } = await params;
-  const { store } = await requireStoreOrRedirect(handle, { customers: ["write"] });
+  const { store } = await requireStoreOrRedirect(handle, { marketing: ["write"] });
   const [segments, locked, repricingMarket] = await Promise.all([listSegmentChoices(store.id), isLocked(store.id), hasRepricingMarket(store.id)]);
 
   return (

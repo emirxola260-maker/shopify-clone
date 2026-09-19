@@ -25,9 +25,13 @@ vi.mock("next/headers", () => ({
   cookies: async () => ({ get: (name: string) => (request.cookies.has(name) ? { name, value: request.cookies.get(name)! } : undefined) }),
 }));
 
-/** Better Auth needs a real session store; only the fact that the sign-out happened matters here. */
+/**
+ * Better Auth needs a real session store; only the fact that the sign-out happened matters to the
+ * logout cases, and only who is signed in to the sign-in one at the bottom of this file.
+ */
 const signOut = vi.hoisted(() => vi.fn(async () => ({ success: true })));
-vi.mock("@/server/auth", () => ({ auth: { api: { signOut, getSession: vi.fn(async () => null) } } }));
+const signedIn = vi.hoisted(() => ({ user: null as null | { id: string; email: string; name: string; emailVerified: boolean } }));
+vi.mock("@/server/auth", () => ({ auth: { api: { signOut, getSession: async () => (signedIn.user ? { user: signedIn.user } : null) } } }));
 
 /**
  * The local environment has empty Stripe keys, so `stripeConfigured()` is false and the half of the
@@ -57,8 +61,9 @@ vi.mock("@/server/modules/stores", async (importOriginal) => ({
   getStoreByDomain: async () => null,
 }));
 
+import { randomUUID } from "node:crypto";
 import { db } from "@/server/db";
-import { endCustomerSession } from "@/server/modules/customer-accounts/session";
+import { endCustomerSession, getStorefrontCustomer } from "@/server/modules/customer-accounts/session";
 import { createTestStore } from "../support/fixtures";
 
 /** ROOT_DOMAIN under vitest (see vitest.config.ts), so this is the store's own subdomain host. */
@@ -82,14 +87,19 @@ beforeAll(async () => {
   otherHandle = await registerStore(other.store);
 });
 
+/** Better Auth users are global, so the sign-in cases take their rows away themselves. */
+const userIds: string[] = [];
+
 afterAll(async () => {
   await ctx.cleanup();
   await other.cleanup();
+  await db.user.deleteMany({ where: { id: { in: userIds } } });
 });
 
 afterEach(() => {
   request.host = "";
   request.cookies.clear();
+  signedIn.user = null;
   signOut.mockClear();
   stripe.cancelled.length = 0;
 });
@@ -234,5 +244,61 @@ describe("endCustomerSession", () => {
     // the money half: the reservation behind the retired intent is released, not left to expire
     expect((await db.inventoryReservation.findUniqueOrThrow({ where: { id: reservation.id }, select: { releasedAt: true } })).releasedAt).not.toBeNull();
     expect(await db.inventoryLevel.findFirstOrThrow({ where: { inventoryItemId: item.id }, select: { available: true, reserved: true } })).toEqual({ available: 1, reserved: 0 });
+  });
+});
+
+/**
+ * The other end of the same session: signing in, where claiming the store's customer with your
+ * address hands over that customer's orders, addresses and saved details.
+ *
+ * `resolveCustomer` proves `user.emailVerified` first, which is the right gate — but the lookup that
+ * followed was Prisma's `{ equals, mode: "insensitive" }`, i.e. `"email" ILIKE $1` with the
+ * *verified* address as the pattern. `_` and `%` are ordinary characters in a local part and are
+ * deliverable at many providers, so verifying `j_hn@…` matched the store's `john@…` — and
+ * `findFirst` has no `orderBy`, so with two lookalikes it did not even say which one it picked.
+ * That is an authorization decision made by a pattern match, the one thing `src/server/auth.ts` and
+ * `customers/mutations.ts` both write down as never to do.
+ *
+ * It lives in this file because these are the mocks it needs: a Host header, a session, and a store
+ * registered under its own handle.
+ */
+describe("signing in to a store that holds a lookalike address", () => {
+  /** A verified Better Auth user, the way an emailed sign-in code leaves one. */
+  async function signIn(email: string, name: string) {
+    const id = randomUUID();
+    await db.user.create({ data: { id, name, email, emailVerified: true, createdAt: new Date(), updatedAt: new Date() } });
+    userIds.push(id);
+    request.host = `${handle}.${ROOT}`;
+    signedIn.user = { id, email, name, emailVerified: true };
+    return id;
+  }
+
+  it("gives the lookalike their own customer and leaves the real one unclaimed", async () => {
+    // unique per run: the user table is global and its email is unique, unlike the store's customers
+    const run = randomUUID().slice(0, 8);
+    const theirs = await makeCustomer(ctx.store.id, `john-${run}@example.com`);
+    const userId = await signIn(`j_hn-${run}@example.com`, "Jhn Doe");
+
+    const customer = await getStorefrontCustomer(ctx.store.id);
+
+    expect(customer?.email).toBe(`j_hn-${run}@example.com`);
+    expect(customer?.id).not.toBe(theirs.id);
+    expect(customer?.userId).toBe(userId);
+    // the person whose address it really is keeps their row: nothing was linked to it and no login
+    // was recorded against it
+    expect(await db.customer.findUniqueOrThrow({ where: { id: theirs.id }, select: { userId: true, lastLoginAt: true } })).toEqual({ userId: null, lastLoginAt: null });
+  });
+
+  it("still claims the customer whose address differs only in case", async () => {
+    const run = randomUUID().slice(0, 8);
+    const theirs = await makeCustomer(ctx.store.id, `ada-${run}@example.com`);
+    const userId = await signIn(`Ada-${run}@Example.com`, "Ada Lovelace");
+
+    const customer = await getStorefrontCustomer(ctx.store.id);
+
+    // the fold is what a customer signing in with the address staff typed in mixed case relies on
+    expect(customer?.id).toBe(theirs.id);
+    expect(customer?.userId).toBe(userId);
+    expect(customer?.verifiedEmail).toBe(true);
   });
 });

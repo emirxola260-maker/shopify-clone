@@ -184,8 +184,21 @@ export function done(storeId: string, orderId: string) {
 
 // ───────────────────────── payments ─────────────────────────
 
-/** Record payment for an order with a pending manual payment (or any outstanding balance). */
-export async function markAsPaid(storeId: string, orderId: string, userId: string | null) {
+/**
+ * Record payment for an order with a pending manual payment (or any outstanding balance).
+ *
+ * `amount` is the money that actually arrived, in minor units; `null` (the default, and what every
+ * caller but the order page passes) means the whole outstanding balance. Anything less is a part
+ * payment — a deposit, or a bank transfer that came up short — and it is recorded as its own SUCCESS
+ * manual SALE while the pending manual row stays open holding exactly what is still owed. Two
+ * consequences are deliberate: the ledger's SUCCESS rows always sum to `totalReceived`, and the
+ * order keeps offering "Mark as paid" until the balance reaches zero.
+ *
+ * Only a payment that clears the balance releases an AWAITING_PAYMENT hold. Releasing it on a
+ * deposit would hand over a shipment nobody has paid for, and `releaseFulfillmentHold` refuses a
+ * hand release while a balance remains, so the two paths agree on who may unlock it.
+ */
+export async function markAsPaid(storeId: string, orderId: string, userId: string | null, amount: number | null = null) {
   await db.$transaction(async (tx) => {
     await lockOrder(tx, storeId, orderId);
     const order = await tx.order.findUniqueOrThrow({ where: { id: orderId }, include: { transactions: true, fulfillmentOrders: { include: { holds: { where: { releasedAt: null } } } } } });
@@ -193,23 +206,33 @@ export async function markAsPaid(storeId: string, orderId: string, userId: strin
     // recording cash on top of an open card authorization would let the buyer pay twice
     if (order.totalCapturable > 0) throw new UserError("This order has an authorized card payment. Capture it instead of marking the order as paid");
     if (order.totalOutstanding <= 0) throw new UserError("This order has no outstanding balance");
+    const paid = amount ?? order.totalOutstanding;
+    // money is integer minor units, and no part payment may take the balance below zero
+    if (!Number.isInteger(paid) || paid <= 0 || paid > order.totalOutstanding) throw new UserError(`You can record up to ${formatMoney(order.totalOutstanding, order.currencyCode)}`);
+    const owedAfter = order.totalOutstanding - paid;
     const pending = order.transactions.find((t) => t.kind === "SALE" && t.status === "PENDING" && t.manualPaymentGateway);
-    if (pending) {
+    if (pending && owedAfter === 0) {
       await tx.orderTransaction.update({ where: { id: pending.id }, data: { status: "SUCCESS", processedAt: new Date(), amount: order.totalOutstanding } });
     } else {
+      // a part payment keeps the order's own manual gateway; without a pending row there is none to keep
       await tx.orderTransaction.create({
-        data: { storeId, orderId, kind: "SALE", status: "SUCCESS", amount: order.totalOutstanding, currencyCode: order.currencyCode, gateway: "manual", formattedGateway: "Manual", manualPaymentGateway: true, createdByUserId: userId },
+        data: { storeId, orderId, kind: "SALE", status: "SUCCESS", amount: paid, currencyCode: order.currencyCode, gateway: pending?.gateway ?? "manual", formattedGateway: pending?.formattedGateway ?? "Manual", manualPaymentGateway: true, createdByUserId: userId },
       });
+      // the pending row is what the order still owes, so it comes down by what was just received
+      if (pending) await tx.orderTransaction.update({ where: { id: pending.id }, data: { amount: owedAfter } });
     }
-    // payment holds release automatically once paid
-    for (const fo of order.fulfillmentOrders) {
-      const paymentHolds = fo.holds.filter((h) => h.reason === "AWAITING_PAYMENT");
-      if (!paymentHolds.length) continue;
-      await tx.fulfillmentHold.updateMany({ where: { id: { in: paymentHolds.map((h) => h.id) } }, data: { releasedAt: new Date() } });
-      const remaining = fo.holds.length - paymentHolds.length;
-      if (fo.status === "ON_HOLD") await tx.fulfillmentOrder.update({ where: { id: fo.id }, data: { status: nextFulfillmentOrderStatus("ON_HOLD", "RELEASE_HOLD", { activeHoldsAfter: remaining, fulfillAt: fo.fulfillAt, now: new Date() }) } });
+    // payment holds release automatically once the balance is settled — never on a part payment
+    if (owedAfter === 0) {
+      for (const fo of order.fulfillmentOrders) {
+        const paymentHolds = fo.holds.filter((h) => h.reason === "AWAITING_PAYMENT");
+        if (!paymentHolds.length) continue;
+        await tx.fulfillmentHold.updateMany({ where: { id: { in: paymentHolds.map((h) => h.id) } }, data: { releasedAt: new Date() } });
+        const remaining = fo.holds.length - paymentHolds.length;
+        if (fo.status === "ON_HOLD") await tx.fulfillmentOrder.update({ where: { id: fo.id }, data: { status: nextFulfillmentOrderStatus("ON_HOLD", "RELEASE_HOLD", { activeHoldsAfter: remaining, fulfillAt: fo.fulfillAt, now: new Date() }) } });
+      }
     }
-    await logOrderEvent(tx, storeId, orderId, "paid", `Order marked as paid: ${formatMoney(order.totalOutstanding, order.currencyCode)}`, { userId });
+    const owedNote = owedAfter > 0 ? ` — ${formatMoney(owedAfter, order.currencyCode)} still owed` : "";
+    await logOrderEvent(tx, storeId, orderId, "paid", `Order marked as paid: ${formatMoney(paid, order.currencyCode)}${owedNote}`, { userId });
     await recomputeOrder(tx, orderId);
   }, TX_OPTIONS);
   return done(storeId, orderId);

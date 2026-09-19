@@ -22,6 +22,7 @@ import { buildOrderView, loadOrderExtras } from "@/app/(platform)/store/[handle]
 import type { ProductInput, VariantInput } from "@/lib/schemas/product";
 import { createTestStore } from "../support/fixtures";
 import { handleStripeEvent } from "@/server/modules/checkout";
+import { clearWebhookCache } from "@/server/modules/webhooks/subscriptions-cache";
 
 /**
  * Order domain end to end against the real database: placeOrder (docs/PLAN.md Appendix C),
@@ -249,6 +250,9 @@ async function ledger(inventoryItemId: string, reason: string) {
 
 const orderEvents = (orderId: string) => db.event.findMany({ where: { subjectType: "ORDER", subjectId: orderId }, orderBy: { createdAt: "asc" } });
 
+/** Every timeline message one action wrote for an order, oldest first. */
+const messagesOfOrder = async (orderId: string, action: string) => (await orderEvents(orderId)).filter((e) => e.action === action).map((e) => e.message);
+
 /** [kind, status, amount] of every transaction, sorted (rows written together can share a timestamp). */
 const sortedTxns = (order: { transactions: { kind: string; status: string; amount: number }[] }) =>
   order.transactions.map((t) => [t.kind, t.status, t.amount] as const).sort((a, b) => `${a[0]}${a[1]}`.localeCompare(`${b[0]}${b[1]}`) || a[2] - b[2]);
@@ -367,6 +371,145 @@ describe("placeOrder (manual payment) and markAsPaid", () => {
     expect(order.fulfillmentOrders[0].status).toBe("OPEN");
     expect(order.fulfillmentOrders[0].holds[0].releasedAt).not.toBeNull();
     expect(order.fulfillmentStatus).toBe("UNFULFILLED");
+  });
+
+  /** The order page's own view model, which is what decides whether Mark as paid is still drawn. */
+  async function paymentView(orderId: string) {
+    const detail = await getOrderDetail(ctx.store.id, orderId);
+    if (!detail) throw new Error(`no order ${orderId}`);
+    const extras = await loadOrderExtras(ctx.store.id, detail.order);
+    return buildOrderView(detail, { handle: "demo", timeZone: "UTC", imageFor: extras.imageFor, customerOrdinal: extras.customerOrdinal, draftOrder: extras.draftOrder, disputes: extras.disputes }).payment;
+  }
+
+  /**
+   * A deposit, then the rest of the money — the two things a merchant taking a part-paid bank
+   * transfer could not record without either lying in the ledger or waiting for the full amount.
+   *
+   * Three invariants, in the order they can go wrong. The **ledger**: the SUCCESS rows always sum to
+   * `totalReceived`, and the pending manual row always holds exactly what is still owed, so the order
+   * keeps offering Mark as paid for the remainder. The **hold**: AWAITING_PAYMENT is released by the
+   * payment, so a $1 deposit releasing it would unlock a shipment nobody has paid for — only the
+   * payment that clears the balance may. And the **webhook**: orders/paid is the transition into
+   * PAID, not "money arrived", so a receiver hears it once, after the second payment.
+   */
+  it("records a part payment without releasing the payment hold, then settles the rest", async () => {
+    const v = await makeVariant("Deposit Tee", { price: 6000, available: 5 });
+    const placed = await place(orderInput({ email: "deposit@example.com", lines: [line(v, 2)], holdUnpaid: true }));
+    let order = await loadOrder(placed.orderId);
+    const total = order.totalPrice;
+    expect([total, order.totalOutstanding, order.financialStatus]).toEqual([12000, 12000, "PENDING"]);
+    const half = total / 2;
+
+    const subscription = await db.webhookSubscription.create({
+      data: { storeId: ctx.store.id, topic: "ORDERS_PAID", uri: "https://receiver.example/hook", sharedSecret: "not-a-real-secret", secretLast4: "0000" },
+    });
+    clearWebhookCache();
+    const paidWebhooks = () => db.webhookDelivery.count({ where: { storeId: ctx.store.id, topic: "ORDERS_PAID" } });
+
+    try {
+      await markAsPaid(ctx.store.id, placed.orderId, null, half);
+
+      order = await loadOrder(placed.orderId);
+      expect(order.financialStatus).toBe("PARTIALLY_PAID");
+      expect(order.totalReceived).toBe(half);
+      expect(order.totalOutstanding).toBe(total - half);
+      // one SUCCESS sale for what arrived, and the pending manual row down to what is still owed
+      expect(sortedTxns(order)).toEqual([
+        ["SALE", "PENDING", total - half],
+        ["SALE", "SUCCESS", half],
+      ]);
+      const received = order.transactions.filter((t) => t.status === "SUCCESS").reduce((s, t) => s + t.amount, 0);
+      expect(received).toBe(order.totalReceived);
+      expect(order.transactions.find((t) => t.status === "SUCCESS")!.manualPaymentGateway).toBe(true);
+      expect(await messagesOfOrder(placed.orderId, "paid")).toEqual(["Order marked as paid: $60.00 — $60.00 still owed"]);
+      // the deposit buys no shipment: the hold stands, and it is still the payment's to release
+      expect(order.fulfillmentOrders[0].status).toBe("ON_HOLD");
+      expect(order.fulfillmentOrders[0].holds.map((h) => [h.reason, h.releasedAt])).toEqual([["AWAITING_PAYMENT", null]]);
+      expect(order.fulfillmentStatus).toBe("ON_HOLD");
+      expect(await userError(releaseFulfillmentHold(ctx.store.id, order.fulfillmentOrders[0].holds[0].id, null))).toMatch(/marked as paid/);
+      // …and the button that records the rest is still on the page
+      expect((await paymentView(placed.orderId)).canMarkAsPaid).toBe(true);
+      expect(await paidWebhooks()).toBe(0);
+
+      // one cent more than the remainder is refused, and the refusal names what is left
+      expect(await userError(markAsPaid(ctx.store.id, placed.orderId, null, total - half + 1))).toMatch(/You can record up to \$60\.00/);
+
+      await markAsPaid(ctx.store.id, placed.orderId, null, total - half);
+
+      order = await loadOrder(placed.orderId);
+      expect(order.financialStatus).toBe("PAID");
+      expect(order.totalReceived).toBe(total);
+      expect(order.totalOutstanding).toBe(0);
+      expect(sortedTxns(order)).toEqual([
+        ["SALE", "SUCCESS", half],
+        ["SALE", "SUCCESS", total - half],
+      ]);
+      expect(order.transactions.filter((t) => t.status === "SUCCESS").reduce((s, t) => s + t.amount, 0)).toBe(order.totalReceived);
+      expect(order.fulfillmentOrders[0].status).toBe("OPEN");
+      expect(order.fulfillmentOrders[0].holds[0].releasedAt).not.toBeNull();
+      expect(order.fulfillmentStatus).toBe("UNFULFILLED");
+      expect((await paymentView(placed.orderId)).canMarkAsPaid).toBe(false);
+      // exactly once, and only on the transition into PAID
+      expect(await paidWebhooks()).toBe(1);
+      expect(await messagesOfOrder(placed.orderId, "paid")).toEqual(["Order marked as paid: $60.00 — $60.00 still owed", "Order marked as paid: $60.00"]);
+    } finally {
+      await db.webhookDelivery.deleteMany({ where: { subscriptionId: subscription.id } });
+      await db.webhookSubscription.delete({ where: { id: subscription.id } });
+      clearWebhookCache();
+    }
+  });
+
+  it("refuses an amount that is zero, negative, fractional or more than the balance", async () => {
+    const v = await makeVariant("Rounding Tee", { price: 4000, available: 3 });
+    const placed = await place(orderInput({ email: "part-refusals@example.com", lines: [line(v, 1)] }));
+    const order = await loadOrder(placed.orderId);
+    expect(order.totalOutstanding).toBe(4000);
+
+    for (const bad of [0, -1, -4000, 0.5, 39.99, 4000.5, 4001, Number.NaN]) {
+      expect(await userError(markAsPaid(ctx.store.id, placed.orderId, null, bad)), `amount ${bad}`).toMatch(/You can record up to \$40\.00/);
+    }
+    // nothing was written by any of them
+    const after = await loadOrder(placed.orderId);
+    expect(after.totalReceived).toBe(0);
+    expect(sortedTxns(after)).toEqual([["SALE", "PENDING", 4000]]);
+    expect(after.financialStatus).toBe("PENDING");
+  });
+
+  /**
+   * The partly paid order with no pending manual row at all: a card authorization captured for less
+   * than the order (`final_capture` releases the rest), and the buyer settles the difference by hand.
+   * Nothing else on the card can answer for it — there is no pending manual SALE to settle, money
+   * has arrived so `totalReceived === 0` is false, and no edit added anything — so PARTIALLY_PAID is
+   * the only thing keeping "Mark as paid" on the page, and without it that money is uncollectable.
+   */
+  it("still offers Mark as paid after a partial capture leaves a balance and no pending row", async () => {
+    const v = await makeVariant("Part Capture Tee", { price: 5000, available: 5 });
+    const pi = piId("part-capture");
+    const placed = await place(orderInput({ email: "part-capture@example.com", lines: [line(v, 2)], payment: authorization(10000, pi), paymentTaken: true }));
+
+    await capturePayment(ctx.store.id, placed.orderId, 4000, null);
+    let order = await loadOrder(placed.orderId);
+    expect([order.financialStatus, order.totalCapturable, order.totalReceived, order.totalOutstanding]).toEqual(["PARTIALLY_PAID", 0, 4000, 6000]);
+    expect(order.transactions.some((t) => t.status === "PENDING")).toBe(false);
+    expect((await paymentView(placed.orderId)).canMarkAsPaid).toBe(true);
+
+    // the rest arrives by hand, in two goes, and never more than what is left
+    expect(await userError(markAsPaid(ctx.store.id, placed.orderId, null, 6001))).toMatch(/You can record up to \$60\.00/);
+    await markAsPaid(ctx.store.id, placed.orderId, null, 2000);
+    order = await loadOrder(placed.orderId);
+    expect([order.financialStatus, order.totalReceived, order.totalOutstanding]).toEqual(["PARTIALLY_PAID", 6000, 4000]);
+
+    await markAsPaid(ctx.store.id, placed.orderId, null);
+    order = await loadOrder(placed.orderId);
+    expect([order.financialStatus, order.totalReceived, order.totalOutstanding]).toEqual(["PAID", 10000, 0]);
+    expect(sortedTxns(order)).toEqual([
+      ["AUTHORIZATION", "SUCCESS", 10000],
+      ["CAPTURE", "SUCCESS", 4000],
+      ["SALE", "SUCCESS", 2000],
+      ["SALE", "SUCCESS", 4000],
+      ["VOID", "SUCCESS", 6000],
+    ]);
+    expect((await paymentView(placed.orderId)).canMarkAsPaid).toBe(false);
   });
 });
 

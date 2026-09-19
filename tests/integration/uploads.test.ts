@@ -1,7 +1,15 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 /**
- * What survives a change of storage driver, against the real database.
+ * Who may upload at all, and what survives a change of storage driver — both against the real
+ * database.
+ *
+ * The first half is the route's gate. `/api/upload` used to parse the whole multipart body and only
+ * then ask who was asking, so an unauthenticated POST made the server read an arbitrary body before
+ * it was told to go away. The order is now the other way round and the cases below prove it by
+ * giving the route a body that reports the moment anything tries to read it.
+ *
+ * The second half is the driver flip.
  *
  * `publicUrl()` is called exactly once per file — at upload time — and its answer is copied into
  * `MediaFile.url` and from there into the two other places that snapshot a URL instead of a file id
@@ -29,8 +37,24 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
  * to this file's own store and asserts about rows it created by id.
  */
 
+/** Who the route sees. Better Auth is stubbed: only "is there a session" and "may they" matter here. */
+const caller = vi.hoisted(() => ({ userId: null as string | null, permitted: true }));
+vi.mock("next/headers", () => ({ headers: async () => new Headers(), cookies: async () => ({ get: () => undefined }) }));
+vi.mock("@/server/auth", () => ({
+  auth: {
+    api: {
+      getSession: async () => (caller.userId ? { user: { id: caller.userId } } : null),
+      hasPermission: async () => ({ success: caller.permitted }),
+    },
+  },
+}));
+
 import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { db } from "@/server/db";
+import { ENVELOPE_SLACK, MAX_BYTES, POST } from "@/app/api/upload/route";
+import { localPathFor } from "@/server/storage";
 import { parseCliOptions, rewriteMediaUrls } from "../../scripts/rewrite-media-urls";
 import { createTestStore } from "../support/fixtures";
 
@@ -67,6 +91,189 @@ afterAll(async () => {
 
 beforeEach(async () => {
   await db.mediaFile.deleteMany({ where: { storeId: storeId() } });
+});
+
+/**
+ * The gate. Every case here hands the route a body it must never touch, and `pulled()` is the
+ * assertion: a refusal that has already read the stream is a refusal that cost the server the whole
+ * upload, which is the thing being fixed.
+ */
+describe("who gets to upload, decided before the body is read", () => {
+  let handle = "";
+  let memberId = "";
+
+  beforeAll(async () => {
+    handle = (await db.organization.findUniqueOrThrow({ where: { id: storeId() }, select: { slug: true } })).slug;
+    memberId = randomUUID();
+    await db.user.create({ data: { id: memberId, name: "Uploader", email: `${memberId}@example.com`, emailVerified: true, createdAt: new Date(), updatedAt: new Date() } });
+    await db.member.create({ data: { id: randomUUID(), organizationId: storeId(), userId: memberId, role: "owner", createdAt: new Date() } });
+  });
+
+  afterAll(async () => {
+    if (memberId) await db.user.delete({ where: { id: memberId } }); // the member row cascades with it
+  });
+
+  beforeEach(() => {
+    caller.userId = memberId;
+    caller.permitted = true;
+  });
+
+  /**
+   * A POST whose body is a stream that records the moment anything tries to read it — the request an
+   * attacker would send, and the only way to tell "refused" from "refused after parsing 25 MB".
+   */
+  function streamedPost({ store = handle, contentLength }: { store?: string; contentLength?: number } = {}) {
+    let pulled = false;
+    const body = new ReadableStream<Uint8Array>(
+      {
+        pull(controller) {
+          pulled = true;
+          controller.enqueue(new TextEncoder().encode("--boundary--\r\n"));
+          controller.close();
+        },
+      },
+      // highWaterMark 0, or the stream fills its own queue on the next tick and every case reads true
+      { highWaterMark: 0 },
+    );
+    const headers: Record<string, string> = { "content-type": "multipart/form-data; boundary=boundary" };
+    if (contentLength !== undefined) headers["content-length"] = String(contentLength);
+    const request = new Request(`http://localhost/api/upload?store=${encodeURIComponent(store)}`, { method: "POST", body, headers, duplex: "half" } as RequestInit);
+    return { request, pulled: () => pulled };
+  }
+
+  const bodyOf = async (res: Response) => (await res.json()) as { error?: string; media?: { id: string } };
+
+  it("answers 401 to a request with no session, without reading the body", async () => {
+    caller.userId = null;
+    const post = streamedPost({ contentLength: 4096 });
+
+    const res = await POST(post.request);
+
+    expect(res.status).toBe(401);
+    expect(post.pulled()).toBe(false);
+    expect(await db.mediaFile.count({ where: { storeId: storeId() } })).toBe(0);
+  });
+
+  it("answers 403 to a signed-in member without products:write, without reading the body", async () => {
+    caller.permitted = false;
+    const post = streamedPost({ contentLength: 4096 });
+
+    const res = await POST(post.request);
+
+    expect(res.status).toBe(403);
+    expect(post.pulled()).toBe(false);
+  });
+
+  it("answers 403 for a store they are not a member of, without reading the body", async () => {
+    // a store that exists and is somebody else's: the FORBIDDEN branch, which is the cross-tenant
+    // refusal. The unknown-handle case below is the other branch, and they collapse to the same
+    // status today — so each is asserted on the sentence it answers with, not only on the 403.
+    const theirs = await createTestStore("Not our store");
+    try {
+      const slug = (await db.organization.findUniqueOrThrow({ where: { id: theirs.store.id }, select: { slug: true } })).slug;
+      const post = streamedPost({ store: slug, contentLength: 4096 });
+
+      const res = await POST(post.request);
+
+      expect(res.status).toBe(403);
+      expect((await bodyOf(res)).error).toBe("You are not a member of this store");
+      expect(post.pulled()).toBe(false);
+      expect(await db.mediaFile.count({ where: { storeId: theirs.store.id } })).toBe(0);
+    } finally {
+      await theirs.cleanup();
+    }
+  });
+
+  it("answers 403 for a handle that names no store at all, without reading the body", async () => {
+    const post = streamedPost({ store: "not-a-store-of-theirs", contentLength: 4096 });
+
+    const res = await POST(post.request);
+
+    expect(res.status).toBe(403);
+    expect((await bodyOf(res)).error).toBe("Store not found");
+    expect(post.pulled()).toBe(false);
+  });
+
+  it("answers 413 on a Content-Length over the limit, without reading the body", async () => {
+    const post = streamedPost({ contentLength: MAX_BYTES + ENVELOPE_SLACK + 1 });
+
+    const res = await POST(post.request);
+
+    expect(res.status).toBe(413);
+    expect((await bodyOf(res)).error).toBe("File is larger than 25 MB");
+    expect(post.pulled()).toBe(false);
+    // …and the limit in the message is the one the route enforces, not a second hard-coded number
+    expect(MAX_BYTES).toBe(25 * 1024 * 1024);
+  });
+
+  it("takes a Content-Length inside the limit through to the body", async () => {
+    // the largest body the header check lets past: a file at the limit plus its whole envelope
+    const post = streamedPost({ contentLength: MAX_BYTES + ENVELOPE_SLACK });
+
+    const res = await POST(post.request);
+
+    expect(post.pulled()).toBe(true);
+    expect(res.status).toBe(400);
+    expect((await bodyOf(res)).error).toBe("Missing file");
+  });
+
+  /**
+   * The header check measures the whole multipart body and the limit it is compared against is the
+   * *file's*, so without the envelope's slack a file of exactly 25 MB is refused with a message
+   * saying it is larger than 25 MB. Nothing synthetic can catch that: a real `FormData` is the only
+   * thing that carries a real envelope. The file is sent with a type the route does not accept, so
+   * the answer proves the size checks both passed without 25 MB being written to the bucket.
+   */
+  it("accepts a file of exactly the limit, envelope and all", async () => {
+    const form = new FormData();
+    form.set("file", new File([new Uint8Array(MAX_BYTES)], "exactly-at-the-limit.bin", { type: "application/octet-stream" }));
+    form.set("alt", "The longest alt text a merchant is likely to type into the box above the image");
+    // serialized the way the browser serializes it, so `content-length` is the real figure the route
+    // reads — a Request built straight from a FormData declares no length at all and would hide this
+    const encoded = new Response(form);
+    const body = new Uint8Array(await encoded.arrayBuffer());
+    const request = new Request(`http://localhost/api/upload?store=${encodeURIComponent(handle)}`, {
+      method: "POST",
+      body,
+      headers: { "content-type": encoded.headers.get("content-type")!, "content-length": String(body.byteLength) },
+    });
+
+    // the envelope really is there, and really does fit in the slack the route allows for it
+    const envelope = body.byteLength - MAX_BYTES;
+    expect(envelope).toBeGreaterThan(0);
+    expect(envelope).toBeLessThanOrEqual(ENVELOPE_SLACK);
+
+    const res = await POST(request);
+
+    expect(res.status, "a file at the limit is not too large").not.toBe(413);
+    expect(res.status).toBe(415);
+    expect(await db.mediaFile.count({ where: { storeId: storeId() } })).toBe(0);
+  });
+
+  it("stores an authorized upload and records the MediaFile row", async () => {
+    process.env.STORAGE_DRIVER = "local";
+    const form = new FormData();
+    const bytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    form.set("file", new File([bytes], "Gate Test.png", { type: "image/png" }));
+    form.set("alt", "A tiny square");
+    const request = new Request(`http://localhost/api/upload?store=${encodeURIComponent(handle)}`, { method: "POST", body: form });
+
+    try {
+      const res = await POST(request);
+      expect(res.status).toBe(200);
+      const created = (await bodyOf(res)).media!;
+
+      const row = await db.mediaFile.findUniqueOrThrow({ where: { id: created.id } });
+      expect([row.storeId, row.filename, row.mimeType, row.byteSize, row.alt]).toEqual([storeId(), "Gate Test.png", "image/png", bytes.length, "A tiny square"]);
+      expect(row.storageKey.startsWith(`stores/${storeId()}/`)).toBe(true);
+      expect(row.url).toBe(`/api/files/${row.storageKey}`);
+      expect(readFileSync(localPathFor(row.storageKey))).toEqual(Buffer.from(bytes));
+    } finally {
+      process.env.STORAGE_DRIVER = "s3";
+      // the bytes really were written, so this file's store takes its directory with it
+      await rm(localPathFor(`stores/${storeId()}`), { recursive: true, force: true });
+    }
+  });
 });
 
 describe("rewriting storage URLs after the driver changes", () => {

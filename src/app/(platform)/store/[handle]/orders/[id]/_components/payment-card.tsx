@@ -4,11 +4,13 @@ import { useId, useLayoutEffect, useState } from "react";
 import { ChevronDown } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
+import { Field, MoneyInput } from "@/components/admin/fields";
 import { formatMoney } from "@/lib/money";
 import { cn } from "@/lib/utils";
 import { Badge, FinancialStatusBadge } from "../../_lib/status-badges";
 import { useOrderAction } from "../../_lib/use-order-action";
 import { capturePaymentAction, markAsPaidAction } from "../actions";
+import { markAsPaidRequest } from "./mark-as-paid";
 import type { PaymentView, SummaryRow } from "./types";
 
 type Confirm = "paid" | "capture";
@@ -18,15 +20,30 @@ export function PaymentCard({ handle, orderId, orderName, payment, canWrite }: {
   const { pending, run } = useOrderAction();
   const [confirm, setConfirm] = useState<Confirm | null>(null);
   const [showTransactions, setShowTransactions] = useState(false);
+  /** What the merchant says arrived, in minor units; the dialog opens with the whole balance in it. */
+  const [received, setReceived] = useState<number | null>(null);
   // a hidden (kept-mounted) route must not leave its confirm dialog open over the next page
   useLayoutEffect(() => () => setConfirm(null), []);
   const txId = useId();
+  const amountId = useId();
   const m = (n: number) => formatMoney(n, payment.currency);
   const items = `${payment.itemCount} item${payment.itemCount === 1 ? "" : "s"}`;
+  // the service refuses the same three things under its own lock; this only keeps the button honest
+  const amountError = received == null || received <= 0 ? "Enter the amount you received" : received > payment.outstanding ? `You can record up to ${m(payment.outstanding)}` : null;
 
   const act = () => {
-    if (confirm === "paid") run(() => markAsPaidAction(handle, orderId), { success: "Order marked as paid", onSuccess: () => setConfirm(null) });
-    else if (confirm === "capture") run(() => capturePaymentAction(handle, orderId), { success: "Payment captured", onSuccess: () => setConfirm(null) });
+    if (confirm === "paid") {
+      if (amountError || received === null) return;
+      // an untouched box sends null, so the service settles the balance as it stands rather than one
+      // picked out of a stale render — see markAsPaidRequest
+      const { amount, success } = markAsPaidRequest(received, payment.outstanding);
+      run(() => markAsPaidAction(handle, orderId, amount), { success, onSuccess: () => setConfirm(null) });
+    } else if (confirm === "capture") run(() => capturePaymentAction(handle, orderId), { success: "Payment captured", onSuccess: () => setConfirm(null) });
+  };
+
+  const openPaid = () => {
+    setReceived(payment.outstanding);
+    setConfirm("paid");
   };
 
   return (
@@ -95,7 +112,7 @@ export function PaymentCard({ handle, orderId, orderName, payment, canWrite }: {
                 </Button>
               )}
               {payment.canMarkAsPaid && (
-                <Button type="button" disabled={pending} onClick={() => setConfirm("paid")}>
+                <Button type="button" disabled={pending} onClick={openPaid}>
                   Mark as paid
                 </Button>
               )}
@@ -141,13 +158,23 @@ export function PaymentCard({ handle, orderId, orderName, payment, canWrite }: {
             <AlertDialogDescription>
               {confirm === "capture"
                 ? `Capture ${m(payment.captureAmount)} from the customer's authorized card for order ${orderName}.${payment.captureAmount < payment.capturable ? ` The remaining ${m(payment.capturable - payment.captureAmount)} of the authorization is released.` : ""}`
-                : `This records a ${m(payment.outstanding)} payment${payment.gatewayName ? ` received through ${payment.gatewayName}` : ""} for order ${orderName}. Only do this once the money has arrived.`}
+                : `This records money${payment.gatewayName ? ` received through ${payment.gatewayName}` : ""} for order ${orderName}. Only do this once it has arrived.`}
             </AlertDialogDescription>
           </AlertDialogHeader>
+          {confirm === "paid" && (
+            <Field
+              label="Amount received"
+              htmlFor={amountId}
+              error={amountError}
+              help={`${m(payment.outstanding)} is owed. Record less to take a deposit or a part payment — the rest stays owed on the order.`}
+            >
+              <MoneyInput id={amountId} ariaLabel="Amount received" value={received} onChange={setReceived} currency={payment.currency} />
+            </Field>
+          )}
           <AlertDialogFooter>
             <AlertDialogCancel disabled={pending}>Cancel</AlertDialogCancel>
             <AlertDialogAction
-              disabled={pending}
+              disabled={pending || (confirm === "paid" && amountError !== null)}
               onClick={(e) => {
                 e.preventDefault();
                 act();

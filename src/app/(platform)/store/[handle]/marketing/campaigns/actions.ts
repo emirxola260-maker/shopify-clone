@@ -28,11 +28,17 @@ import { searchCampaignCollections, searchCampaignProducts } from "./queries";
 /**
  * Marketing › Campaigns mutations.
  *
- * Every write re-checks `customers: ["write"]` on the server whatever the page decided to render,
- * and works on the store found from the handle, never on a store id from the client. The two
+ * Every write re-checks `marketing: ["write"]` on the server whatever the page decided to render,
+ * and works on the store found from the handle, never on a store id from the client. A Server Action
+ * is a POST endpoint: hiding the button is presentation, and the check here is the boundary. The two
  * searches behind the block picker are campaign-owned for exactly that reason: the discounts
  * picker's own actions are gated on `discounts:write` and `products:read`, which a campaigns member
  * has no reason to hold, so borrowing them would either fail or widen this screen's permissions.
+ *
+ * Every gate names `marketing` and nothing else, deliberately: see the note in _lib/access.ts on why
+ * a two-resource gate and a one-resource sidebar entry cannot be kept in agreement. Until Phase 7
+ * this file spent `customers:write`, which made editing one customer and mailing every customer the
+ * same right.
  *
  * The test send spends a rate window keyed with anonKeyFromHeaders under its own "campaign:"
  * namespace — never "anon:", which /api/storefront/search spends at 600 a minute — on top of the
@@ -43,7 +49,7 @@ const TEST_SENDS_PER_ADDRESS_PER_MINUTE = 6;
 
 async function writer(handle: string) {
   try {
-    return await requireStore(handle, { customers: ["write"] });
+    return await requireStore(handle, { marketing: ["write"] });
   } catch (e) {
     if (e instanceof AuthError && e.code === "UNAUTHENTICATED") throw new UserError("Your session has ended. Log in again to save your changes.");
     throw e;
@@ -161,7 +167,7 @@ export async function previewCampaignAction(handle: string, campaignId: unknown,
   const parsed = parseInput(campaignDraftSchema, raw);
   if (!parsed.ok) return fail(parsed.error, parsed.fieldErrors);
   return campaignAction(async () => {
-    const { store } = await requireStore(handle, { customers: ["read"] });
+    const { store } = await requireStore(handle, { marketing: ["read"] });
     return renderCampaignPreview(store.id, { id: (id.success && id.data) || "preview", ...parsed.data });
   });
 }
@@ -191,7 +197,7 @@ export async function audienceCountAction(handle: string, audience: unknown, seg
   const parsed = parseInput(z.object({ audience: z.enum(["ALL_SUBSCRIBED", "SEGMENT"]), segmentId: z.string().trim().max(64).nullish().transform((v) => v ?? null) }), { audience, segmentId });
   if (!parsed.ok) return fail(parsed.error, parsed.fieldErrors);
   return campaignAction(async () => {
-    const { store } = await requireStore(handle, { customers: ["read"] });
+    const { store } = await requireStore(handle, { marketing: ["read"] });
     return audiencePreview(store, parsed.data);
   });
 }
@@ -201,7 +207,7 @@ type PickerRow = { id: string; title: string; subtitle: string | null; imageUrl:
 /** Products for the block picker, under this screen's own permission. */
 export async function searchProductsForCampaignAction(handle: string, q: string): Promise<ActionResult<PickerRow[]>> {
   return guarded(async () => {
-    const { store } = await requireStore(handle, { customers: ["write"] });
+    const { store } = await requireStore(handle, { marketing: ["write"] });
     return searchCampaignProducts(store.id, query.parse(q));
   });
 }
@@ -209,7 +215,7 @@ export async function searchProductsForCampaignAction(handle: string, q: string)
 /** Collections for the block picker, under this screen's own permission. */
 export async function searchCollectionsForCampaignAction(handle: string, q: string): Promise<ActionResult<PickerRow[]>> {
   return guarded(async () => {
-    const { store } = await requireStore(handle, { customers: ["write"] });
+    const { store } = await requireStore(handle, { marketing: ["write"] });
     return searchCampaignCollections(store.id, query.parse(q));
   });
 }

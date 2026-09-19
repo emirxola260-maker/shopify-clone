@@ -6,6 +6,7 @@ import { auth } from "@/server/auth";
 import { db } from "@/server/db";
 import { classifyHost } from "@/lib/hosts";
 import { getStoreByDomain, getStoreByHandle } from "@/server/modules/stores";
+import { findCustomerIdByEmail } from "@/server/modules/customers/consent";
 import { kickJobs } from "@/server/jobs/kick";
 import { enqueueEmailOnce } from "@/server/modules/notifications/enqueue";
 import { syncCheckoutCustomer } from "@/server/modules/checkout";
@@ -86,7 +87,16 @@ const resolveCustomer = cache(async (storeId: string): Promise<CustomerResolutio
   const now = new Date();
 
   try {
-    const byEmail = await db.customer.findFirst({ where: { storeId, email: { equals: email, mode: "insensitive" } } });
+    // Which customer this proven address is, decided by `lower("email") = $1` — the expression the
+    // unique index behind it is built on, never Prisma's `mode: "insensitive"`. That compiles to
+    // ILIKE with the *searched* address as the pattern, and `_` and `%` are ordinary, deliverable
+    // characters in a local part: verifying `j_hn@example.com` would claim the store's
+    // `john@example.com` — their orders, their addresses — and `findFirst` would not even say which
+    // lookalike it picked. This is an authorization decision; it does not get a pattern match.
+    const matchId = await findCustomerIdByEmail(db, storeId, email);
+    // the full row by id, the way findOrCreateCustomer re-reads it (orders/core.ts). A row deleted
+    // between the two statements simply falls through to the create below.
+    const byEmail = matchId ? await db.customer.findUnique({ where: { id: matchId } }) : null;
     if (byEmail) {
       if (byEmail.state === "DISABLED") return { status: "CUSTOMER_DISABLED" };
       // user emails are unique, so a different user linked here no longer owns this address

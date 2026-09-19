@@ -18,7 +18,7 @@ export const metadata = { title: "Marketing" };
  */
 export default suspended(async function MarketingPage({ params }: PageProps<"/store/[handle]/marketing">) {
   const { handle } = await params;
-  const { store } = await requireStoreOrRedirect(handle, { customers: ["read"] });
+  const { store } = await requireStoreOrRedirect(handle, { marketing: ["read"] });
   const { canWrite } = await campaignPermissions(handle);
   const [recent, subscribed] = await Promise.all([listCampaigns(store.id, { page: 1 }), subscribedCustomerCount(store.id)]);
   const rows = recent.rows.slice(0, 5);
