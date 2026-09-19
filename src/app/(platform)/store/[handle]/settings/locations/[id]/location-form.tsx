@@ -3,6 +3,7 @@
 import { useRouter } from "next/navigation";
 import { useState, useTransition } from "react";
 import { toast } from "sonner";
+import { Truck } from "lucide-react";
 import { AdminPage, Card } from "@/components/admin/page";
 import { Field } from "@/components/admin/fields";
 import { SaveBar } from "@/components/admin/save-bar";
@@ -10,15 +11,25 @@ import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
+import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
+import { deactivateNote, transitFact, type LocationTransit } from "@/lib/commerce/transfers";
 import { saveLocationAction, setDefaultLocationAction, setLocationActiveAction } from "../../actions";
 
 type Loc = { name: string; address1: string; address2: string; city: string; provinceCode: string; countryCode: string; zip: string; phone: string; fulfillsOnlineOrders: boolean; localPickupEnabled: boolean; localPickupInstructions: string };
 
-export function LocationForm({ handle, locationId, isDefault, isActive, initial }: { handle: string; locationId: string | null; isDefault: boolean; isActive: boolean; initial: Loc }) {
+/**
+ * Stock on its way here, from `locationTransitSummary`; null while adding a location. The two
+ * sentences it turns into are in src/lib/commerce/transfers.ts beside the rest of the transfer
+ * vocabulary, where a unit test can read them — this repo renders no components under Vitest.
+ */
+type Transit = LocationTransit;
+
+export function LocationForm({ handle, locationId, isDefault, isActive, transit, initial }: { handle: string; locationId: string | null; isDefault: boolean; isActive: boolean; transit: Transit | null; initial: Loc }) {
   const router = useRouter();
   const [form, setForm] = useState(initial);
   const [baseline, setBaseline] = useState(JSON.stringify(initial));
   const [saving, start] = useTransition();
+  const [confirmDeactivate, setConfirmDeactivate] = useState(false);
   const set = <K extends keyof Loc>(k: K, v: Loc[K]) => setForm((f) => ({ ...f, [k]: v }));
   const run = (fn: () => Promise<{ ok: boolean; error?: string }>, msg: string) =>
     start(async () => {
@@ -27,6 +38,16 @@ export function LocationForm({ handle, locationId, isDefault, isActive, initial 
       toast.success(msg);
       router.refresh();
     });
+  const deactivateOrActivate = () => {
+    if (!locationId) return;
+    // closed here as well as by the dialog, so reactivating a location whose stock is still in the
+    // air never reopens the confirm the merchant already answered
+    setConfirmDeactivate(false);
+    run(() => setLocationActiveAction(handle, locationId, !isActive), isActive ? "Location deactivated" : "Location activated");
+  };
+  // stock is on its way here and the merchant is about to hide the location: warn, then confirm.
+  // Nothing here refuses the deactivation — `setLocationActive` is unchanged and stays permissive.
+  const inTransit = isActive && transit && transit.incomingUnits > 0 ? transit : null;
   const save = () =>
     start(async () => {
       const res = await saveLocationAction(handle, locationId, form);
@@ -80,17 +101,57 @@ export function LocationForm({ handle, locationId, isDefault, isActive, initial 
             )}
           </Card>
           {locationId && (
-            <div className="flex flex-wrap gap-2">
-              {!isDefault && isActive && <Button variant="outline" onClick={() => run(() => setDefaultLocationAction(handle, locationId), "Default location updated")}>Make default</Button>}
-              {!isDefault && (
-                <Button variant="outline" className={isActive ? "text-[var(--p-critical)]" : ""} onClick={() => run(() => setLocationActiveAction(handle, locationId, !isActive), isActive ? "Location deactivated" : "Location activated")}>
-                  {isActive ? "Deactivate location" : "Activate location"}
-                </Button>
-              )}
-            </div>
+            <>
+              {inTransit &&
+                (isDefault ? (
+                  // the default location has no Deactivate and no Make default: there is nothing here
+                  // to warn about, only a fact, and most transfers land here — a coloured box on every
+                  // visit, permanently, with nothing to decide, is noise. Stated plainly instead.
+                  <p className="flex gap-2 text-[13px] text-[var(--p-text-subdued)]">
+                    <Truck className="mt-0.5 size-4 shrink-0" aria-hidden />
+                    <span>{transitFact(inTransit)}</span>
+                  </p>
+                ) : (
+                  // a warning, not an error: the merchant has done nothing wrong and the deactivation
+                  // is still theirs to make. The confirm below is what carries the critical tone.
+                  <div role="status" className="flex gap-3 rounded-xl bg-[var(--p-warning-bg)] px-4 py-3 text-[13px] text-[#4f4700]">
+                    <Truck className="mt-0.5 size-4 shrink-0" aria-hidden />
+                    <p>{`${transitFact(inTransit)} ${deactivateNote(inTransit)}`}</p>
+                  </div>
+                ))}
+              <div className="flex flex-wrap gap-2">
+                {!isDefault && isActive && <Button variant="outline" onClick={() => run(() => setDefaultLocationAction(handle, locationId), "Default location updated")}>Make default</Button>}
+                {!isDefault && (
+                  <Button
+                    variant="outline"
+                    className={isActive ? "text-[var(--p-critical)]" : ""}
+                    onClick={() => (inTransit ? setConfirmDeactivate(true) : deactivateOrActivate())}
+                  >
+                    {isActive ? "Deactivate location" : "Activate location"}
+                  </Button>
+                )}
+              </div>
+            </>
           )}
         </div>
       </AdminPage>
+
+      {inTransit && !isDefault && (
+        <AlertDialog open={confirmDeactivate} onOpenChange={setConfirmDeactivate}>
+          <AlertDialogContent>
+            <AlertDialogHeader>
+              <AlertDialogTitle>Deactivate {form.name || "this location"} while stock is on its way?</AlertDialogTitle>
+              <AlertDialogDescription>{`${transitFact(inTransit)} ${deactivateNote(inTransit)}`}</AlertDialogDescription>
+            </AlertDialogHeader>
+            <AlertDialogFooter>
+              <AlertDialogCancel>Keep it active</AlertDialogCancel>
+              <AlertDialogAction className="bg-[var(--p-critical)] hover:bg-[var(--p-critical)]/90" onClick={deactivateOrActivate}>
+                Deactivate
+              </AlertDialogAction>
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>
+      )}
     </>
   );
 }

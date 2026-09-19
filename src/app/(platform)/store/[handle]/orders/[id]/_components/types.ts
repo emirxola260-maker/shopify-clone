@@ -161,9 +161,25 @@ export type DisputeView = {
   reasonLabel: string;
   /** "September 25, 2026", or null when the bank allows no response. */
   evidenceDueLabel: string | null;
-  /** When this store recorded the dispute, which is not necessarily when the bank opened it. */
-  recordedLabel: string;
+  /**
+   * Whose date `dateLabel` is. OPENED is Stripe's own `created` — when the bank opened the dispute.
+   * RECORDED is `Dispute.createdAt`, when this store's copy was written, which a redelivery or a
+   * replay can put days later; it is the fallback for a row that carries no Stripe date.
+   */
+  dateKind: "OPENED" | "RECORDED";
+  /** "September 15, 2026 at 3:04 pm" — read with `dateKind`, which says what the date means. */
+  dateLabel: string;
 };
+
+/**
+ * The word the payment card prints in front of `dateLabel`.
+ *
+ * A table here rather than a ternary in the JSX so the wording is reachable from a test: this repo
+ * renders no components under Vitest, so a literal that only exists inside `DisputeNotice` can be
+ * swapped for its opposite — "Recorded" for Stripe's own date — with every suite still green.
+ * tests/integration/stripe-webhook.test.ts reads both entries through the view it just built.
+ */
+export const DISPUTE_DATE_PREFIX: Record<DisputeView["dateKind"], string> = { OPENED: "Opened", RECORDED: "Recorded" };
 
 /**
  * An edit of this order that no save ever finished, and the way back into it.

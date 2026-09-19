@@ -57,8 +57,12 @@ export type CheckoutView = {
   acceptsMarketing: boolean;
   /** the logged-in customer this checkout belongs to (email is then fixed) */
   customer: { email: string | null; name: string | null } | null;
-  /** the store offers customer accounts (the contact section shows "Log in") */
-  accountsEnabled: boolean;
+  /**
+   * The store's customer-accounts setting, carried whole: the contact section shows "Log in" on
+   * anything but DISABLED, and on REQUIRED it warns before logging out, because the buyer cannot
+   * pay as a guest afterwards (`assertReadyToPay` refuses a cart with no customer).
+   */
+  accounts: "DISABLED" | "OPTIONAL" | "REQUIRED";
   shippingAddress: AddressInput | null;
   requiresShipping: boolean;
   deliveryMode: "SHIP" | "PICKUP";

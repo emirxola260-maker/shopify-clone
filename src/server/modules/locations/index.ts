@@ -60,3 +60,27 @@ export async function setLocationActive(storeId: string, locationId: string, act
 export async function getLocation(storeId: string, locationId: string) {
   return db.location.findFirst({ where: { id: locationId, storeId } });
 }
+
+/**
+ * What is on a truck to this location: units shipped toward it and not yet unpacked, and how many
+ * transfers they are riding on. `incoming` is written by the transfer paths alone and is never a
+ * term of on-hand (see the comment on `model InventoryLevel`), so a positive sum here means exactly
+ * "stock is on its way here" and nothing else.
+ *
+ * `committedUnits` rides along from the same aggregate because the screen that asks this is the one
+ * with the Deactivate button on it, and `setLocationActive` above refuses the deactivation outright
+ * while any unit is committed. Without it the warning would promise an outcome the server then
+ * denies — a busy second location can easily be receiving a transfer *and* holding an unfulfilled
+ * order. It is read to choose the wording and nothing else.
+ *
+ * Read by the location screen to warn before a deactivate. It is a warning and stays one:
+ * `setLocationActive` above is deliberately not told about this, because an in-flight transfer must
+ * always stay receivable and unwindable whatever the destination's setting says.
+ */
+export async function locationTransitSummary(storeId: string, locationId: string) {
+  const [stock, openTransfers] = await Promise.all([
+    db.inventoryLevel.aggregate({ where: { storeId, locationId }, _sum: { incoming: true, committed: true } }),
+    db.inventoryTransfer.count({ where: { storeId, destinationLocationId: locationId, status: { in: ["IN_TRANSIT", "PARTIALLY_RECEIVED"] } } }),
+  ]);
+  return { incomingUnits: stock._sum.incoming ?? 0, committedUnits: stock._sum.committed ?? 0, openTransfers };
+}

@@ -52,7 +52,7 @@ function ordinal(n: number) {
 const OPEN_FO = new Set(["OPEN", "IN_PROGRESS", "SCHEDULED", "ON_HOLD", "INCOMPLETE"]);
 
 /** The `Dispute` columns the payment card reads (see buildOrderView's `disputes` option). */
-export type DisputeRow = { id: string; status: string; amount: number; currencyCode: string; reason: string; evidenceDueBy: Date | null; createdAt: Date };
+export type DisputeRow = { id: string; status: string; amount: number; currencyCode: string; reason: string; evidenceDueBy: Date | null; stripeCreatedAt: Date | null; createdAt: Date };
 
 /** Images, tag suggestions, the customer's order ordinal, the source draft, any chargebacks and an unfinished edit (small storeId-scoped reads). */
 export async function loadOrderExtras(storeId: string, order: Order) {
@@ -65,7 +65,7 @@ export async function loadOrderExtras(storeId: string, order: Order) {
     // detail query — which every other order screen shares — the size it already is
     db.dispute.findMany({
       where: { storeId, orderId: order.id },
-      select: { id: true, status: true, amount: true, currencyCode: true, reason: true, evidenceDueBy: true, createdAt: true },
+      select: { id: true, status: true, amount: true, currencyCode: true, reason: true, evidenceDueBy: true, stripeCreatedAt: true, createdAt: true },
       orderBy: { createdAt: "desc" },
     }),
     // an edit whose second transaction never ran: one indexed lookup, and the rest only when it hits
@@ -276,10 +276,13 @@ export function buildOrderView(
         currency: liveDispute.currencyCode,
         reasonLabel: disputeReasonLabel(liveDispute.reason),
         evidenceDueLabel: liveDispute.evidenceDueBy ? longDateLabel(liveDispute.evidenceDueBy, tz) : null,
-        // "Recorded", not "Opened": Dispute.createdAt is when this app wrote the row, which a
-        // redelivery or a replay from runStripeEventMaintenance can put days after the bank acted.
-        // Stripe's own `created` has nowhere to live until the schema gains a column for it.
-        recordedLabel: longDateLabel(liveDispute.createdAt, tz),
+        // Stripe's own `created` when the webhook carried one — the date the bank acted — and our
+        // own `createdAt` otherwise. The two are different facts, so the card says which one it is
+        // rather than printing a date that a redelivery or a replay from runStripeEventMaintenance
+        // can put days after the event it names. Nothing is backfilled: a dispute recorded before
+        // the column existed keeps the weaker, true "Recorded".
+        dateKind: liveDispute.stripeCreatedAt ? "OPENED" : "RECORDED",
+        dateLabel: longDateLabel(liveDispute.stripeCreatedAt ?? liveDispute.createdAt, tz),
       }
     : null;
 

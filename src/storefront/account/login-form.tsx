@@ -17,8 +17,11 @@ type Busy = null | "send" | "resend" | "verify" | "navigating";
 /**
  * Two-step login: the buyer's email, then the 6-digit code emailed to it. The code sign-in runs
  * against this storefront's own /api/auth, then a Server Action links the store's customer.
+ *
+ * `requiredForCheckout` is the one case where the buyer did not choose to be here: the store
+ * requires an account and the checkout page bounced them. The page then says why.
  */
-export function LoginForm({ storeName, next }: { storeName: string; next: string }) {
+export function LoginForm({ storeName, next, requiredForCheckout = false }: { storeName: string; next: string; requiredForCheckout?: boolean }) {
   const [step, setStep] = useState<"email" | "code">("email");
   const [email, setEmail] = useState("");
   const [sentTo, setSentTo] = useState("");
@@ -127,6 +130,9 @@ export function LoginForm({ storeName, next }: { storeName: string; next: string
       <div className={cn(cardClass, "p-6 sm:p-8")}>
         <p className="text-sm opacity-60">{storeName}</p>
         <h1 className="sf-heading mt-1 text-[calc(1.75rem*var(--sf-heading-scale))]">Log in</h1>
+        {requiredForCheckout && (
+          <p className="mt-3 rounded-[var(--sf-radius)] bg-[var(--sf-muted)] px-4 py-3 text-sm">{storeName} asks you to log in before checking out. Your cart is waiting — we&apos;ll take you back to it.</p>
+        )}
 
         {step === "email" ? (
           <form

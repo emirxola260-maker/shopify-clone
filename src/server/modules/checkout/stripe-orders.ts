@@ -298,6 +298,12 @@ async function syncDispute(dispute: Stripe.Dispute): Promise<{ orderId: string |
   const dueBy = dispute.evidence_details?.due_by;
   // `due_by` is 0 when the bank allows no response at all, which is not "the epoch"
   const evidenceDueBy = dueBy ? new Date(dueBy * 1000) : null;
+  // When the *bank* opened it (`Stripe.Dispute.created`, unix seconds — a required `number` at
+  // node_modules/stripe/esm/resources/Disputes.d.ts:54). `Dispute.createdAt` is when this app wrote
+  // the row, which a redelivery or a replay from `runStripeEventMaintenance` can put days later, so
+  // the two are different facts and the order page distinguishes them. Guarded anyway: a payload
+  // that carries no `created` leaves the column null rather than stamping the epoch.
+  const openedAt = dispute.created ? new Date(dispute.created * 1000) : null;
   const outcome = disputeOutcome(dispute.status);
   const inquiry = isDisputeInquiry(dispute.status);
   const money = formatMoney(amount, currencyCode);
@@ -328,9 +334,10 @@ async function syncDispute(dispute: Stripe.Dispute): Promise<{ orderId: string |
         reason: dispute.reason,
         status: dispute.status,
         evidenceDueBy,
+        stripeCreatedAt: openedAt,
       },
-      // `?? undefined` rather than null: a later event that omits one of the two ids must not erase
-      // the one the first event gave us
+      // `?? undefined` rather than null: a later event that omits one of the two ids, or the bank's
+      // own date, must not erase what the first event gave us
       update: {
         amount,
         currencyCode,
@@ -339,6 +346,7 @@ async function syncDispute(dispute: Stripe.Dispute): Promise<{ orderId: string |
         evidenceDueBy,
         stripeChargeId: chargeId ?? undefined,
         stripePaymentIntentId: paymentIntentId ?? undefined,
+        stripeCreatedAt: openedAt ?? undefined,
       },
     });
 

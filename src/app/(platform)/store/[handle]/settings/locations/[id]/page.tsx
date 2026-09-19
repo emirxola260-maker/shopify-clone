@@ -1,6 +1,6 @@
 import { notFound } from "next/navigation";
 import { requireStoreOrRedirect } from "@/server/session";
-import { getLocation } from "@/server/modules/locations";
+import { getLocation, locationTransitSummary } from "@/server/modules/locations";
 import { suspended } from "@/components/suspended";
 import { LocationForm } from "./location-form";
 
@@ -9,7 +9,8 @@ export const metadata = { title: "Location" };
 export default suspended(async function LocationPage({ params }: PageProps<"/store/[handle]/settings/locations/[id]">) {
   const { handle, id } = await params;
   const { store } = await requireStoreOrRedirect(handle, { settings: ["read"] });
-  const loc = id === "new" ? null : await getLocation(store.id, id);
+  // what is on its way here is read with the location itself: the deactivate control is on this page
+  const [loc, transit] = id === "new" ? [null, null] : await Promise.all([getLocation(store.id, id), locationTransitSummary(store.id, id)]);
   if (id !== "new" && !loc) notFound();
   return (
     <LocationForm
@@ -18,6 +19,7 @@ export default suspended(async function LocationPage({ params }: PageProps<"/sto
       locationId={loc?.id ?? null}
       isDefault={loc?.isDefault ?? false}
       isActive={loc?.isActive ?? true}
+      transit={transit}
       initial={{
         name: loc?.name ?? "",
         address1: loc?.address1 ?? "",

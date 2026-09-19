@@ -82,6 +82,8 @@ export function CheckoutPage({ storeId, base, initial, defaultCountry }: { store
   // even when nothing that is charged changed (same address saved again, a quantity changed and back).
   const [cardEpoch, setCardEpoch] = useState(0);
   const [summaryOpen, setSummaryOpen] = useState(false);
+  /** REQUIRED stores only: the logout warning, shown before the account is unlinked (never after). */
+  const [confirmLogout, setConfirmLogout] = useState(false);
   const columnRef = useRef<HTMLDivElement>(null);
   const [focusInvalid, setFocusInvalid] = useState(0);
 
@@ -158,6 +160,14 @@ export function CheckoutPage({ storeId, base, initial, defaultCountry }: { store
         setError(CONNECTION_ERROR);
         setCardEpoch((n) => n + 1);
       }
+    });
+
+  const logOut = () =>
+    act(async () => {
+      const res = await logoutCustomerAction();
+      if (!res.ok) return setError(res.error);
+      setConfirmLogout(false);
+      router.refresh();
     });
 
   // Card payments: every change to what would be charged gives the view a new paymentKey, and every
@@ -487,32 +497,44 @@ export function CheckoutPage({ storeId, base, initial, defaultCountry }: { store
         <section aria-labelledby="contact-h" className="space-y-3">
           <div className="flex items-baseline justify-between gap-3">
             <h2 id="contact-h" className="text-xl font-semibold">Contact</h2>
-            {!view.customer && view.accountsEnabled && (
+            {!view.customer && view.accounts !== "DISABLED" && (
               <a href={`${base}/account/login?next=${encodeURIComponent(`${base}/checkout`)}`} className="text-sm underline underline-offset-4">
                 Log in
               </a>
             )}
           </div>
           {view.customer ? (
-            <div className="flex items-center justify-between gap-3 rounded-[var(--sf-radius)] border border-[color-mix(in_srgb,var(--sf-text)_22%,transparent)] px-4 py-3 text-sm">
-              <span className="min-w-0">
-                <span className="block text-xs opacity-60">Account</span>
-                <span className="block truncate">{view.customer.email ?? view.email}</span>
-              </span>
-              <button
-                type="button"
-                disabled={pending}
-                className="shrink-0 underline underline-offset-4 disabled:opacity-50"
-                onClick={() =>
-                  act(async () => {
-                    const res = await logoutCustomerAction();
-                    if (!res.ok) return setError(res.error);
-                    router.refresh();
-                  })
-                }
-              >
-                Log out
-              </button>
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-3 rounded-[var(--sf-radius)] border border-[color-mix(in_srgb,var(--sf-text)_22%,transparent)] px-4 py-3 text-sm">
+                <span className="min-w-0">
+                  <span className="block text-xs opacity-60">Account</span>
+                  <span className="block truncate">{view.customer.email ?? view.email}</span>
+                </span>
+                <button
+                  type="button"
+                  disabled={pending}
+                  className="shrink-0 underline underline-offset-4 disabled:opacity-50"
+                  // On a REQUIRED store the logout is not reversible from here: it unlinks the cart
+                  // (cancelling the open payment and releasing its holds) and this page then sends
+                  // the buyer back to the login. Say that before it happens instead of after.
+                  onClick={() => (view.accounts === "REQUIRED" ? setConfirmLogout(true) : logOut())}
+                >
+                  Log out
+                </button>
+              </div>
+              {confirmLogout && view.accounts === "REQUIRED" && (
+                <div role="alert" className="rounded-[var(--sf-radius)] border border-[var(--sf-sale)] px-4 py-3 text-sm">
+                  <p>{view.storeName} needs an account to complete an order. Logging out clears this checkout — any card payment in progress and any gift cards held for it are released, and you&apos;ll be asked to log in again. Your cart is kept.</p>
+                  <div className="mt-2 flex flex-wrap gap-4">
+                    <button type="button" disabled={pending} className="underline underline-offset-4 disabled:opacity-50" onClick={logOut}>
+                      Log out anyway
+                    </button>
+                    <button type="button" disabled={pending} className="underline underline-offset-4 disabled:opacity-50" onClick={() => setConfirmLogout(false)}>
+                      Stay logged in
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           ) : (
             <label className="block">

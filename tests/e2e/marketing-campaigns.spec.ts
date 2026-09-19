@@ -306,5 +306,37 @@ test("a scheduled campaign waits for its time, comes back off the schedule, and 
   expect(late.flatMap((m) => m.to)).toEqual([SUBSCRIBER_B.email]);
   await expect.poll(statusOf, { timeout: 60_000 }).toBe("SENT");
   await page.goto(CAMPAIGNS);
-  await expect(page.getByRole("row").filter({ hasText: title })).toContainText("Sent", { timeout: 60_000 });
+  const sentRow = page.getByRole("row").filter({ hasText: title });
+  await expect(sentRow).toContainText("Sent", { timeout: 60_000 });
+
+  // ── and a sent campaign can be written again, without being sent again ──
+  // the only place the wiring above the service is exercised: the row action, the action's own
+  // permission gate, and the id it hands back, which is what opens the editor on the copy
+  const sentId = sql(`select c.id from "Campaign" c join organization o on o.id = c."storeId" where o.slug = '${STORE.handle}' and c.title = '${title}'`);
+  // counted rather than timestamped: the scheduled send above landed in this very second
+  const mailedSoFar = mailSince(since).filter((m) => m.subject === subject).length;
+  await sentRow.getByRole("button", { name: `Duplicate ${title}` }).click();
+  await expect(toast(page, "Copied into a new draft")).toBeVisible({ timeout: 60_000 });
+  await expect(page).toHaveURL(new RegExp(`/marketing/campaigns/[0-9a-f-]+$`), { timeout: 60_000 });
+  const copyId = page.url().split("/").pop()!;
+  expect(copyId).not.toBe(sentId);
+  // it is a draft, in the editor, carrying what was written and nothing about the send
+  await expect(page.getByRole("heading", { level: 1, name: `Copy of ${title}` })).toBeVisible({ timeout: 60_000 });
+  await expect(page.getByLabel("Subject", { exact: true })).toHaveValue(subject);
+  expect(sql(`select status from "Campaign" where id = '${copyId}'`)).toBe("DRAFT");
+  expect(sql(`select count(*) from "CampaignDelivery" where "campaignId" = '${copyId}'`)).toBe("0");
+  // copying is not sending: the drain has nothing new to do and nobody is mailed twice
+  drainQueue();
+  expect(mailSince(since).filter((m) => m.subject === subject)).toHaveLength(mailedSoFar);
+
+  // and a member who cannot write is offered nothing to press: `limited` lost Marketing entirely in
+  // Phase 7, so the list is not theirs to read and the row action goes with it
+  const member = `update "member" set role = '%s' where "organizationId" = (select id from organization where slug = '${STORE.handle}') and "userId" = (select id from "user" where email = '${OWNER.email}')`;
+  sql(member.replace("%s", "limited"));
+  try {
+    await page.goto(CAMPAIGNS);
+    await expect(page.getByRole("button", { name: `Duplicate ${title}` })).toHaveCount(0, { timeout: 60_000 });
+  } finally {
+    sql(member.replace("%s", "owner"));
+  }
 });

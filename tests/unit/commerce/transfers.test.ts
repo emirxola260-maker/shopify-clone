@@ -1,9 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
+  deactivateNote,
   legalTransferEvents,
   nextTransferStatus,
   outstandingUnits,
   plural,
+  transitFact,
   TRANSFER_STATUSES,
   transferIsEditable,
   transferIsFullyAccounted,
@@ -145,5 +147,42 @@ describe("totals", () => {
     expect(plural(1, "item")).toBe("1 item");
     expect(plural(0, "item")).toBe("0 items");
     expect(plural(2, "item")).toBe("2 items");
+  });
+});
+
+/**
+ * What Settings › Locations says beside its Deactivate button while stock is heading for the
+ * location. Here rather than in the form because the form is a client component and nothing in this
+ * suite renders one: a sentence that lives only in JSX can be inverted with every test still green,
+ * and the second branch below is the one that would otherwise be silently wrong.
+ */
+describe("what a destination's own screen says", () => {
+  const transit = (over: Partial<Parameters<typeof transitFact>[0]> = {}) => ({ incomingUnits: 6, committedUnits: 0, openTransfers: 1, ...over });
+
+  it("counts the units and the transfers they ride on, in the singular too", () => {
+    expect(transitFact(transit())).toBe("6 units are on their way here on 1 open transfer.");
+    expect(transitFact(transit({ incomingUnits: 1 }))).toBe("1 unit is on its way here on 1 open transfer.");
+    expect(transitFact(transit({ openTransfers: 2 }))).toBe("6 units are on their way here on 2 open transfers.");
+    // a receipt can zero the last open transfer while units are still outstanding elsewhere
+    expect(transitFact(transit({ openTransfers: 0 }))).toBe("6 units are on their way here.");
+  });
+
+  it("describes a deactivation that will be allowed", () => {
+    const note = deactivateNote(transit());
+    expect(note).toMatch(/still arrives/);
+    expect(note).toMatch(/received or cancelled/);
+  });
+
+  /**
+   * `setLocationActive` throws "This location has unfulfilled orders. Fulfill or move them first."
+   * whenever `sum(committed) > 0` — it is the one deactivation the server genuinely refuses, so the
+   * banner must not promise it. This is the whole reason `committedUnits` is on the summary.
+   */
+  it("says so instead when the server would refuse the deactivation outright", () => {
+    const note = deactivateNote(transit({ committedUnits: 2 }));
+    expect(note).toMatch(/unfulfilled orders/);
+    expect(note).toMatch(/fulfilled or moved/);
+    // and it never claims the deactivation will happen
+    expect(note).not.toMatch(/Deactivating hides/);
   });
 });

@@ -3,7 +3,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { db } from "@/server/db";
 import { UserError } from "@/lib/action";
 import { saveProduct } from "@/server/modules/products";
-import { saveLocation, setLocationActive } from "@/server/modules/locations";
+import { getLocation, locationTransitSummary, saveLocation, setLocationActive } from "@/server/modules/locations";
 import { setInventoryAvailable } from "@/server/modules/inventory";
 import {
   cancelTransfer,
@@ -801,6 +801,89 @@ describe("the document itself", () => {
 
     expect((await searchTransferItems(ctx.store.id, origin().id, "Picker Untracked")).length).toBe(0);
     expect(await searchTransferItems(ctx.store.id, other.location.id, "Picker Tee")).toEqual([]);
+  });
+});
+
+// ───────────── what the destination's own screen is told ─────────────
+
+/**
+ * `locationTransitSummary` is what Settings › Locations warns a merchant with before they deactivate
+ * a location that has stock on the way to it. It is a warning and never a guard: `setLocationActive`
+ * stays exactly as permissive as it was, because a transfer must always be receivable or unwindable
+ * whatever the destination's setting says (the two tests above prove that for receive and cancel).
+ */
+describe("what is on its way to a location", () => {
+  /** Its own destination, so the counts are the test's and not every earlier shipment's. */
+  async function depot(name: string) {
+    const created = await saveLocation(ctx.store.id, null, { name, countryCode: "US" });
+    return { id: created.id, name: created.name };
+  }
+
+  it("counts the units and the transfers they are on, and clears when they arrive", async () => {
+    const to = await depot("Transit Depot");
+    expect(await locationTransitSummary(ctx.store.id, to.id)).toEqual({ incomingUnits: 0, committedUnits: 0, openTransfers: 0 });
+
+    const tee = await makeVariant("Depot Tee", { available: 9 });
+    const transfer = await draft([{ variant: tee, quantity: 6 }], { destinationLocationId: to.id });
+    // a drafted transfer is not on its way anywhere yet
+    expect(await locationTransitSummary(ctx.store.id, to.id)).toEqual({ incomingUnits: 0, committedUnits: 0, openTransfers: 0 });
+
+    await shipTransfer(ctx.store.id, transfer.id, STAFF);
+    expect(await locationTransitSummary(ctx.store.id, to.id)).toEqual({ incomingUnits: 6, committedUnits: 0, openTransfers: 1 });
+
+    const lineId = (await getTransferDetail(ctx.store.id, transfer.id))!.transfer.lineItems[0].id;
+    await receiveTransferItems(ctx.store.id, transfer.id, { lines: [{ transferLineItemId: lineId, receivedQuantity: 4, rejectedQuantity: 0 }] }, STAFF);
+    // still open, and the two units nobody has unpacked are still on their way
+    expect(await locationTransitSummary(ctx.store.id, to.id)).toEqual({ incomingUnits: 2, committedUnits: 0, openTransfers: 1 });
+
+    await receiveTransferItems(ctx.store.id, transfer.id, { lines: [{ transferLineItemId: lineId, receivedQuantity: 2, rejectedQuantity: 0 }] }, STAFF);
+    expect(await locationTransitSummary(ctx.store.id, to.id)).toEqual({ incomingUnits: 0, committedUnits: 0, openTransfers: 0 });
+    expect(await level(tee.inventoryItemId, to.id)).toMatchObject({ available: 6, incoming: 0 });
+  });
+
+  it("warns and nothing more: the destination still deactivates, and the unwind still lands", async () => {
+    const to = await depot("Closing Depot");
+    const tee = await makeVariant("Closing Tee", { available: 7 });
+    const transfer = await draft([{ variant: tee, quantity: 3 }], { destinationLocationId: to.id });
+    await shipTransfer(ctx.store.id, transfer.id, STAFF);
+    expect(await locationTransitSummary(ctx.store.id, to.id)).toEqual({ incomingUnits: 3, committedUnits: 0, openTransfers: 1 });
+
+    // the merchant reads the banner and deactivates anyway — which is their right
+    await setLocationActive(ctx.store.id, to.id, false);
+    expect((await getLocation(ctx.store.id, to.id))!.isActive).toBe(false);
+    // the units are still on their way, and the screen still says so
+    expect(await locationTransitSummary(ctx.store.id, to.id)).toEqual({ incomingUnits: 3, committedUnits: 0, openTransfers: 1 });
+
+    expect(await cancelTransfer(ctx.store.id, transfer.id, { note: null }, STAFF)).toEqual({ status: "CANCELLED", returned: 3 });
+    expect(await locationTransitSummary(ctx.store.id, to.id)).toEqual({ incomingUnits: 0, committedUnits: 0, openTransfers: 0 });
+    expect(await level(tee.inventoryItemId, origin().id)).toMatchObject({ available: 7 });
+  });
+
+  /**
+   * The one deactivation `setLocationActive` genuinely refuses is the one with committed stock on
+   * it, and a destination can easily be receiving a transfer *and* holding an unfulfilled order. So
+   * the summary carries that number too: the screen reads it to say "this can't be deactivated at
+   * all" (deactivateNote in src/lib/commerce/transfers.ts) instead of promising an outcome the
+   * server is about to deny. Still only copy — the server below is untouched.
+   */
+  it("also counts what is committed here, which is the deactivation the server does refuse", async () => {
+    const to = await depot("Committed Depot");
+    // its only stock is at the depot, so the order has nowhere else to be routed from
+    const tee = await makeVariant("Committed Tee", { available: 5, locationId: to.id });
+    const inbound = await makeVariant("Inbound Tee", { available: 4 });
+    const transfer = await draft([{ variant: inbound, quantity: 2 }], { destinationLocationId: to.id });
+    await shipTransfer(ctx.store.id, transfer.id, STAFF);
+    expect(await locationTransitSummary(ctx.store.id, to.id)).toEqual({ incomingUnits: 2, committedUnits: 0, openTransfers: 1 });
+
+    await placeTestOrder([tee]);
+    // the unit did not leave the depot, it changed column: available 5 → 4, on-hand still 5
+    expect(await level(tee.inventoryItemId, to.id)).toMatchObject({ available: 4, onHand: 5 });
+    const summary = await locationTransitSummary(ctx.store.id, to.id);
+    expect(summary).toEqual({ incomingUnits: 2, committedUnits: 1, openTransfers: 1 });
+
+    // and that is exactly the number the server refuses on, which is why the copy reads it
+    await expect(setLocationActive(ctx.store.id, to.id, false)).rejects.toThrow(/unfulfilled orders/);
+    expect((await getLocation(ctx.store.id, to.id))!.isActive).toBe(true);
   });
 });
 

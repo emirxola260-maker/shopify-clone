@@ -91,6 +91,7 @@ export default suspended(async function CampaignsPage({ params, searchParams }: 
         pageSize={result.pageSize}
         tab={result.tab}
         q={q}
+        canWrite={canWrite}
       />
     </AdminPage>
   );

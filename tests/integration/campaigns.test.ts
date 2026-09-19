@@ -12,10 +12,12 @@ import {
   audienceWhere,
   campaignJobKey,
   campaignResumeBlocker,
+  CampaignFieldError,
   cancelCampaign,
   countAudience,
   createCampaign,
   deleteCampaign,
+  duplicateCampaign,
   getCampaign,
   listCampaigns,
   runCampaignBatch,
@@ -35,6 +37,8 @@ import { saveProduct } from "@/server/modules/products";
 import { listActivity } from "@/server/modules/staff/activity";
 import { campaignBlockView, campaignStore } from "@/server/modules/campaigns/render";
 import { can, parseStoredPermission } from "@/server/modules/staff/roles";
+import { CAMPAIGN_TITLE_MAX } from "@/lib/marketing/campaign";
+import { campaignDraftSchema } from "@/lib/schemas/campaign";
 import type { ProductInput, VariantInput } from "@/lib/schemas/product";
 import { createTestStore } from "../support/fixtures";
 import { sweepDevMail } from "../support/dev-mail";
@@ -238,6 +242,7 @@ describe("writing a campaign", () => {
     await expect(updateCampaign(storeId(), id, draft(), null)).rejects.toThrow(UserError);
     await expect(deleteCampaign(store(), id, null)).rejects.toThrow(UserError);
     await expect(cancelCampaign(storeId(), id, null)).rejects.toThrow(UserError);
+    await expect(duplicateCampaign(storeId(), id, null)).rejects.toThrow(UserError);
     // and the other store still has it
     expect(await getCampaign(other.store.id, id)).not.toBeNull();
   });
@@ -714,6 +719,151 @@ describe("resuming a stopped campaign", () => {
       expect(await getCampaign(mine.store.id, id)).toBeNull();
       expect(await db.campaignDelivery.count({ where: { campaignId: id } })).toBe(0);
       await db.job.deleteMany({ where: { uniqueKey: campaignJobKey(id) } });
+    } finally {
+      await mine.cleanup();
+    }
+  });
+});
+
+// ───────────── duplicating ─────────────
+
+describe("duplicating a campaign", () => {
+  it("copies what was written and nothing about the send", async () => {
+    const mine = await createTestStore("Duplicated");
+    try {
+      const context = { id: mine.store.id, currencyCode: mine.store.currencyCode, ianaTimezone: mine.store.ianaTimezone };
+      for (let i = 0; i < 3; i++) await makeCustomer({ storeId: mine.store.id, tags: ["vip"] });
+      const segment = await db.customerSegment.create({ data: { storeId: mine.store.id, name: "VIPs", query: "customer_tags CONTAINS 'vip'" }, select: { id: true } });
+      const product = await saveProduct(mine.store.id, null, productInput({ title: "Harbour Mug", handle: "harbour-mug" }), null);
+      const subject = `Monthly news ${seq++}`;
+      const { id } = await createCampaign(
+        mine.store.id,
+        draft({
+          title: "Monthly news",
+          subject,
+          preheader: "The mug has landed",
+          bodyHtml: "<p>Something new is here.</p>",
+          audience: "SEGMENT",
+          segmentId: segment.id,
+          block: "PRODUCT",
+          productId: product.id,
+        }),
+        null,
+      );
+
+      // sent to completion: everything below is about what a copy does *not* carry
+      await sendCampaignNow(context, id, null);
+      await runCampaignBatch(jobFor(mine.store.id, id));
+      const source = (await getCampaign(mine.store.id, id))!;
+      expect(source.status).toBe("SENT");
+      expect(source.sentCount).toBe(3);
+      const sourceLog = await db.campaignDelivery.count({ where: { campaignId: id } });
+      expect(sourceLog).toBe(3);
+
+      const since = Date.now() - 1;
+      const { id: copyId } = await duplicateCampaign(mine.store.id, id, null);
+      expect(copyId).not.toBe(id);
+      const copy = (await getCampaign(mine.store.id, copyId))!;
+
+      // what the merchant wrote, word for word
+      expect(copy.title).toBe("Copy of Monthly news");
+      expect(copy.subject).toBe(source.subject);
+      expect(copy.preheader).toBe(source.preheader);
+      expect(copy.bodyHtml).toBe(source.bodyHtml);
+      expect(copy.audience).toBe("SEGMENT");
+      expect(copy.segmentId).toBe(segment.id);
+      expect(copy.block).toBe("PRODUCT");
+      expect(copy.productId).toBe(product.id);
+      expect(copy.collectionId).toBeNull();
+
+      // and nothing about the send it came from
+      expect(copy.status).toBe("DRAFT");
+      expect(copy.sentCount).toBe(0);
+      expect(copy.failedCount).toBe(0);
+      expect(copy.skippedCount).toBe(0);
+      expect(copy.scheduledAt).toBeNull();
+      expect(copy.startedAt).toBeNull();
+      expect(copy.finishedAt).toBeNull();
+      expect(copy.cancelledAt).toBeNull();
+      expect(copy.sendCursor).toBeNull();
+      expect(copy.audienceSize).toBeNull();
+      // the delivery log is the record of one send, and this draft has sent nothing
+      expect(await db.campaignDelivery.count({ where: { campaignId: copyId } })).toBe(0);
+      expect(await db.job.count({ where: { uniqueKey: campaignJobKey(copyId) } })).toBe(0);
+
+      // the campaign it was copied from is exactly where it was
+      const after = (await getCampaign(mine.store.id, id))!;
+      expect(after.status).toBe("SENT");
+      expect(after.sentCount).toBe(3);
+      expect(after.finishedAt).not.toBeNull();
+      expect(await db.campaignDelivery.count({ where: { campaignId: id } })).toBe(sourceLog);
+      // and copying is not sending: nobody was mailed again
+      expect(mailSince(since).filter((m) => m.subject === subject)).toHaveLength(0);
+
+      const event = await db.event.findFirst({ where: { storeId: mine.store.id, action: "campaign_duplicated" } });
+      expect(event?.subjectType).toBe("STORE");
+      expect(event?.message).toContain("Monthly news");
+    } finally {
+      await mine.cleanup();
+    }
+  });
+
+  it("keeps the copy's name within the length the editor accepts", async () => {
+    const longest = "N".repeat(CAMPAIGN_TITLE_MAX);
+    const { id } = await createCampaign(storeId(), draft({ title: longest }), null);
+    const { id: copyId } = await duplicateCampaign(storeId(), id, null);
+    const copy = (await getCampaign(storeId(), copyId))!;
+    expect(copy.title.length).toBe(CAMPAIGN_TITLE_MAX);
+    expect(copy.title.startsWith("Copy of N")).toBe(true);
+    // and the copy is a campaign the editor would accept back, which is the point of the clamp
+    expect(campaignDraftSchema.safeParse({ ...draft(), title: copy.title }).success).toBe(true);
+  });
+
+  it("does not cut a long title through the middle of an emoji", async () => {
+    // "🎉" is two UTF-16 code units, and the clamp lands exactly between them if it counts units:
+    // the copy's name would end in a lone surrogate, which the schema's own `.max()` accepts (it
+    // counts units too) and which the driver hands Postgres as U+FFFD — a campaign named "…AAA�".
+    const title = "A".repeat(CAMPAIGN_TITLE_MAX - "Copy of ".length - 1) + "🎉";
+    const { id } = await createCampaign(storeId(), draft({ title }), null);
+    const { id: copyId } = await duplicateCampaign(storeId(), id, null);
+    const stored = (await getCampaign(storeId(), copyId))!.title;
+    expect(stored).not.toContain("�");
+    expect([...stored].every((ch) => ch.codePointAt(0)! < 0xd800 || ch.codePointAt(0)! > 0xdfff)).toBe(true);
+    expect(stored.length).toBeLessThanOrEqual(CAMPAIGN_TITLE_MAX);
+    // what it lost is the tail, and what it kept is the part that says what the row is
+    expect(stored.startsWith("Copy of A")).toBe(true);
+    expect(campaignDraftSchema.safeParse({ ...draft(), title: stored }).success).toBe(true);
+  });
+
+  it("refuses a campaign whose segment has been deleted, with the field error a new campaign gets", async () => {
+    const mine = await createTestStore("Duplicate broken segment");
+    try {
+      const segment = await db.customerSegment.create({ data: { storeId: mine.store.id, name: "VIPs", query: "customer_tags CONTAINS 'vip'" }, select: { id: true } });
+      const { id } = await createCampaign(mine.store.id, draft({ title: "Segmented", audience: "SEGMENT", segmentId: segment.id }), null);
+      // SetNull, so the row keeps SEGMENT and loses the segment: unsendable, and not worth copying
+      await db.customerSegment.delete({ where: { id: segment.id } });
+      const source = (await getCampaign(mine.store.id, id))!;
+      expect(source.audience).toBe("SEGMENT");
+      expect(source.segmentId).toBeNull();
+
+      const refusal = await duplicateCampaign(mine.store.id, id, null).catch((e: unknown) => e);
+      expect(refusal).toBeInstanceOf(CampaignFieldError);
+      const fieldError = refusal as CampaignFieldError;
+      // the field carries the create path's own words, for any caller that has that field on screen
+      const fromCreate = campaignDraftSchema.safeParse({ ...draft(), audience: "SEGMENT", segmentId: null });
+      const issue = fromCreate.success ? null : fromCreate.error.issues.find((i) => i.path[0] === "segmentId");
+      expect(issue?.message).toBeTruthy();
+      expect(fieldError.fieldErrors.segmentId).toEqual([issue!.message]);
+      // but the message — which is the whole of what the Duplicate toast shows — is not an
+      // instruction about a field on a screen that has no fields: it names what decayed
+      expect(fieldError.message).not.toBe(issue!.message);
+      expect(fieldError.message).toMatch(/segment/i);
+      expect(fieldError.message).toMatch(/deleted/i);
+      expect(fieldError.message).toMatch(/Write a new campaign instead\./);
+
+      // and nothing was written on the way to the refusal
+      expect(await db.campaign.count({ where: { storeId: mine.store.id } })).toBe(1);
+      expect(await db.event.count({ where: { storeId: mine.store.id, action: "campaign_duplicated" } })).toBe(0);
     } finally {
       await mine.cleanup();
     }

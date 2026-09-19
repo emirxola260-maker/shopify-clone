@@ -2,7 +2,7 @@ import type { Metadata } from "next";
 import { redirect } from "next/navigation";
 import { suspended } from "@/components/suspended";
 import { AccountsUnavailable } from "@/storefront/account/account-shell";
-import { accountContext, safeNext } from "@/storefront/account/gate";
+import { accountContext, loginRequiredForCheckout, safeNext } from "@/storefront/account/gate";
 import { LoginForm } from "@/storefront/account/login-form";
 import { cardClass } from "@/storefront/account/styles";
 
@@ -23,5 +23,7 @@ export default suspended(async function AccountLoginPage({ params, searchParams 
   if (!ctx.available) return <AccountsUnavailable base={ctx.sf.base} />;
   const next = safeNext(sp.next, ctx.sf.base);
   if (ctx.customer) redirect(next);
-  return <LoginForm storeName={ctx.sf.store.name} next={next} />;
+  // the buyer was sent here by the checkout page's own redirect: say so, rather than showing a form
+  // that appeared for no stated reason
+  return <LoginForm storeName={ctx.sf.store.name} next={next} requiredForCheckout={loginRequiredForCheckout(ctx.accounts, next, ctx.sf.base)} />;
 }, <LoginSkeleton />);

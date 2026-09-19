@@ -93,7 +93,7 @@ function toView(ctx: CheckoutContext, pricing: PricingResult, paymentMethods: Ch
     email: ctx.cart.email,
     acceptsMarketing: ctx.cart.acceptsMarketing,
     customer: ctx.cart.customer ? { email: ctx.cart.customer.email, name: [ctx.cart.customer.firstName, ctx.cart.customer.lastName].filter(Boolean).join(" ") || null } : null,
-    accountsEnabled: ctx.store.customerAccounts !== "DISABLED",
+    accounts: ctx.store.customerAccounts,
     shippingAddress: ctx.cart.shippingAddress,
     requiresShipping: pricing.totals.requiresShipping,
     deliveryMode: ctx.cart.selectedDeliveryMethodType === "PICK_UP" ? "PICKUP" : "SHIP",

@@ -141,6 +141,38 @@ export function transferReceivedLabel(totals: TransferTotals): string {
 }
 
 // ---------------------------------------------------------------------------
+// What a location's own screen says about stock heading for it
+// ---------------------------------------------------------------------------
+
+/** What `locationTransitSummary` (src/server/modules/locations) tells Settings › Locations. */
+export type LocationTransit = { incomingUnits: number; committedUnits: number; openTransfers: number };
+
+/** "6 units are on their way here on 1 open transfer." */
+export function transitFact(t: LocationTransit): string {
+  const on = t.openTransfers > 0 ? ` on ${plural(t.openTransfers, "open transfer")}` : "";
+  return `${plural(t.incomingUnits, "unit")} ${t.incomingUnits === 1 ? "is on its" : "are on their"} way here${on}.`;
+}
+
+/**
+ * What deactivating this location does — and, when it would not be allowed at all, that it would not.
+ *
+ * Normally deactivating a destination mid-flight is allowed and is the merchant's call: the stock
+ * still arrives and the transfer can still be received or cancelled, so the note says what changes
+ * rather than arguing. But `setLocationActive` refuses outright while any unit at the location is
+ * committed to an unfulfilled order, and a second location that is both receiving a transfer and
+ * holding an order is an ordinary Tuesday — a banner promising an outcome the server is about to
+ * deny is worse than one that says so first.
+ *
+ * Copy only. Nothing here gates the button, and `setLocationActive` is unchanged: this is the
+ * sentence beside a control, not a second copy of the rule.
+ */
+export function deactivateNote(t: LocationTransit): string {
+  return t.committedUnits > 0
+    ? "This location also has stock committed to unfulfilled orders, which have to be fulfilled or moved before it can be deactivated at all."
+    : "Deactivating hides this location from fulfillment and from new transfers; the stock still arrives, and those transfers can still be received or cancelled.";
+}
+
+// ---------------------------------------------------------------------------
 // Status machine
 // ---------------------------------------------------------------------------
 

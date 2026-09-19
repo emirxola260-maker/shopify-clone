@@ -5,7 +5,7 @@ import { UserError } from "@/lib/action";
 import { sanitizeRichText } from "@/server/sanitize";
 import { kickJobs } from "@/server/jobs/kick";
 import { claimAndEnqueue } from "@/server/jobs/scan";
-import { campaignDraftSchema, type CampaignDraft } from "@/lib/schemas/campaign";
+import { campaignDraftSchema, copyOfTitle, type CampaignDraft } from "@/lib/schemas/campaign";
 import { canCancelCampaign, canDeleteCampaign, canEditCampaign, canResumeCampaign, canScheduleCampaign, canSendCampaign, canUnscheduleCampaign, scheduleProblem } from "@/lib/marketing/campaign";
 import type { CustomerStoreContext } from "@/server/modules/customers";
 import { audienceWhere, countAudience } from "./audience";
@@ -170,6 +170,72 @@ export async function createCampaign(storeId: string, raw: unknown, userId: stri
     const campaign = await tx.campaign.create({ data: { storeId, ...data, createdByUserId: userId }, select: { id: true, title: true } });
     await logCampaign(tx, storeId, "campaign_created", `Created the campaign “${campaign.title}”`, { userId, arguments: { campaignId: campaign.id } });
     return { id: campaign.id };
+  });
+}
+
+/**
+ * What a duplicate refuses with when the campaign it copies has decayed, per field.
+ *
+ * Written for a merchant with no form in front of them — Duplicate is pressed from a list row or a
+ * finished report — where the schema's own issue ("Choose the segment this campaign goes to") is an
+ * instruction about a field that is not on the screen. Deliberately does not offer "fix it and try
+ * again" either: a campaign that has started sending is not editable (`canEditCampaign`), so for the
+ * row this is usually pressed on, the only way forward really is a new campaign.
+ */
+const DECAYED: Record<string, string> = {
+  segmentId: "The segment this campaign went to has been deleted, so there is nobody to copy it to. Write a new campaign instead.",
+  productId: "The product this campaign features has been deleted, so there is nothing left to copy. Write a new campaign instead.",
+  collectionId: "The collection this campaign features has been deleted, so there is nothing left to copy. Write a new campaign instead.",
+};
+
+/**
+ * Write a campaign again from scratch, without writing it again.
+ *
+ * The one piece of "reuse a campaign" this version has: a merchant who sends the same shaped
+ * newsletter every month should not retype it. What is copied is what they wrote — the title (as
+ * `Copy of …`), the subject, the preheader, the body, who it goes to and what it features. What is
+ * not copied is everything the *send* produced: the status is DRAFT, `scheduledAt`, `startedAt`,
+ * `finishedAt`, `cancelledAt`, `sendCursor` and `audienceSize` are simply not carried, the three
+ * counts start at zero, and the delivery log stays with the campaign that earned it. The copy has
+ * mailed nobody, so it must say so — and the source's log is the only record of who received it.
+ *
+ * It goes through the create path's own `campaignDraftSchema` and `assertReferencesBelong` rather
+ * than copying the columns straight across, because a stored campaign can decay: a deleted segment
+ * or an unpublished featured product is nulled by the database (SetNull) while `audience`/`block`
+ * still name it, and copying that row verbatim would hand the merchant a draft nothing can send.
+ * A `ZodError` is turned into a field error rather than escaping as a fault, because unlike
+ * createCampaign the input here is a row, not a form the action parsed. The *words* of that refusal
+ * are `DECAYED` above and not the schema's: `fieldErrors` keeps the schema's wording for any caller
+ * that does have a form, while `message` — which is what the toast on both surfaces shows — says
+ * what decayed and what to do instead.
+ */
+export async function duplicateCampaign(storeId: string, campaignId: string, userId: string | null): Promise<{ id: string }> {
+  const source = await requireCampaign(storeId, campaignId);
+  const parsed = campaignDraftSchema.safeParse({
+    title: copyOfTitle(source.title),
+    subject: source.subject,
+    preheader: source.preheader,
+    bodyHtml: source.bodyHtml,
+    audience: source.audience,
+    segmentId: source.segmentId,
+    block: source.block,
+    productId: source.productId,
+    collectionId: source.collectionId,
+  });
+  if (!parsed.success) {
+    const fieldErrors: Record<string, string[]> = {};
+    for (const issue of parsed.error.issues) (fieldErrors[issue.path.join(".") || "_"] ??= []).push(issue.message);
+    // the first decayed reference is what the merchant is told about; anything else this row could
+    // fail on was already unwritable through the editor, so it gets the general answer
+    const decayed = Object.keys(fieldErrors).find((field) => field in DECAYED);
+    throw new CampaignFieldError(fieldErrors, decayed ? DECAYED[decayed] : "This campaign can no longer be copied as it stands. Write a new campaign instead.");
+  }
+  const data = draftData(parsed.data);
+  await assertReferencesBelong(storeId, data);
+  return db.$transaction(async (tx) => {
+    const copy = await tx.campaign.create({ data: { storeId, ...data, createdByUserId: userId }, select: { id: true, title: true } });
+    await logCampaign(tx, storeId, "campaign_duplicated", `Duplicated “${source.title}” as “${copy.title}”`, { userId, arguments: { campaignId: copy.id, copiedFrom: campaignId } });
+    return { id: copy.id };
   });
 }
 

@@ -101,10 +101,20 @@ export const STAFF_SETTINGS_HREF = "/settings/users";
 
 export type SettingsSection = { label: string; href: string; resource: NavResource };
 
+/**
+ * Settings sub-navigation, relative to /store/{handle}/settings.
+ *
+ * Every href here — and in `adminNav`, `salesChannels`, `settingsNav` and `STAFF_SETTINGS_HREF`
+ * above — has to reach a page that exists: a row for an unbuilt screen is a promise the admin cannot
+ * keep, and with the placeholder routes gone a typed URL gets the real 404.
+ * tests/unit/admin-nav.test.ts resolves every one of those five against
+ * src/app/(platform)/store/[handle]/ so a row can never again be added ahead of its page. The two
+ * loose hrefs are in that scan for a reason: they are what the sidebar renders outside the arrays
+ * (settings-nav.tsx swaps one for the other for a staff-only member), and they resolve today only
+ * because `settingsSections` independently lists "" and "/users".
+ */
 export const settingsSections: SettingsSection[] = [
   { label: "General", href: "", resource: "settings" },
-  { label: "Plan", href: "/plan", resource: "settings" },
-  { label: "Billing", href: "/billing", resource: "settings" },
   { label: "Users and permissions", href: "/users", resource: "staff" },
   { label: "Roles", href: "/roles", resource: "staff" },
   { label: "Payments", href: "/payments", resource: "settings" },
@@ -119,7 +129,6 @@ export const settingsSections: SettingsSection[] = [
   { label: "Webhooks", href: "/webhooks", resource: "settings" },
   { label: "Apps and API", href: "/apps", resource: "settings" },
   { label: "Custom data", href: "/custom-data", resource: "settings" },
-  { label: "Languages", href: "/languages", resource: "settings" },
   { label: "Policies", href: "/policies", resource: "settings" },
   { label: "Store activity log", href: "/activity", resource: "settings" },
   // beside the activity log, because the two answer neighbouring questions: what happened, and what

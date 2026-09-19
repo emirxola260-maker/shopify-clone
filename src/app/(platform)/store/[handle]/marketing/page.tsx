@@ -65,8 +65,12 @@ export default suspended(async function MarketingPage({ params }: PageProps<"/st
 
         <Card title="Not here yet">
           <p className="text-[13px] text-[var(--p-text-subdued)]">
-            This version sends campaigns and nothing else: there is no open or click tracking, no automations or welcome series, no A/B tests and no saved templates. What a campaign did is its delivery
-            log, and who may be mailed is <Link href={`/store/${handle}/customers`} className="text-[var(--p-link)] hover:underline">Customers</Link>.
+            This version sends campaigns and nothing else: there is no open or click tracking, no automations or welcome series, and no A/B tests. There are no saved templates either — to write the same
+            newsletter again, duplicate a campaign you have already sent and edit the copy. What a campaign did is its delivery log, and who may be mailed is{" "}
+            <Link href={`/store/${handle}/customers`} className="text-[var(--p-link)] hover:underline">
+              Customers
+            </Link>
+            .
           </p>
         </Card>
       </div>

@@ -112,6 +112,13 @@ export function dispute(params: {
   status?: string;
   /** Unix seconds, or null for a dispute with no response window. */
   dueBy?: number | null;
+  /**
+   * When the bank opened it, in unix seconds — Stripe's own `created` (a required `number` on
+   * `Stripe.Dispute`, `node_modules/stripe/esm/resources/Disputes.d.ts:54`). Defaults to now; a
+   * test that wants the gap between the bank's date and ours puts it in the past. `null` leaves
+   * the key off the payload altogether, which is how a delivery that carries no date looks.
+   */
+  created?: number | null;
   id?: string;
 }) {
   return {
@@ -126,7 +133,7 @@ export function dispute(params: {
     evidence_details: { due_by: params.dueBy === undefined ? Math.floor(Date.now() / 1000) + 10 * 86_400 : params.dueBy, has_evidence: false, past_due: false, submission_count: 0 },
     is_charge_refundable: true,
     livemode: false,
-    created: Math.floor(Date.now() / 1000),
+    ...(params.created === null ? {} : { created: params.created ?? Math.floor(Date.now() / 1000) }),
     metadata: {},
   };
 }

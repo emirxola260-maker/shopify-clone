@@ -10,6 +10,7 @@ import {
   cancelCampaign,
   createCampaign,
   deleteCampaign,
+  duplicateCampaign,
   getCampaign,
   logCampaignTest,
   renderCampaignPreview,
@@ -105,6 +106,21 @@ export async function deleteCampaignAction(handle: string, campaignId: unknown):
     // the store, not its id: deleting is refused only while the campaign could still be resumed, and
     // whether it could depends on the audience and the featured block, which assertSendable reads
     return deleteCampaign(store, id.data, session.user.id);
+  });
+}
+
+/**
+ * Copy a campaign into a new draft and hand back its id, so the caller can open the editor on it.
+ *
+ * A write like any other here — it creates a campaign — so it spends `marketing:write` and not the
+ * read the screen it is offered on is gated with.
+ */
+export async function duplicateCampaignAction(handle: string, campaignId: unknown): Promise<ActionResult<{ id: string }>> {
+  const id = campaignIdSchema.safeParse(campaignId);
+  if (!id.success) return fail("This campaign no longer exists. It may have been deleted.");
+  return campaignAction(async () => {
+    const { store, session } = await writer(handle);
+    return duplicateCampaign(store.id, id.data, session.user.id);
   });
 }
 

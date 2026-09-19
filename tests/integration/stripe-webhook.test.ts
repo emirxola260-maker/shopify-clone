@@ -25,6 +25,8 @@ import { STRIPE_EVENT_MAX_ATTEMPTS, STRIPE_EVENT_REPROCESS_DAYS, runStripeEventM
 import { getOrderDetail } from "@/server/modules/orders/queries";
 import { POST } from "@/app/api/stripe/webhook/route";
 import { buildOrderView, loadOrderExtras } from "@/app/(platform)/store/[handle]/orders/[id]/_components/order-view";
+import { DISPUTE_DATE_PREFIX } from "@/app/(platform)/store/[handle]/orders/[id]/_components/types";
+import { longDateLabel } from "@/app/(platform)/store/[handle]/orders/_lib/format";
 import type { ProductInput } from "@/lib/schemas/product";
 import { createTestStore } from "../support/fixtures";
 import * as fake from "../support/fake-stripe";
@@ -359,6 +361,52 @@ describe("charge.dispute.*", () => {
     expect(recorded!.error).toMatch(/already closed/);
     expect(await db.dispute.findUniqueOrThrow({ where: { stripeDisputeId: dp.id } })).toMatchObject({ status: "won" });
     expect((await timelineFor(order.id)).map((e) => e.action)).toEqual(["dispute_opened", "dispute_closed"]);
+  });
+
+  it("records when the bank opened the dispute, and a later event that omits it cannot blank it", async () => {
+    // A redelivery, or a replay armed by runStripeEventMaintenance up to 30 days later, writes the
+    // row long after the bank acted — so `Dispute.createdAt` is our date, not theirs.
+    const { order, paymentIntentId, amount } = await disputedOrder();
+    const openedAt = Math.floor(Date.now() / 1000) - 10 * 86_400;
+    const before = Date.now();
+    const dp = fake.dispute({ paymentIntentId, amount, created: openedAt });
+    expect((await deliver(event("charge.dispute.created", dp))).status).toBe(200);
+
+    const written = await db.dispute.findUniqueOrThrow({ where: { stripeDisputeId: dp.id } });
+    expect(written.stripeCreatedAt?.getTime()).toBe(openedAt * 1000);
+    // and our own record of when we heard about it is untouched: ten days after the bank's date
+    expect(written.createdAt.getTime()).toBeGreaterThanOrEqual(before);
+
+    // the same never-erase rule stripeChargeId and stripePaymentIntentId follow
+    const undated = fake.dispute({ paymentIntentId, amount, id: dp.id, status: "under_review", created: null });
+    expect(undated).not.toHaveProperty("created");
+    expect((await deliver(event("charge.dispute.updated", undated))).status).toBe(200);
+    const after = await db.dispute.findUniqueOrThrow({ where: { stripeDisputeId: dp.id } });
+    expect(after.status).toBe("under_review");
+    expect(after.stripeCreatedAt?.getTime()).toBe(openedAt * 1000);
+
+    // and the card names the bank's date rather than ours (the page's own formatter, store zone UTC)
+    const view = await orderView(order.id);
+    expect(view.payment.openDispute).toMatchObject({ dateKind: "OPENED" });
+    expect(view.payment.openDispute!.dateLabel).toBe(longDateLabel(new Date(openedAt * 1000), "UTC"));
+    expect(view.payment.openDispute!.dateLabel).not.toBe(longDateLabel(after.createdAt, "UTC"));
+    // in the word the card actually prints, which is the whole point of distinguishing the two
+    expect(DISPUTE_DATE_PREFIX[view.payment.openDispute!.dateKind]).toBe("Opened");
+  });
+
+  it("keeps saying Recorded for a dispute whose Stripe date we never got", async () => {
+    // Nothing is backfilled: a row written before this column existed, and any payload that somehow
+    // carries no `created`, keep a null and the card keeps making the weaker, true claim.
+    const { order, paymentIntentId, amount } = await disputedOrder();
+    const payload = fake.dispute({ paymentIntentId, amount, created: null });
+    expect((await deliver(event("charge.dispute.created", payload))).status).toBe(200);
+
+    const written = await db.dispute.findUniqueOrThrow({ where: { stripeDisputeId: payload.id } });
+    expect(written.stripeCreatedAt).toBeNull();
+    const view = await orderView(order.id);
+    expect(view.payment.openDispute).toMatchObject({ dateKind: "RECORDED" });
+    expect(view.payment.openDispute!.dateLabel).toBe(longDateLabel(written.createdAt, "UTC"));
+    expect(DISPUTE_DATE_PREFIX[view.payment.openDispute!.dateKind]).toBe("Recorded");
   });
 });
 

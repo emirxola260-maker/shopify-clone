@@ -94,6 +94,8 @@ test("required accounts: checkout sends a guest to the code login and back, with
   await expect(shopper.getByRole("dialog", { name: "Your cart" })).toBeVisible();
   await shopper.goto(`${STOREFRONT}/checkout`);
   await shopper.waitForURL(`${STOREFRONT}/account/login?next=%2Fcheckout`);
+  // the login page says why it is asking: the shopper did not choose to be here
+  await expect(shopper.getByText(/asks you to log in before checking out/)).toBeVisible();
 
   const since = Date.now() - 1000;
   await shopper.getByLabel("Email").fill(EMAIL);
@@ -109,8 +111,15 @@ test("required accounts: checkout sends a guest to the code login and back, with
   await expect(contact.getByText(EMAIL)).toBeVisible();
   await expect(contact.getByRole("textbox", { name: "Email" })).toHaveCount(0);
 
-  // logging out while accounts are required sends the shopper back to the login
-  await contact.getByRole("button", { name: "Log out" }).click();
+  // logging out while accounts are required clears the checkout, so it is asked for first
+  await contact.getByRole("button", { name: "Log out", exact: true }).click();
+  await expect(contact.getByText(/Logging out clears this checkout/)).toBeVisible();
+  await contact.getByRole("button", { name: "Stay logged in" }).click();
+  await expect(contact.getByText(EMAIL)).toBeVisible();
+
+  // and once confirmed, it does what it warned about: back to the login
+  await contact.getByRole("button", { name: "Log out", exact: true }).click();
+  await contact.getByRole("button", { name: "Log out anyway" }).click();
   await shopper.waitForURL(/\/account\/login\?next=%2Fcheckout$/);
   await shopper.context().close();
 });

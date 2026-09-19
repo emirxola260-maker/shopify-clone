@@ -159,6 +159,22 @@ test("transfers: ship 4 of 10, see them incoming and unsellable, then receive 3 
   await expect(destinationRow).toContainText("4", { timeout: 60_000 });
   await expect(destinationRow.getByLabel(`Available for ${PRODUCT}`, { exact: false })).toHaveValue("0");
 
+  // ── the destination's own settings screen warns before it would be deactivated ──
+  // the only place the banner and its confirm can be seen: `incoming` is 0 everywhere else in the
+  // suite, so without this step a flipped condition in location-form.tsx changes no test result
+  await page.goto(`/store/${STORE.handle}/settings/locations/${destinationId}`);
+  await expect(page.getByRole("heading", { name: DESTINATION, level: 1 })).toBeVisible({ timeout: 60_000 });
+  await expect(page.getByText("4 units are on their way here on 1 open transfer.")).toBeVisible();
+  // it says what deactivating would do, and does not pretend the transfer is stuck
+  await expect(page.getByText(/the stock still arrives, and those transfers can still be received or cancelled/)).toBeVisible();
+  await page.getByRole("button", { name: "Deactivate location" }).click();
+  const deactivate = page.getByRole("alertdialog");
+  await expect(deactivate).toContainText("4 units are on their way here on 1 open transfer.");
+  await deactivate.getByRole("button", { name: "Keep it active" }).click();
+  // a warning and not a guard, and not a deactivation either: nothing was asked of the server
+  await expect(deactivate).toBeHidden();
+  expect(sql(`select "isActive" from "Location" where id = '${destinationId}'`)).toBe("t");
+
   // ── and the storefront will sell exactly 6: units in transit are at neither location ──
   await page.goto(`${storefrontUrl(STORE.handle)}/products/${productHandle}`);
   await expect(page.getByRole("heading", { name: PRODUCT })).toBeVisible({ timeout: 60_000 });

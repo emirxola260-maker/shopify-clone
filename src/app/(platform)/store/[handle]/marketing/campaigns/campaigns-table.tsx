@@ -4,6 +4,7 @@ import { Card } from "@/components/admin/page";
 import { cn } from "@/lib/utils";
 import type { CampaignStatus } from "@/lib/marketing/campaign";
 import { CampaignStatusBadge } from "./_lib/status-badge";
+import { DuplicateCampaignButton } from "./duplicate-campaign-button";
 
 type Row = {
   id: string;
@@ -24,7 +25,15 @@ const TABS = [
   { key: "cancelled", label: "Cancelled", status: "CANCELLED" },
 ] as const;
 
-/** The campaign list. Server-rendered: tabs, search and paging are links and a GET form, no JS. */
+/**
+ * The campaign list. Server-rendered: tabs, search and paging are links and a GET form, no JS.
+ *
+ * `canWrite` arrives as a prop rather than being resolved here: the page has already asked
+ * `campaignPermissions` for its Create button, and asking again would re-run `requireStore` — its
+ * `cache()` memo is keyed on argument identity, and each call builds a fresh `{ marketing: [...] }`,
+ * so a second ask is a second `organization.findUnique` plus a second `auth.api.hasPermission` on
+ * every render of this list. One caller, one line.
+ */
 export function CampaignsTable({
   handle,
   rows,
@@ -34,6 +43,7 @@ export function CampaignsTable({
   pageSize,
   tab,
   q,
+  canWrite,
 }: {
   handle: string;
   rows: Row[];
@@ -43,6 +53,8 @@ export function CampaignsTable({
   pageSize: number;
   tab: string;
   q: string;
+  /** Whether to draw the row actions; the actions behind them re-check `marketing:write` themselves. */
+  canWrite: boolean;
 }) {
   const base = `/store/${handle}/marketing/campaigns`;
   const href = (changes: Record<string, string | number | null>) => {
@@ -97,6 +109,11 @@ export function CampaignsTable({
                 <th className="px-4 py-2 font-medium">Recipients</th>
                 <th className="px-4 py-2 font-medium">Status</th>
                 <th className="px-4 py-2 font-medium">When</th>
+                {canWrite && (
+                  <th className="px-4 py-2 font-medium">
+                    <span className="sr-only">Actions</span>
+                  </th>
+                )}
               </tr>
             </thead>
             <tbody>
@@ -114,6 +131,12 @@ export function CampaignsTable({
                     <CampaignStatusBadge status={c.status} />
                   </td>
                   <td className="px-4 py-2.5 text-[var(--p-text-subdued)]">{c.whenLabel}</td>
+                  {canWrite && (
+                    <td className="px-4 py-2.5 text-right">
+                      {/* the same offer at any status: a copy is a new draft, and says nothing about this row's send */}
+                      <DuplicateCampaignButton handle={handle} campaignId={c.id} campaignTitle={c.title} variant="ghost" size="sm" />
+                    </td>
+                  )}
                 </tr>
               ))}
             </tbody>

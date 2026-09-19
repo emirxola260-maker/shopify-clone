@@ -497,7 +497,7 @@ describe("logged-in customers", () => {
     await applyDiscountCode(storeId(), cartId, code);
     let view = (await getCheckoutView(storeId(), cartId))!;
     expect(view.customer).toBeNull();
-    expect(view.accountsEnabled).toBe(true);
+    expect(view.accounts).toBe("OPTIONAL");
     expect(view.discountCodes).toEqual([{ code, applicable: false, reason: "Log in to use this discount code" }]);
 
     await syncCheckoutCustomer(storeId(), cartId, { id: customer.id, email: customer.email });
@@ -564,6 +564,18 @@ describe("customer accounts required", () => {
     const { orderToken } = await completeWithManualPayment(storeId(), cartId, codId);
     const order = await db.order.findUniqueOrThrow({ where: { statusPageToken: orderToken } });
     expect(order.customerId).toBe(customer.id);
+  });
+
+  it("tells the page which setting it is, so the checkout can warn before a logout it cannot undo", async () => {
+    const v = await makeVariant("Members Only Candle", { price: 1200 });
+    const cartId = await readyCart([{ variantId: v.id, quantity: 1 }], "reader@example.com");
+
+    await setAccounts("REQUIRED");
+    expect((await getCheckoutView(storeId(), cartId))!.accounts).toBe("REQUIRED");
+    // the afterEach's setting, read through the same field: the view carries the setting whole, not
+    // "accounts are on"
+    await setAccounts("OPTIONAL");
+    expect((await getCheckoutView(storeId(), cartId))!.accounts).toBe("OPTIONAL");
   });
 
   it("leaves optional and disabled stores alone", async () => {

@@ -11,7 +11,7 @@ import { Badge, FinancialStatusBadge } from "../../_lib/status-badges";
 import { useOrderAction } from "../../_lib/use-order-action";
 import { capturePaymentAction, markAsPaidAction } from "../actions";
 import { markAsPaidRequest } from "./mark-as-paid";
-import type { PaymentView, SummaryRow } from "./types";
+import { DISPUTE_DATE_PREFIX, type PaymentView, type SummaryRow } from "./types";
 
 type Confirm = "paid" | "capture";
 
@@ -212,7 +212,8 @@ function DisputeNotice({ dispute }: { dispute: NonNullable<PaymentView["openDisp
     <div className="mb-3 rounded-lg border border-[var(--p-critical)] bg-[var(--p-critical-bg)] p-3 text-[13px]" role="status">
       <p className="font-semibold">{headline}</p>
       <p className="mt-1">
-        {dispute.reasonLabel}. Recorded {dispute.recordedLabel}.
+        {/* "Opened" is the bank's own date; "Recorded" is ours, and only ever shown when Stripe's did not reach us */}
+        {dispute.reasonLabel}. {DISPUTE_DATE_PREFIX[dispute.dateKind]} {dispute.dateLabel}.
       </p>
       {inquiry && <p className="mt-1">Nothing has been taken back yet: an inquiry can be closed without ever becoming a chargeback.</p>}
       <p className="mt-1 text-[var(--p-text-subdued)]">

@@ -9,6 +9,7 @@ import { Button } from "@/components/ui/button";
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
 import { DELIVERY_STATUS_LABELS, type CampaignDeliveryStatus, type CampaignStatus } from "@/lib/marketing/campaign";
 import { CampaignStatusBadge } from "../_lib/status-badge";
+import { DuplicateCampaignButton } from "../duplicate-campaign-button";
 import { cancelCampaignAction, deleteCampaignAction, resumeCampaignAction } from "../actions";
 
 export type DeliveryView = { id: string; recipient: string; status: CampaignDeliveryStatus; test: boolean; error: string | null; whenLabel: string };
@@ -110,20 +111,30 @@ export function CampaignReport({
         subtitle={subject}
         backHref={`/store/${handle}/marketing/campaigns`}
         actions={
-          canWrite && (status === "SENDING" || status === "SCHEDULED") ? (
-            <Button type="button" variant="outline" disabled={busy} onClick={() => setConfirm(true)}>
-              Cancel sending
-            </Button>
-          ) : canWrite && canResume ? (
-            <Button type="button" disabled={busy} onClick={() => setConfirmResume(true)}>
-              Resume sending
-            </Button>
-          ) : canWrite && canDelete ? (
-            // nothing left to resume, and a cancelled campaign is not editable either: deleting is
-            // the only thing left to do with the row
-            <Button type="button" variant="outline" disabled={busy} onClick={() => setConfirmDelete(true)}>
-              Delete campaign
-            </Button>
+          canWrite ? (
+            <>
+              {/*
+                Offered whatever the campaign's state, unlike the three below: Duplicate says nothing
+                about this send — it copies the words and the audience into a new draft — and a
+                finished campaign is the one a merchant most wants to write again.
+              */}
+              <DuplicateCampaignButton handle={handle} campaignId={campaignId} campaignTitle={title} disabled={busy} />
+              {status === "SENDING" || status === "SCHEDULED" ? (
+                <Button type="button" variant="outline" disabled={busy} onClick={() => setConfirm(true)}>
+                  Cancel sending
+                </Button>
+              ) : canResume ? (
+                <Button type="button" disabled={busy} onClick={() => setConfirmResume(true)}>
+                  Resume sending
+                </Button>
+              ) : canDelete ? (
+                // nothing left to resume, and a cancelled campaign is not editable either: deleting is
+                // the only thing left to do with the row
+                <Button type="button" variant="outline" disabled={busy} onClick={() => setConfirmDelete(true)}>
+                  Delete campaign
+                </Button>
+              ) : null}
+            </>
           ) : undefined
         }
       >
