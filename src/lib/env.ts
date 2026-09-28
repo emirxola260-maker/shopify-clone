@@ -69,6 +69,15 @@ export function checkEnv(env: Env = process.env): EnvReport {
     }
   }
 
+  // Sign in with Google is optional, so neither half is ever required; one half alone is the mistake
+  // worth naming, because it leaves the feature silently off (src/lib/google-sign-in.ts)
+  const googleHalves = ["GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET"] as const;
+  const googleSet = googleHalves.filter((name) => isSet(env, name));
+  if (googleSet.length === 1) {
+    const missing = googleHalves.find((name) => !googleSet.includes(name));
+    warnings.push(`${googleSet[0]} is set but ${missing} is not set: Sign in with Google stays off until both are, and /login shows no Google button.`);
+  }
+
   if (storageDriver(env) === "s3") {
     for (const name of ["S3_BUCKET", "S3_PUBLIC_URL"] as const) {
       if (!isSet(env, name)) {

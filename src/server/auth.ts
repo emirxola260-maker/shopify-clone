@@ -9,19 +9,22 @@ import { authRateLimitEnabled, authRateLimitStorage } from "@/server/api/rate-li
 import { ac, roles } from "@/server/permissions";
 import { classifyHost, ROOT_DOMAIN, storefrontUrl } from "@/lib/hosts";
 import { PLATFORM_NAME } from "@/lib/brand";
+import { GOOGLE_REFUSALS, googleCredentials } from "@/lib/google-sign-in";
+import { safeNextPath } from "@/lib/safe-next";
 import { rolesLabel } from "@/server/modules/staff/roles";
 
 const OTP_MINUTES = 5;
 
 type AuthCtx = { headers?: Headers; request?: Request } | undefined;
 
+const hostOf = (ctx: AuthCtx) => ctx?.headers?.get("host") ?? ctx?.request?.headers.get("host") ?? null;
+
 /**
  * The store a storefront request belongs to (customer login runs on the store's own host, so
  * its session cookie never reaches another store or the admin). Null on the platform host.
  */
 async function storeForRequest(ctx: AuthCtx) {
-  const host = ctx?.headers?.get("host") ?? ctx?.request?.headers.get("host") ?? null;
-  const kind = classifyHost(host);
+  const kind = classifyHost(hostOf(ctx));
   if (kind.kind === "store-subdomain") {
     const org = await db.organization.findUnique({ where: { slug: kind.handle }, select: { slug: true, store: { select: { id: true, name: true } } } });
     return org?.store ? { ...org.store, url: storefrontUrl(org.slug) } : null;
@@ -35,6 +38,18 @@ async function storeForRequest(ctx: AuthCtx) {
 
 /** Email one-time codes are the storefront customer login; the platform (staff) host doesn't take them. */
 const OTP_PATHS = ["/email-otp/", "/sign-in/email-otp", "/forget-password/email-otp"];
+
+/**
+ * The mirror image: Sign in with Google is the platform's (merchants and staff), so its endpoints
+ * answer only on the platform host. A shopper keeps the login code, and a store's host or custom
+ * domain never starts, finishes or links a Google sign-in. The last three read or refresh a linked
+ * provider's tokens. While Google is configured, those three and /link-social are switched off on
+ * every host (`disabledPaths` below), so this rule is what still answers for them when it is not.
+ */
+const SOCIAL_PATHS = ["/sign-in/social", "/callback/", "/link-social", "/get-access-token", "/refresh-token", "/account-info"];
+
+/** Where a social sign-in may send the person afterwards; each must be a path on this site. */
+const SOCIAL_REDIRECT_FIELDS = ["callbackURL", "errorCallbackURL", "newUserCallbackURL"] as const;
 
 const isProd = process.env.NODE_ENV === "production";
 
@@ -91,6 +106,58 @@ async function pendingInvitationFor(email: string) {
   return rows.length > 0;
 }
 
+type Refusal = { error: string; errorDescription: string };
+
+/**
+ * Who may come in through Google (or any OAuth provider added later). Better Auth's
+ * `user.validateUserInfo` is the seam, because it is the one place that sees the address Google
+ * vouched for *and* fires before anything is written, on all three of the ways a callback can end
+ * (node_modules/better-auth/dist/oauth2/link-account.mjs):
+ *
+ * - `create-user` — nobody has the address yet. It fires inside `internalAdapter.createUser`,
+ *   before the insert, so a refusal leaves no user, no account and no session. This is where
+ *   invite-only has to bite: a path check in `hooks.before` runs before the callback has talked to
+ *   Google and cannot know the address, and the provider's own `disableSignUp` is read once at boot
+ *   and cannot let an invited person in.
+ * - `link-account` — the address belongs to an existing user and Google is about to be linked to
+ *   it. Better Auth has already refused by then unless Google verified the address *and* the local
+ *   row's own address is verified (its defaults, kept); it fires before the account row is written.
+ * - `sign-in` — Google is already linked. It fires before the tokens are refreshed and the session
+ *   is created, so a person whose standing changed since the link (an invitation withdrawn) is
+ *   stopped here rather than trusted for having once been let in.
+ *
+ * The user-creation database hook would not do for the last two: the user already exists, so it
+ * never fires. A refusal comes back to the sign-in's errorCallbackURL (/login) as `?error=<code>`.
+ */
+async function socialSignInRefusal(action: "create-user" | "link-account" | "sign-in", user: { id?: string; email?: string; emailVerified?: boolean }): Promise<Refusal | undefined> {
+  if (action === "create-user") {
+    // An address Google has not verified proves nothing about who owns it. Left alone, Better Auth
+    // would create the account unverified and mail it a verification link, and the row alone would
+    // then keep the real owner from signing up with that address.
+    if (user.emailVerified !== true) return { error: GOOGLE_REFUSALS.providerEmailUnverified, errorDescription: "Google has not verified this email address." };
+    // the same rule as /sign-up/email below: open, or a pending invitation for this very address
+    if (signupMode() === "open") return;
+    if (typeof user.email === "string" && user.email.trim() && (await pendingInvitationFor(user.email))) return;
+    return { error: GOOGLE_REFUSALS.inviteOnly, errorDescription: "Sign-ups are invite only. Ask the platform owner for an invitation." };
+  }
+
+  // The person already has a row. The user table holds shoppers too (`kind: "customer"`, made by a
+  // store's login code); they have no password and login codes are refused on this host, so a
+  // platform session was never theirs to have, and linking by email would hand them one without
+  // anybody deciding it. So a customer comes in only as staff — a member of a store (accepting spends
+  // the invitation, so membership has to count too), or holding a pending invitation. That holds in
+  // open mode as well: open means a stranger may create a new account, not that a shopper's existing
+  // one quietly becomes an admin login. (A shopper can still set a password through /forgot-password
+  // here; docs/PLAN.md Appendix X lists that as a gap of its own.)
+  const row = user.id ? await db.user.findUnique({ where: { id: String(user.id) }, select: { kind: true, email: true, _count: { select: { members: true } } } }) : null;
+  if (!row) return { error: "account_unavailable", errorDescription: "This account could not be found." };
+  if (row.kind !== "customer" || row._count.members > 0) return;
+  if (await pendingInvitationFor(row.email)) return;
+  return { error: GOOGLE_REFUSALS.customerAccount, errorDescription: "Customer accounts cannot sign in to the admin." };
+}
+
+const google = googleCredentials(process.env);
+
 export const auth = betterAuth({
   baseURL: process.env.BETTER_AUTH_URL,
   secret: process.env.BETTER_AUTH_SECRET,
@@ -108,6 +175,12 @@ export const auth = betterAuth({
   emailAndPassword: {
     enabled: true,
     requireEmailVerification: false,
+    // A reset proves the mailbox; whoever set the old password may not own it (sign-up needs no
+    // verified address). So a reset also ends every session the old password opened. It is the first
+    // step /login gives the owner of an address that Google would not link (src/lib/google-sign-in.ts),
+    // and without it a squatter's session would outlive the reset and sit on the account Google then
+    // links. A session read from the five-minute cookie cache can outlast its row by that much.
+    revokeSessionsOnPasswordReset: true,
     sendResetPassword: async ({ user, url }) => {
       await sendEmail({
         to: user.email,
@@ -129,6 +202,36 @@ export const auth = betterAuth({
       });
     },
   },
+  // Sign in with Google, for the platform only, and only when both GOOGLE_CLIENT_ID and
+  // GOOGLE_CLIENT_SECRET are set (src/lib/google-sign-in.ts); with neither, there is no provider at all.
+  // Linking keeps Better Auth's defaults on purpose — no trustedProviders, requireLocalEmailVerified
+  // left on, no allowDifferentEmails — because passwords here need no verified address, so anybody
+  // can register somebody else's; linking Google onto that unverified row would give the real
+  // owner's Google and the squatter's password the same account.
+  socialProviders: google
+    ? {
+        google: {
+          clientId: google.clientId,
+          clientSecret: google.clientSecret,
+          // a shared computer must not silently sign in whoever used Google on it last
+          prompt: "select_account",
+          // the pages only use the redirect flow; the endpoint that takes a posted ID token has no caller
+          disableIdTokenSignIn: true,
+        },
+      }
+    : undefined,
+  // A configured provider also brings /link-social (link Google to the signed-in account),
+  // /get-access-token and /refresh-token (hand out or renew the stored Google tokens) and
+  // /account-info (ask Google who the account is). No page calls any of them, and they fall under the
+  // limiter's default hundred per ten seconds, so they are switched off rather than limited: Better
+  // Auth's router answers 404 before any hook, limiter or write. Without a provider they are left as
+  // they always were.
+  disabledPaths: google ? ["/link-social", "/get-access-token", "/refresh-token", "/account-info"] : undefined,
+  // Where an OAuth failure lands when the sign-in's own errorCallbackURL is not known yet (a state
+  // that no longer exists, a replayed callback). Without it Better Auth renders its own error page,
+  // or in production redirects to `/?error=`, which the platform's home page ignores. Only with Google
+  // on: it also redirects /api/auth/error, and /login has nothing to say about a Google that is off.
+  onAPIError: google ? { errorURL: "/login" } : undefined,
   user: {
     additionalFields: {
       kind: {
@@ -138,6 +241,9 @@ export const auth = betterAuth({
         input: false,
       },
     },
+    // called for every way a user is created, linked or signed in; only OAuth is judged here, so the
+    // password sign-up, a store's login code and the seed are exactly as they were
+    validateUserInfo: async ({ user, source }) => (source.method === "oauth" ? socialSignInRefusal(source.action, user) : undefined),
   },
   session: {
     cookieCache: { enabled: true, maxAge: 5 * 60 },
@@ -162,6 +268,12 @@ export const auth = betterAuth({
   rateLimit: {
     enabled: authRateLimitEnabled(),
     customStorage: authRateLimitStorage,
+    // /sign-in/social already falls under Better Auth's /sign-in rule — three in ten seconds, the
+    // window /sign-in/email spends — but the way back from Google matched no rule and had the default
+    // hundred. Three in thirty seconds is stricter on every axis, and a rule of its own (the storage
+    // keys by rule, not by path) so one Google round trip does not spend two of the password
+    // window's three.
+    customRules: { "/callback/*": { window: 30, max: 3 } },
   },
   hooks: {
     before: createAuthMiddleware(async (ctx) => {
@@ -171,6 +283,26 @@ export const auth = betterAuth({
       if (ctx.request && ctx.path.startsWith("/organization/")) throw new APIError("FORBIDDEN", { message: "Manage stores and staff from the admin" });
       if (OTP_PATHS.some((p) => ctx.path.startsWith(p)) && !(await storeForRequest(ctx as AuthCtx))) {
         throw new APIError("FORBIDDEN", { message: "Login codes only work on a store's own website" });
+      }
+      // Stricter than the rule above on purpose: that one asks whether a store is behind the host,
+      // this one whether the host is the platform's, so an unknown subdomain or an unverified custom
+      // domain is refused too rather than treated as "not a store, so fine".
+      if (SOCIAL_PATHS.some((p) => ctx.path.startsWith(p)) && classifyHost(hostOf(ctx as AuthCtx)).kind !== "platform") {
+        throw new APIError("FORBIDDEN", { message: "Sign in with Google only works on the platform's own login page" });
+      }
+      // Better Auth checks these against trustedOrigins, and every store subdomain is one (customers
+      // log in there), so an absolute URL on any store's host would pass as a place to come back to.
+      // The pages only ever send paths; the endpoint now takes nothing else. `safeNextPath` is at least
+      // as strict as Better Auth's own rule for a path (a tab or newline, a backslash, an encoded
+      // separator), so this holds by itself where that check is skipped: under test, or if
+      // `advanced.disableOriginCheck` is ever set.
+      if (ctx.request && (ctx.path === "/sign-in/social" || ctx.path === "/link-social")) {
+        const body = ctx.body as Record<string, unknown> | undefined;
+        for (const field of SOCIAL_REDIRECT_FIELDS) {
+          if (body?.[field] !== undefined && safeNextPath(body[field]) === undefined) {
+            throw new APIError("FORBIDDEN", { message: `${field} must be a path on this site` });
+          }
+        }
       }
       // Invite-only is a page that renders prose instead of the form, which the endpoint behind it
       // never knew about: anyone could POST /api/auth/sign-up/email and get an account (and a

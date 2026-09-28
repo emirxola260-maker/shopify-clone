@@ -61,6 +61,7 @@ Import the repository. Framework Next.js, build `pnpm build`, install `pnpm inst
 | `GIFT_CARD_SECRET` | `openssl rand -hex 32`; pin it, it keys the stored copy of every gift card code |
 | `VERCEL_PROJECT_ID`, `VERCEL_API_TOKEN`, `VERCEL_TEAM_ID` (team accounts only) | optional; lets Settings › Domains add merchants' domains to this project (section 2) |
 | `PLATFORM_IP` | optional; the A record merchants are shown, default `76.76.21.21` |
+| `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | optional; both, or neither. Sign in with Google on the platform's login (section 10) |
 
 Leave `WEBHOOK_ALLOW_HTTP`, `WEBHOOK_ALLOW_PRIVATE_HOSTS`, `AUTH_RATE_LIMIT` and `ALLOW_PRODUCTION_SEED` unset: the first two are ignored in production, the third is already on there, and the fourth exists only to defeat a safety check.
 
@@ -70,7 +71,7 @@ Leave `WEBHOOK_ALLOW_HTTP`, `WEBHOOK_ALLOW_PRIVATE_HOSTS`, `AUTH_RATE_LIMIT` and
 
 `src/instrumentation.ts` runs `checkEnv()` once per server instance. Under `NODE_ENV=production` four missing values are **fatal and the server refuses to start**: `DATABASE_URL`, `BETTER_AUTH_SECRET`, `BETTER_AUTH_URL` and `ROOT_DOMAIN`. A missing `ROOT_DOMAIN` is why that list exists — before the check, it made every host look like an unknown store's custom domain, so the whole platform, `/login` included, rendered "this store is currently unavailable" with nothing in any log. The check looks at that one name: host resolution would accept `NEXT_PUBLIC_ROOT_DOMAIN` on its own, but the boot check would not, so set both as the table above says.
 
-Everything else is a logged warning naming the value and what it costs: `CRON_SECRET` (the cron route 401s every call, so nothing above ever runs), `RESEND_WEBHOOK_SECRET` (bounce handling is off), `WEBHOOK_SECRET` / `CAMPAIGN_SECRET` / `GIFT_CARD_SECRET` (each falls back to `BETTER_AUTH_SECRET`, so rotating that secret invalidates every stored endpoint secret, every unsubscribe link already sent and every gift card code already issued), and the s3 driver without `S3_BUCKET` or `S3_PUBLIC_URL`.
+Everything else is a logged warning naming the value and what it costs: `CRON_SECRET` (the cron route 401s every call, so nothing above ever runs), `RESEND_WEBHOOK_SECRET` (bounce handling is off), `WEBHOOK_SECRET` / `CAMPAIGN_SECRET` / `GIFT_CARD_SECRET` (each falls back to `BETTER_AUTH_SECRET`, so rotating that secret invalidates every stored endpoint secret, every unsubscribe link already sent and every gift card code already issued), the s3 driver without `S3_BUCKET` or `S3_PUBLIC_URL`, and exactly one of `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` (Sign in with Google stays off until both are set; neither is ever required).
 
 **Timing matters here.** This Next skips the instrumentation hook during `next build` entirely, so a build reports nothing and a misconfigured deployment fails when its server boots. Watch the first boot's logs after a deploy that changed variables. One failure arrives even earlier: `next.config.ts` reads `S3_PUBLIC_URL` as it loads, so a value that is not an absolute URL (a missing `https://` is the typo this variable invites) fails the build with `S3_PUBLIC_URL is not a valid absolute URL: <value>`.
 
@@ -176,6 +177,26 @@ Volume caps keep a run bounded: 20,000 rows per statement, 2,000 carts per clean
 - Products › Add product with an image: the image URL starts with `S3_PUBLIC_URL`.
 - A store on a connected merchant domain loads over https; Vercel issues the certificate once the domain resolves.
 - `https://yourdomain.com/robots.txt` and `/sitemap.xml` answer per host: the platform host disallows the admin and serves an empty sitemap, a store host names its own sitemap at its primary verified domain, and a password-protected store closes both.
+
+## 10. Sign in with Google (optional)
+
+The platform's login can offer **Continue with Google** to merchants and staff. A store's customers never see it: they keep their email codes, and starting or finishing a Google sign-in answers 403 on a store's subdomain or custom domain. It is off until both values below are set; with neither there is no button, the Google endpoints answer that there is no such provider, and `/login` ignores `?error=` as it always did.
+
+1. In [Google Cloud Console](https://console.cloud.google.com/), in a project of your own, set up the **OAuth consent screen** (called **Google Auth Platform › Branding / Audience** in the newer console): app name, a support email, `yourdomain.com` as an authorised domain, audience **External**. The default scopes — `openid`, `email`, `profile` — are all this needs and are non-sensitive, so no review is involved. **Publish the app** ("In production"): while it is "Testing", only the test users listed there can sign in.
+2. Create an **OAuth client ID** of type **Web application** (**APIs & Services › Credentials**, or **Google Auth Platform › Clients**). No JavaScript origins are needed. Under **Authorised redirect URIs** add, exactly:
+   - `https://yourdomain.com/api/auth/callback/google` — production, which is `BETTER_AUTH_URL` followed by `/api/auth/callback/google`
+   - `http://localhost:3210/api/auth/callback/google` — local development, if you want it there too
+
+   Google compares the URI character for character. A `www.` the value does not have, `http` for `https`, or a trailing slash is a `redirect_uri_mismatch` on Google's own page, and the person never comes back.
+3. Copy the client ID to `GOOGLE_CLIENT_ID` and the client secret to `GOOGLE_CLIENT_SECRET` (the Vercel project's environment variables; `.env.local` for development) and redeploy — the provider is built when the server starts. One without the other is logged at boot and leaves the feature off.
+
+What happens after Google answers is decided here, not by Google:
+
+- **Invite mode still holds.** With `PLATFORM_SIGNUP_MODE=invite`, a Google address that has no account gets one only while a pending, unexpired invitation exists for that exact address (case-folded, the same rule `POST /api/auth/sign-up/email` obeys). Anyone else is sent back to `/login` with a sentence saying sign-ups are by invitation, and nothing is created. An address Google itself has not verified is refused in either mode.
+- **An existing account is linked** to Google only when Google has verified the address *and* the account's own address is verified — Better Auth's defaults, kept on purpose, because a password sign-up here needs no verified address and anyone can register somebody else's. Otherwise `/login` tells the person to reset the account's password *first*, then log in and verify the address, and only then use Google. The order matters: a password reset now signs out every session the old password opened (`revokeSessionsOnPasswordReset`, for every reset, not only this one), so whoever registered the address is shut out before Google is linked to it.
+- **Only the sign-in itself is served.** With Google on, `/link-social`, `/get-access-token`, `/refresh-token` and `/account-info` answer 404: no page uses them.
+- **A store's customer** — somebody who only ever used a store's login code — does not get into the admin through Google in either mode, unless they have been invited as staff or are already a member of a store.
+- **Open `/login` on the `BETTER_AUTH_URL` host.** The cookie that ties Google's answer to the browser that asked is set on whichever host the button was pressed on, and Google always comes back to `BETTER_AUTH_URL`; pressed on another host (a `www.` that does not redirect, a preview URL), the round trip ends on `/login` with "expired or was interrupted".
 
 ## What is not built
 

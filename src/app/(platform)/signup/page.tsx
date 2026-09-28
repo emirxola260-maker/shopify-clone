@@ -3,7 +3,9 @@ import { Suspense } from "react";
 import { redirect } from "next/navigation";
 import { getSession } from "@/server/session";
 import { AuthCard } from "@/components/platform/auth-card";
+import { GoogleSignInButton, OrDivider } from "@/components/platform/google-sign-in-button";
 import { Skeleton } from "@/components/ui/skeleton";
+import { googleSignInEnabled } from "@/lib/google-sign-in";
 import { safeNextPath } from "@/lib/safe-next";
 import { SignupForm } from "./signup-form";
 
@@ -31,5 +33,15 @@ async function SignupGate({ searchParams }: Pick<PageProps<"/signup">, "searchPa
   // src/server/auth.ts's `hooks.before`, which is what stops a POST straight to /api/auth/sign-up/email.
   // staff invitations have their own sign-up (on the invitation page), so invite-only mode still lets them in
   if (inviteOnly) return <p className="text-sm text-[var(--p-text-subdued)]">Sign-ups are invite only. Ask the platform owner for an invitation.</p>;
-  return <SignupForm next={next} email={typeof sp.email === "string" ? sp.email.slice(0, 254) : undefined} />;
+  const form = <SignupForm next={next} email={typeof sp.email === "string" ? sp.email.slice(0, 254) : undefined} />;
+  // Invite-only never reaches here, so it gets no Google button either; an invited colleague has one
+  // on the invitation page, where the address it must match is on screen.
+  if (!googleSignInEnabled(process.env)) return form;
+  return (
+    <>
+      <GoogleSignInButton next={next} />
+      <OrDivider />
+      {form}
+    </>
+  );
 }

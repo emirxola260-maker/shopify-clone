@@ -3,7 +3,9 @@ import { Suspense } from "react";
 import { redirect } from "next/navigation";
 import { getSession } from "@/server/session";
 import { AuthCard } from "@/components/platform/auth-card";
+import { GoogleSignInButton, OrDivider } from "@/components/platform/google-sign-in-button";
 import { Skeleton } from "@/components/ui/skeleton";
+import { googleLoginNotice, googleSignInEnabled } from "@/lib/google-sign-in";
 import { safeNextPath } from "@/lib/safe-next";
 import { LoginForm } from "./login-form";
 
@@ -29,5 +31,26 @@ async function LoginGate({ searchParams }: Pick<PageProps<"/login">, "searchPara
   const sp = await searchParams;
   const next = safeNextPath(sp.next);
   if (await getSession()) redirect(next ?? "/stores");
-  return <LoginForm next={next} />;
+  // Read here, after the request-time reads above, so it is the running server's environment and
+  // not the build's: adding the two variables to a deployment needs no rebuild to show the button.
+  const google = googleSignInEnabled(process.env);
+  // what Google's round trip came back with (src/lib/google-sign-in.ts): only our own sentence, and
+  // only while Google is switched on, so with it off /login ignores ?error= as it always did
+  const notice = googleLoginNotice(process.env, sp.error);
+  return (
+    <>
+      {notice && (
+        <p role="alert" className="mb-4 rounded-lg border border-[var(--p-border)] bg-[var(--p-surface-secondary)] px-3 py-2 text-sm">
+          {notice}
+        </p>
+      )}
+      {google && (
+        <>
+          <GoogleSignInButton next={next} />
+          <OrDivider />
+        </>
+      )}
+      <LoginForm next={next} />
+    </>
+  );
 }

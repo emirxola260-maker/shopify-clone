@@ -3,8 +3,10 @@ import { getSession } from "@/server/session";
 import { getInvitationDetails, isStoreMember, type InvitationDetails } from "@/server/modules/staff";
 import { rolesLabel } from "@/server/modules/staff/roles";
 import { AuthCard } from "@/components/platform/auth-card";
+import { GoogleSignInButton, OrDivider } from "@/components/platform/google-sign-in-button";
 import { Button } from "@/components/ui/button";
 import { CardSkeleton, suspended } from "@/components/suspended";
+import { googleSignInEnabled } from "@/lib/google-sign-in";
 import { AcceptInvitation, InviteSignupForm, SwitchAccountButton } from "./invitation-actions";
 
 export const metadata = { title: "Join store" };
@@ -48,6 +50,15 @@ export default suspended(async function AcceptInvitationPage({ params }: PagePro
         ) : (
           <>
             <p className="mb-3 text-sm text-[var(--p-text-subdued)]">Create your account to accept. You&apos;ll use it to log in to {invitation.storeName}.</p>
+            {/* Google comes back here, where Accept only appears for a session whose address is the
+                invitation's; a different Google address gets "for someone else" (or, while sign-ups
+                are invite only, no account at all). The hint preselects the invited address. */}
+            {googleSignInEnabled(process.env) && (
+              <>
+                <GoogleSignInButton next={self} loginHint={invitation.email} />
+                <OrDivider />
+              </>
+            )}
             <InviteSignupForm email={invitation.email} />
             <p className="mt-6 text-center text-sm text-[var(--p-text-subdued)]">
               Already have an account?{" "}

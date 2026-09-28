@@ -165,6 +165,8 @@ Not a new area either: the forty things earlier waves wrote down as known gaps, 
 **Still postponed:** five of those twenty — webhook DNS rebinding (by design, with its trigger named), order-edit auto-charge (blocked on real Stripe keys), sitemap pagination (a design cost, not a scale one), metaobject menu links (blocked on a storefront route that does not exist) and Appendix I's unverified Shopify spellings (blocked on the open web, and unprovable by any test here). `reconcile-counters` was the one standing item wave A dropped, for a reason worth keeping: with no drift path in the tree, a recompute pass that gets one statement wrong overwrites correct data. Appendix V's Wave B section carries all twenty — the fifteen struck with what each v1 cut, the five whole with the reason each waits — so the next wave starts from the repo.
 **Done when:** `grep -rn 'email: { equals' src/ --exclude-dir=generated` returns nothing; a member with `customers:read` sees no Marketing entry and `customers:write` alone cannot send a campaign, while the groundwork migration run against real rows proves nobody who could send yesterday lost it; a part payment lands the order on `PARTIALLY_PAID` without releasing its payment hold and the payment that clears the balance releases it; a refund of a line that shipped from two locations writes one inventory movement per location; every href in the admin nav resolves to a page; a 260-product manual collection survives both an Admin API round trip and a save from the admin editor; signing in on a second browser finds the cart left on the first; a draft order holds its stock until a date and completing it moves those units onto the order; adding postage to a placed order leaves `totalPrice = subtotalPrice + totalShippingPrice + (taxesIncluded ? 0 : totalTax)` true; and `pnpm typecheck`, `pnpm test` and the full Playwright suite are green.
 
+**After Phase 7 — Sign in with Google:** Continue with Google on the platform's login for merchants and staff, switched on by two environment variables and held to the same invite-only rule as a password sign-up, while storefront customers keep their email codes; Appendix X records it.
+
 ## Phase 0 in detail
 
 Commands run from this folder (the folder name has spaces, so the app is scaffolded under a valid package name and moved to the root):
@@ -6477,3 +6479,229 @@ Deferred with a reason, and none of them blocking:
   while the landing page it links to is priced for wherever the reader is browsing from.
 - **A lapsed draft hold keeps its date as history**, and is not silently re-taken; a draft's hold is
   not re-taken when its lines change either — completion reconciles the difference in both directions.
+
+## Appendix X — Sign in with Google
+
+The owner asked for one thing, in four words: "make sign in with google". What shipped is **Continue
+with Google on the platform's login**, for merchants and staff only — on `/login`, on `/signup` while
+sign-ups are open, and on an invitation page for somebody who has no account yet. Storefront
+customers keep their email codes and never see it. It is **opt-in by configuration**: two variables,
+`GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`, and the provider exists only when both are set. With
+neither, there is no provider and no button, the Google endpoints answer that there is no such
+provider, `/login` ignores `?error=` and `/api/auth/error` is Better Auth's own page, as they were;
+with one, the boot check names the missing half (`checkEnv`) and the feature stays off. (Two things
+changed for everybody regardless, both below: `safeNextPath` is stricter, and a password reset signs
+out every session.)
+The decision is `googleCredentials(env)` in `src/lib/google-sign-in.ts`, pure over an env record like
+the rest of `src/lib/env.ts`. `auth` builds the provider once, when the server starts; the pages ask
+the same function on the server after their request-time reads, so what they see is the running
+server's environment and never the build's. The client never reads either value.
+
+**No column, no migration and no dependency.** `Account` has carried `accessToken`, `refreshToken`,
+`idToken`, both expiries and `scope` since Phase 0 — Better Auth's own shape — and the provider is the
+one inside the installed Better Auth 1.7.4 (`@better-auth/core/dist/social-providers/google.mjs`).
+Everything below was read in that source before it was relied on.
+
+### Where each rule lives, and why there
+
+**One seam holds all three sign-in rules: Better Auth's `user.validateUserInfo`.** It is not obvious
+from the call site why, so the path is written down. A Google callback ends in one of three ways
+(`node_modules/better-auth/dist/oauth2/link-account.mjs`), and the hook fires, before anything is
+written, on each: `create-user` (nobody has the address; it runs inside `internalAdapter.createUser`,
+before the insert), `link-account` (the address has a user and Google is about to be linked to it;
+before the account row) and `sign-in` (Google is already linked; before the tokens are refreshed and
+the session is created). A refusal is `{ error, errorDescription }`, which the callback turns into a
+redirect to the sign-in's `errorCallbackURL` with `?error=<code>`. The alternatives each miss one:
+a `hooks.before` path check runs before the callback has talked to Google and cannot know the
+address; `databaseHooks.user.create.before` never fires for somebody who already exists; the
+provider's `disableSignUp` / `disableImplicitSignUp` are read once at boot while
+`PLATFORM_SIGNUP_MODE` is read per request, and neither can let an invited person in. The validator
+judges only `source.method === "oauth"` and answers nothing for any other, so the password sign-up,
+a store's login code and the seed are untouched; `platform-hardening.test.ts` runs green beside it.
+One property of the seam is worth knowing before anyone calls `internalAdapter.createUser` by hand:
+with a validator configured, `createUser` refuses outright (`validation_context_missing`) outside an
+endpoint context. Every caller today is inside one — the seed goes through `auth.api.signUpEmail`,
+which `dispatchAuthEndpoint` runs in an endpoint context like any HTTP call — and the test fixtures
+write users through Prisma, which no Better Auth hook sees. The builder read that rather than ran it,
+so the lead pinned it: a case in `tests/integration/google-sign-in.test.ts` calls
+`auth.api.signUpEmail` with no request behind it, in invite mode, and finds a staff user created.
+
+- **Invite-only (`create-user`).** Open, or a pending, unexpired invitation for the address — the
+  same `pendingInvitationFor` the `/sign-up/email` gate uses, so the same `lower() = lower()` and never
+  `ILIKE`; a test signs in as sixteen underscores and as `%-<run>@example.com` against a real
+  invitation and gets nothing. Refused: `signup_invite_only`, and no user, account or session.
+- **An address Google has not verified (`create-user`).** Refused in either mode as
+  `provider_email_unverified`. Left alone, Better Auth creates the account unverified and mails it a
+  verification link — and the row by itself would then keep the real owner from signing up.
+- **Linking keeps Better Auth's defaults**, and that is a decision rather than an omission: no
+  `trustedProviders`, `requireLocalEmailVerified` left on, no `allowDifferentEmails`. Passwords here
+  need no verified address, so anybody can register somebody else's; linking Google onto that row
+  would give the squatter's password and the real owner's Google one account. Better Auth refuses
+  before the validator runs, as `account_not_linked`, when either side has not verified the address.
+  **What `/login` then tells the person is part of the same rule.** Its first sentence was "log in
+  (reset the password if you don't know it) and verify your email; after that Google will work" —
+  and following it produced the very state the defaults exist to prevent, because verifying revokes
+  nothing and a reset revoked no sessions: the squatter's session (sign-up signs in) or password
+  survived onto the row Google then linked. The sentence now says **reset its password first**,
+  then log in and verify, and `emailAndPassword.revokeSessionsOnPasswordReset` is on, so the reset
+  replaces the squatter's password *and* ends every session it opened before the row can be
+  verified. That option applies to every reset, not only this one — on purpose: a reset proves the
+  mailbox, and nothing an unverified password opened should outlive it. A test plays the whole
+  advice through: squatter signs up, owner is refused, resets, verifies, is linked, and the
+  squatter's session is gone and their password opens nothing.
+- **A storefront customer is not a platform user (`link-account`, `sign-in`).** The user table holds
+  shoppers too (`kind: "customer"`), and linking by email would have let one into the admin without
+  anybody deciding it. A customer comes in through Google only as staff: a member of some store, or
+  holding a pending invitation; anyone else is `customer_account`. **Open mode gets the same rule**:
+  open means a stranger may create a *new* account, not that a shopper's existing one quietly becomes
+  an admin login, and the password sign-up was never a way round it either (the address is taken).
+  Membership is checked, not only invitations, because accepting spends the invitation — without it a
+  customer invited as staff would be let in once and refused the day after. `kind` is never changed.
+  The rule sits on `sign-in` too, so a customer whose invitation is withdrawn after Google was linked
+  is refused on the next attempt rather than trusted for having once been let in.
+
+**The host is checked in `hooks.before`**, beside the login-code rule it mirrors: `/sign-in/social`,
+`/callback/*`, `/link-social`, `/get-access-token`, `/refresh-token` and `/account-info` answer 403
+unless `classifyHost` says platform. It is stricter than its mirror on purpose — the code rule asks
+whether a store is behind the host, this one whether the host is the platform's, so an unknown
+subdomain or an unverified custom domain is refused rather than read as "not a store, so fine". (With
+Google on, the last four never reach it: they are switched off on every host, below.)
+
+**Redirects are paths, enforced at the endpoint.** Better Auth checks `callbackURL`,
+`errorCallbackURL` and `newUserCallbackURL` against `trustedOrigins`, and every store subdomain is a
+trusted origin (customers log in there), so an absolute URL on any store's host would have passed.
+`hooks.before` now refuses anything `safeNextPath` rejects on `/sign-in/social`. **`safeNextPath`
+itself had to change for that to mean anything.** It refused only a `//` or `/\` prefix, so
+`/\t/evil.example` passed — and a browser drops tabs and newlines from a URL before reading it, so
+that is `//evil.example`, another site. In production Better Auth's own `isSafeRelativeURL` caught it,
+which left Better Auth as the only real guard; it is skipped under test (`isTest()`), so the test
+meant to pin this proved nothing, and `/login`'s own `redirect(next)` never passed through it at all.
+`safeNextPath` is now Better Auth's rule restated: no control character and no backslash anywhere, no
+encoded `/` or `\` in the path, and `new URL(value, origin)` must stay on that origin. That tightens
+`?next=` for the password login too, which is the point. The button sends `safeNextPath(next) ??
+"/stores"` and `/login` (with the same `next`) for errors. `onAPIError.errorURL` is `/login` — only
+while Google is on, because it also redirects `/api/auth/error` — for the failures that happen before
+the sign-in's own error URL is known: a state that no longer exists, a callback replayed after it was
+spent, which otherwise got Better Auth's HTML page in development and a bare `/?error=` in
+production. `/login` likewise shows its sentences only while Google is on (`googleLoginNotice`).
+
+**Less surface.** `disableIdTokenSignIn: true` shuts the endpoint's second door (a posted ID token,
+verified against Google's certificates) that nothing here calls. A configured provider also brings
+`/link-social`, `/get-access-token`, `/refresh-token` and `/account-info`; no page calls any of them
+and they sat under the limiter's default hundred per ten seconds, so they are in `disabledPaths` while
+Google is on — Better Auth's router answers 404 before any hook, limiter or write, on every host.
+`prompt: "select_account"` stops a shared computer signing in whoever used Google on it last.
+`/sign-in/social` already falls under Better Auth's `/sign-in` rule, the window `/sign-in/email`
+spends; the callback matched no rule and had
+the default hundred per ten seconds, so it now has **three per thirty seconds** of its own — stricter
+on every axis, and a separate bucket because `authRateLimitKey` keys by rule, so one Google round trip
+does not spend two of the password window's three.
+
+### The pages
+
+`/login` reads `?error=` and shows one of our own sentences for it — `signup_invite_only`,
+`provider_email_unverified`, `customer_account`, `account_not_linked`, `email_not_verified`,
+`access_denied` (the person cancelled at Google), one sentence for the round trip going stale
+(`state_mismatch`, `state_invalid`, `state_not_found`, `state_generation_error`, `invalid_code`,
+`no_code`) and a general one for anything else. The `account_not_linked` sentence sends the person
+through a password reset first, for the reason under "Linking" above. The code only selects; it is never shown, and neither
+is the `error_description` beside it, because a login page that repeats its query string is a
+phishing page with this platform's name on it. `/signup` gets the button only while sign-ups are open;
+invite-only keeps its prose. The invitation page gets it only in the no-account branch, with the
+invited address as Google's `login_hint`; that was judged simple *and* correct because the page is
+where Google comes back, and its Accept only ever appears for a session whose address is the
+invitation's. The button (`src/components/platform/google-sign-in-button.tsx`) is original code
+drawn to Google's light branding: white surface, grey hairline, the four-colour G inline, the words
+"Continue with Google", a visible focus ring, a real `<button type="button">` disabled while the
+redirect starts — and re-enabled on `pageshow` from the back/forward cache, or Back from Google's
+page would leave it dead.
+
+### How it was tested
+
+`tests/integration/google-sign-in.test.ts` (twenty-two cases) drives the real flow through
+`auth.handler`: `/sign-in/social` mints the state row and its signed cookie, the test plays Google,
+and `/callback/google` comes back with both. The one thing stubbed is Google's token endpoint — the
+only network call on this path — and every other fetch throws; the provider reads the person from the
+returned `id_token` with `decodeJwt`, checking no signature, so an unsigned token is faithful. The
+stub refuses what Google refuses: a code it did not issue, a `code_verifier` that does not hash to the
+challenge in the authorize URL, a `redirect_uri` other than the registered one, a missing client
+secret. Every case asserts the database as well as the response — a refused start counts the state
+rows carrying a marker it wrote into its redirect fields, and the store-host case finishes a real
+round trip on the store's host and finds nobody created — no case sends an email it does not account
+for (checked after each), and the file takes back every row it made. `tests/unit/google-sign-in.test.ts`
+(thirteen) pins the env decision, the boot warning, the sentences, the `/login` notice and the two
+documents; `tests/unit/safe-next.test.ts` (five) pins the redirect rule. The builder watched them
+fail twice before passing: first with nothing built (the flow 404ed on a missing provider), then with
+the provider alone and no rules — where the nine rule cases failed on exactly what each rule stops:
+an uninvited address reached `/stores`, the underscore and Google-unverified addresses got accounts,
+customers got sessions in both modes and after a withdrawn invitation, a store host answered 200, an
+absolute store URL was accepted as `callbackURL`, and a fourth callback in thirty seconds was not
+limited. A review then found four gaps, and each new case was watched failing on the code as it was
+before its fix: `/\t/evil.example` was accepted as `callbackURL` (200) and kept by `safeNextPath`;
+after the squatter's password was reset their session was still there (1, not 0); `/link-social`
+answered 200 to a Google-signed-in session; with Google unset, `/api/auth/error` redirected to
+`/login?error=state_not_found` and `/login` would have shown a Google sentence for it; and with the
+old permissive stub, a swapped `code_verifier` signed the person in and landed on `/stores`.
+
+### The gate
+
+Run by the lead on the finished tree: `tsc --noEmit` and `eslint` clean, vitest **96 files / 2178
+tests**, `pnpm build` passes, no schema change. On the dev server, in both states. With the two
+variables unset, `/login` is what it was — no button, and no notice even for `?error=signup_disabled`.
+With placeholder values (a launch entry made for the check and removed after it), `/login` and
+`/signup` draw the button; `POST /api/auth/sign-in/social` names `accounts.google.com` with
+`redirect_uri=http://localhost:3210/api/auth/callback/google`, `prompt=select_account`, PKCE `S256`
+and no secret in the URL; an absolute `callbackURL` and a store host each answer 403, `/link-social`
+404; and `?error=<script>…` puts no markup of its own on the page.
+
+**The full browser suite did not finish, and this appendix does not say it did.** 47 of 87 tests
+passed; the dev server was then stopped from the app, mid-run, and was not restarted. The other 40
+either failed on a refused connection or never ran, so they say nothing about this change either
+way. Among them are the ones closest to it — `platform-password-reset.spec.ts` (every reset now ends
+every session), `phase0-platform.spec.ts` and `verify-email.spec.ts` (sign-up and login) — so the
+suite is owed one complete run before this is deployed.
+
+### Known gaps, said out loud
+
+- **Nothing here has met the real Google.** The flow is proven against a stub of Google's token
+  endpoint; the consent screen, a real client and the registered redirect URI are unexercised, and
+  there is no Playwright spec for the round trip, because a browser run needs a Google account the
+  suite does not have. What the lead did run is under "The gate" below.
+- **A customer can already get a platform password.** `/request-password-reset` is not host-gated,
+  and `/reset-password` creates a credential account when there is none
+  (`node_modules/better-auth/dist/api/routes/password.mjs`), so a shopper who controls their mailbox
+  can set a password through `/forgot-password` on the platform host and sign in. "No customer has
+  ever held a platform session" was true of Google's absence, not of the platform. Google does not
+  widen it — it holds a customer to membership or an invitation — and closing the reset path is its
+  own change, with its own decision about invited customers who reach the admin that way today.
+- **A squatter can still ride along if the owner verifies before resetting.** The advice on `/login`
+  is safe in its order; the other order is not. The squatter's sign-up mails the real owner a
+  "Welcome! Confirm your email" link, which looks natural next to a real invitation (in invite mode
+  `/sign-up/email` asks only whether the address was invited, not who is asking). If the owner clicks
+  it, the row is verified, Google links on their next attempt with no error at all, and they never
+  need the password — so the squatter's password keeps working. This is the unverified password
+  sign-up's own weakness (verifying proves the mailbox, not who chose the password, and a verified
+  owner could already live on that row by session alone); Google makes it durable. Closing it means
+  changing sign-up itself — refusing an implicit link onto any row with a password would also stop
+  every existing merchant from ever using Google, which is half of what was asked for — so it is left for the owner to
+  decide: for example, make the password step part of verification, or refuse to link a row whose
+  password was set before its address was verified (which needs a column this change did not add).
+- **A revoked session can outlive its row by up to five minutes**: `session.cookieCache` answers from
+  the signed cookie for that long before it looks at the database, so the reset above shuts a
+  squatter out within five minutes rather than at once.
+- **`account_not_linked` is one sentence for two causes** — the account's own address unverified, or
+  Google's — because Better Auth returns the same code for both before any hook runs. For the second
+  (rare: Google accounts on a non-Google address that was never confirmed) the reset-first advice is
+  harmless but does not help; the person keeps their password login.
+- **Google's tokens are stored as Better Auth writes them**, unencrypted in `account`, and nothing
+  reads them; `account.encryptOAuthTokens` is the switch if that ever matters. (Nothing can hand them
+  out either: `/get-access-token` and `/account-info` are switched off.)
+- **There is no way to connect Google from inside the admin.** `/link-social` is switched off, so a
+  merchant links Google by signing in with it once, which needs both addresses verified and equal.
+- **The round trip is tied to the host the button was pressed on**: the state cookie lives there,
+  and Google always comes back to `BETTER_AUTH_URL`. A `www.` that does not redirect ends on `/login`
+  with the stale-round-trip sentence (docs/DEPLOY.md §10 says so).
+- **In open mode the invitation page's button can make a stray account** if the person picks a
+  different Google account; the page then offers "Log out and continue". Invite mode refuses it.
+- **The callback's rate window is per address**: three round trips in thirty seconds for everybody
+  behind one NAT.
