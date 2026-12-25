@@ -2134,7 +2134,7 @@ Things a reviewer would otherwise have to find out the hard way:
 
 **The request.** `POST <uri>`, `Content-Type: application/json; charset=utf-8`, `User-Agent: Shopcraft/1.0 (+webhooks)`, body = `JSON.stringify(delivery.payload)` produced once and both signed and sent. Headers: `X-Shopcraft-Hmac-SHA256` (base64 HMAC-SHA256 of the raw body), `-Topic`, `-Store`, `-Store-Id`, `-Event-Id` (one per event, stable across retries — the receiver's idempotency key), `-Delivery-Id`, `-Attempt`, `-Api-Version`, `-Triggered-At`, and `-Test` only on a Send test. Envelope: `{ apiVersion, topic, eventId, occurredAt, test, shop, data }`. Money in `data` is an integer in minor units with a `currencyCode` on the object carrying it; tax rates stay ppm and discount percentages bps. Never sent: `Order.statusPageToken` (and therefore no customer status-page URL — the token is a capability), gift-card codes or their ciphertext, client IPs, password/session/OTP data, staff user ids. An integration test asserts that deny-list against real order, refund, fulfillment, product and customer payloads, so a field added to any of them later fails loudly.
 
-**Retries and the real cadence.** The handler records the attempt on the delivery row and rethrows, so `runJobs()` owns the backoff (`30 s · 2^(n−1)`, capped at 6 h) and marks the job FAILED at `maxAttempts` (12 for webhooks). The queue drains every ten minutes (`vercel.json`) and the write paths kick it after they commit — including the Stripe webhook route and the inventory action, which the Phase 5 groundwork fixed — so twelve attempts span roughly fourteen hours. On a plan where cron only runs daily, retries wait for that daily drain instead. **A defect this review found, since fixed:** `claim()` in `src/server/jobs/index.ts` compared `Job.runAt` (a `timestamp without time zone` holding UTC) against `now()` (a `timestamptz`), so on a server whose zone was not UTC every backoff shorter than the UTC offset was ignored and a failing job was retried as fast as the queue drained — a failing endpoint burned its twelve attempts in a couple of queue passes. It affected every job type, not just webhooks. Fixed in df22f6b, exactly as prescribed: `"runAt" <= (now() at time zone 'UTC')` in `claim()` and the same for `lockedAt` in `recoverStale()`.
+**Retries and the real cadence.** The handler records the attempt on the delivery row and rethrows, so `runJobs()` owns the backoff (`30 s · 2^(n−1)`, capped at 6 h) and marks the job FAILED at `maxAttempts` (12 for webhooks). The queue drains every ten minutes (`vercel.json`) and the write paths kick it after they commit — including the Stripe webhook route and the inventory action, which the Phase 5 groundwork fixed — so twelve attempts span roughly fourteen hours. On a plan where cron only runs daily, retries wait for that daily drain instead. **A defect this review found, since fixed:** `claim()` in `src/server/jobs/index.ts` compared `Job.runAt` (a `timestamp without time zone` holding UTC) against `now()` (a `timestamptz`), so on a server whose zone was not UTC every backoff shorter than the UTC offset was ignored and a failing job was retried as fast as the queue drained — a failing endpoint burned its twelve attempts in a couple of queue passes. It affected every job type, not just webhooks. Fixed in e9019b4, exactly as prescribed: `"runAt" <= (now() at time zone 'UTC')` in `claim()` and the same for `lockedAt` in `recoverStale()`.
 
 **Auto-disable.** Ten exhausted deliveries in a row turn the endpoint off with a `disabledReason` and a critical STORE `Event` (`webhook_disabled`), which the activity log links to Settings › Webhooks because `subjectPath` routes STORE actions by their prefix. A success resets the counter, and turning the endpoint back on clears both.
 
@@ -5689,7 +5689,7 @@ True but unfinished, said plainly:
 
 Appendix V postponed twenty items, each carrying the v1 its verifier carved. Wave B re-planned those
 twenty and built **fifteen of them, through twelve work items**, leaving five that still wait: one
-groundwork commit (`7097e1d`), three group commits (`b3f4886`, `2323c15`, `d2908a1`) and this
+groundwork commit (`f50388c`), three group commits (`6a303ff`, `9a5c582`, `99248e7`) and this
 document. Fifteen and twelve are different numbers because three work items each close two Appendix V
 entries — `webhook-fulfillment-topics` closes `unemitted-webhook-topics` and
 `webhook-subscription-fine-print`, `admin-stops-over-promising` closes `blog-comments` and
@@ -6382,7 +6382,7 @@ postage.
 
 ### The gate, and how the wave was reviewed
 
-At `d2908a1`, the wave's last code commit: `pnpm typecheck` and `eslint` clean, vitest **92 files /
+At `99248e7`, the wave's last code commit: `pnpm typecheck` and `eslint` clean, vitest **92 files /
 2113 tests**, `pnpm build` passes and `prisma migrate diff` is empty. This document's own commit
 adds twenty-two cases, in four checks, to `tests/unit/docs.test.ts` and no files — they check the
 reconciliation below, because an entry left in Appendix V's Wave B list reading as though it still
