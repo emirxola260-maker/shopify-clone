@@ -1,25 +1,53 @@
-# Shopcraft (multi-store, personal use)
+# Shopcraft
 
-A personal Shopify-style platform: one login, many stores, each with its own admin and storefront.
+A self-hostable, multi-store commerce platform in modern TypeScript: one login, many stores, each
+with its own admin and its own storefront.
 
-- **App:** Next.js 16 (App Router, `proxy.ts`, Cache Components), React 19, TypeScript
-- **Data:** Postgres on Supabase, Prisma 7 (pinned 7.10), Supabase Storage (S3 protocol)
-- **Auth:** Better Auth (organization = store, staff roles, email OTP for customers)
-- **UI:** Tailwind v4 + shadcn/ui, Polaris-style admin, Dawn-style storefront
-- **Payments:** Stripe Payment Intents + manual payment methods (Phase 2)
+![A store's storefront, showing featured products](docs/images/storefront.png)
 
-## Local development
+| Admin | Theme editor |
+|---|---|
+| ![The product list in the admin](docs/images/admin-products.png) | ![The theme editor with a live preview](docs/images/theme-editor.png) |
 
-Requirements: Node 24, pnpm, Docker Desktop.
+> **Status: early.** Shopcraft runs locally and has a large automated test suite, but it has not been
+> deployed to production, and card payments have only been tested against a stand-in for Stripe.
+> Known gaps are listed openly in `docs/PLAN.md`; read them before you put a real store on it.
+
+## What it does
+
+- **Catalog:** products with variants, manual and automated collections, inventory across locations, transfers, reviews, gift cards
+- **Selling:** cart, checkout, discounts, shipping zones and rates, taxes, markets with their own price adjustments, draft orders
+- **After the sale:** fulfillment, refunds, returns, order editing, abandoned-checkout recovery
+- **Storefront:** section-based theme editor, pages, blogs, menus, customer accounts, custom domains
+- **Running it:** staff roles and permissions, analytics, email campaigns, customizable notifications, custom data
+- **Building on it:** Admin and Storefront HTTP APIs, and signed webhooks
+
+Not built: Stripe subscriptions, carrier-calculated rates and labels, and charging in more than one currency.
+
+## Built with
+
+- **App:** Next.js 16 (App Router, Cache Components), React 19, TypeScript, Tailwind v4, shadcn/ui
+- **Data:** Postgres, Prisma 7, S3-compatible or local file storage
+- **Auth:** Better Auth (a store is an organization; staff roles; email codes for shoppers; optional Google sign-in)
+- **Payments:** Stripe Payment Intents, and manual methods such as cash on delivery
+
+## Getting started
+
+You need Node 24, pnpm, and Docker (for the local Supabase Postgres).
 
 ```bash
+git clone https://github.com/emirxola260-maker/shopify-clone.git
+cd shopify-clone
 pnpm install
-npx supabase start                 # Postgres :54322, API :54321, Studio :54323, Mailpit :54324
-cp .env.example .env.local         # then fill S3 keys from `npx supabase status -o json`
-pnpm db:migrate                    # apply migrations to the local database
-pnpm db:seed                       # demo user + demo store
-pnpm dev                           # port 3210
+npx supabase start            # Postgres on :54322
+cp .env.example .env.local    # works as it is for local development
+pnpm db:deploy                # create the tables
+pnpm db:seed                  # demo account and demo store
+pnpm dev                      # http://localhost:3210
 ```
+
+Any Postgres works in place of Supabase: point `DATABASE_URL` and `DIRECT_URL` in `.env.local` at it.
+Without Stripe keys, checkout offers manual payment methods only.
 
 | What | URL |
 |---|---|
@@ -83,3 +111,14 @@ supabase/config.toml          local stack (auth disabled; media bucket declared)
 ```
 
 Design reference (data model, state machines, phases): see the plan in `docs/PLAN.md`. Going live on Vercel + Supabase: `docs/DEPLOY.md`.
+
+## Contributing
+
+Bug reports, questions and pull requests are welcome; start with [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## License
+
+[MIT](LICENSE). The bundled agent skills in `.agents/skills` are Prisma's, under their own MIT license.
+
+Shopcraft is an independent project. It is not affiliated with or endorsed by Shopify, whose name is
+a trademark of Shopify Inc., and it contains none of their code.
